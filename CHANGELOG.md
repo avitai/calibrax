@@ -7,6 +7,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- The substrax dependency is pinned exactly, `substrax==0.1.40`, in the package's dependencies
+  and in the `modal` and `test` extras, where it was a floor of 0.1.36; the example-conformance
+  hook runs from the same release.
+
 ## [0.1.23] - 2026-11-24
 
 ### Changed
