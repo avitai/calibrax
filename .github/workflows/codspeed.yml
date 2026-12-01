@@ -16,69 +16,16 @@ concurrency:
 
 jobs:
   benchmarks:
-    name: Run Benchmarks
-    # One machine type for every run: CodSpeed compares a run with its baseline only as far as
-    # both were measured on the same machine, and ubuntu-latest assigns different CPUs, which
-    # made test_spearman_unweighted_performance read about 66 ms or 86 ms by runner. The macro
-    # runner is CodSpeed's bare-metal arm64 Graviton machine, the one the free plan's minutes
-    # cover, measured in walltime mode.
-    runs-on: codspeed-macro-arm64-graviton-ubuntu-22-04
-    # The runner is self-hosted, so a pull request from a fork never runs on it.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The stack's one CodSpeed job (substrax 0.1.41): CodSpeed's bare-metal arm64 runner, the one
+    # the free plan's minutes cover, in walltime mode; the fork guard; the environment from the
+    # lock with the test and performance extras; and a run of the benchmarks as tests when no
+    # CodSpeed credentials are set. One machine type for every run, since ubuntu-latest assigns
+    # different CPUs, which made test_spearman_unweighted_performance read about 66 ms or 86 ms
+    # by runner. The OIDC upload needs id-token: write from the caller.
     permissions:
       contents: read
       id-token: write
-    env:
-      # Only whether a token exists, never the token itself: the CodSpeed runner reads
-      # CODSPEED_TOKEN from the environment, and a set-but-empty value counts as a static
-      # token, so it skips OIDC and uploads with an empty key (401 "Missing API key").
-      HAS_CODSPEED_TOKEN: ${{ secrets.CODSPEED_TOKEN != '' }}
-      CODSPEED_OIDC_ENABLED: ${{ vars.CODSPEED_OIDC_ENABLED }}
-    steps:
-      - uses: actions/checkout@v7
-
-      # The machine each measurement came from, so a changed benchmark can be read against it.
-      - name: Record the machine
-        run: |
-          lscpu
-          nproc
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          prune-cache: true
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Create virtual environment
-        run: uv venv
-
-      - name: Install dependencies
-        run: uv sync --locked --extra test --extra performance
-
-      - name: Run performance smoke tests
-        if: env.HAS_CODSPEED_TOKEN != 'true' && env.CODSPEED_OIDC_ENABLED != 'true'
-        run: uv run pytest tests/performance/ --no-cov
-
-      - name: Run CodSpeed benchmarks with token
-        if: env.HAS_CODSPEED_TOKEN == 'true'
-        uses: CodSpeedHQ/action@v5
-        with:
-          mode: walltime
-          token: ${{ secrets.CODSPEED_TOKEN }}
-          run: uv run pytest tests/performance/ --codspeed --no-cov
-
-      - name: Run CodSpeed benchmarks with OIDC
-        if: env.HAS_CODSPEED_TOKEN != 'true' && env.CODSPEED_OIDC_ENABLED == 'true'
-        uses: CodSpeedHQ/action@v5
-        with:
-          mode: walltime
-          run: uv run pytest tests/performance/ --codspeed --no-cov
-
-      - name: Explain skipped CodSpeed upload
-        if: env.HAS_CODSPEED_TOKEN != 'true' && env.CODSPEED_OIDC_ENABLED != 'true'
-        run: |
-          echo "CodSpeed upload skipped because neither CODSPEED_TOKEN nor CODSPEED_OIDC_ENABLED=true is configured."
-          echo "Performance smoke tests still ran and remain required."
+    uses: avitai/substrax/.github/workflows/codspeed.yml@4c1943f05e678d3db5d7a8adf12cd3f96fb3c218
+    with:
+      benchmarks: tests/performance/
+    secrets: inherit
