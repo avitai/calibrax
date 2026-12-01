@@ -113,7 +113,8 @@ jobs:
 ## CodSpeed Benchmarks
 
 Calibrax also includes a focused CodSpeed workflow for PR-level performance
-checks. The workflow installs `calibrax[test,performance]`, runs
+checks. It calls substrax's reusable `codspeed.yml`, pinned by commit, which
+installs the `test` and `performance` extras from the lock, runs
 `tests/performance/`, and uploads CodSpeed results only when repository-side
 authentication is configured. Set a repository secret named `CODSPEED_TOKEN`, or
 set the repository variable `CODSPEED_OIDC_ENABLED=true` after enabling the

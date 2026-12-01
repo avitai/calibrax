@@ -11,6 +11,9 @@ and uses semantic versioning while the public API stabilizes.
 
 - The substrax dependency moves to `substrax==0.1.41`, in the package's dependencies and in the
   `modal` and `test` extras; the example-conformance hook runs from the same release.
+- The `CodSpeed` workflow calls substrax's reusable `codspeed.yml`, pinned by commit, where it
+  carried its own copy of the steps: the runner, walltime mode, the fork guard and the run of
+  `tests/performance/` as tests when no CodSpeed credentials are set are the stack's one job now.
 - The tests that wait for a sampling thread's first reading use
   `substrax.testing.waiting.wait_until`, which raises `TimeoutError` naming what was awaited;
   the deadline loop in `tests/factories.py` is removed.
