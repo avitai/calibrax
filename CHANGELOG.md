@@ -7,6 +7,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- The substrax dependency moves to `substrax==0.1.41`, in the package's dependencies and in the
+  `modal` and `test` extras; the example-conformance hook runs from the same release.
+
 ### Security
 
 - The lock takes mlflow 3.18.0, the release that fixes CVE-2026-53995 in the 3.17.2 it held;
