@@ -7,6 +7,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Security
+
+- The lock takes mlflow 3.18.0, the release that fixes CVE-2026-53995 in the 3.17.2 it held;
+  mlflow-skinny and mlflow-tracing follow, and python-multipart joins the lock.
+
 ## [0.1.24] - 2026-11-29
 
 ### Changed
