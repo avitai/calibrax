@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-01
+
 ### Changed
 
 - The substrax dependency is declared as the tested closed range `substrax>=0.1.42,<0.1.43`
