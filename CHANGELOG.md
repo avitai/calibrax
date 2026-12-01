@@ -11,6 +11,9 @@ and uses semantic versioning while the public API stabilizes.
 
 - The substrax dependency moves to `substrax==0.1.41`, in the package's dependencies and in the
   `modal` and `test` extras; the example-conformance hook runs from the same release.
+- The tests that wait for a sampling thread's first reading use
+  `substrax.testing.waiting.wait_until`, which raises `TimeoutError` naming what was awaited;
+  the deadline loop in `tests/factories.py` is removed.
 
 ### Security
 

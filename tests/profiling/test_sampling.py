@@ -5,9 +5,9 @@ from __future__ import annotations
 import threading
 
 import pytest
+from substrax.testing.waiting import wait_until
 
 from calibrax.profiling._sampling import SamplingThread, SamplingThreadStillRunningError
-from tests.factories import wait_until
 
 
 class _ReadingFailedError(Exception):
@@ -23,7 +23,7 @@ def test_the_window_closes_with_a_reading_after_stop() -> None:
     readings: list[int] = []
     thread = SamplingThread(lambda: readings.append(1), interval_sec=60.0)
     thread.start()
-    wait_until(lambda: len(readings) == 1)
+    wait_until(lambda: len(readings) == 1, seconds=5.0, what="the first reading")
 
     thread.stop()
 
@@ -35,7 +35,7 @@ def test_every_reading_runs_on_the_sampling_thread() -> None:
     threads: list[int] = []
     thread = SamplingThread(lambda: threads.append(threading.get_ident()), interval_sec=60.0)
     thread.start()
-    wait_until(lambda: len(threads) == 1)
+    wait_until(lambda: len(threads) == 1, seconds=5.0, what="the first reading")
 
     thread.stop()
 
@@ -84,7 +84,7 @@ def test_an_error_in_the_closing_reading_is_raised_by_stop() -> None:
 
     thread = SamplingThread(fails_after_the_first, interval_sec=60.0)
     thread.start()
-    wait_until(lambda: len(calls) == 1)
+    wait_until(lambda: len(calls) == 1, seconds=5.0, what="the first reading")
 
     with pytest.raises(_ReadingFailedError):
         thread.stop()

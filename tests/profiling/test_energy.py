@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
+from substrax.testing.waiting import wait_until
 
 from calibrax.profiling.energy import (
     EnergyMonitor,
@@ -21,7 +22,6 @@ from tests.factories import (
     assert_monitor_thread_lifecycle,
     FakeGpu,
     make_empty_energy_summary,
-    wait_until,
 )
 
 
@@ -145,7 +145,7 @@ class TestEnergyMonitor:
 
         mon = EnergyMonitor(sample_interval_sec=60.0)
         with mon:
-            wait_until(lambda: len(mon.samples) >= 1)
+            wait_until(lambda: len(mon.samples) >= 1, seconds=5.0, what="the first sample")
 
         assert mon.summary.total_cpu_energy_joules == pytest.approx(2.0)
 
@@ -153,7 +153,7 @@ class TestEnergyMonitor:
         """The block's tail after its one sample counts, in the integral and the duration."""
         mon = EnergyMonitor(sample_interval_sec=60.0, gpu=_gpu_drawing(100.0))
         with mon:
-            wait_until(lambda: len(mon.samples) >= 1)
+            wait_until(lambda: len(mon.samples) >= 1, seconds=5.0, what="the first sample")
             time.sleep(0.1)
 
         summary = mon.summary

@@ -11,6 +11,7 @@ import types
 
 import psutil
 import pytest
+from substrax.testing.waiting import wait_until
 
 from calibrax.profiling.resources import (
     GpuClocks,
@@ -26,7 +27,6 @@ from tests.factories import (
     assert_monitor_thread_lifecycle,
     FakeGpu,
     make_default_resource_summary,
-    wait_until,
 )
 
 
@@ -250,7 +250,7 @@ class TestResourceMonitor:
         monkeypatch.setattr(psutil, "Process", lambda: _ProcessHolding(100.0, then=300.0))
 
         with ResourceMonitor(sample_interval_sec=60.0) as mon:
-            wait_until(lambda: len(mon.samples) >= 1)
+            wait_until(lambda: len(mon.samples) >= 1, seconds=5.0, what="the first sample")
 
         summary = mon.summary
         assert summary.num_samples == 2
