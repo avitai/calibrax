@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-12-01
+
 ### Changed
 
 - The substrax dependency moves to `substrax==0.1.41`, in the package's dependencies and in the
