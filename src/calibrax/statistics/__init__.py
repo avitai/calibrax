@@ -9,6 +9,14 @@ from calibrax.statistics.nadeau_bengio import (
     nadeau_bengio_t_test,
     NadeauBengioResult,
 )
+from calibrax.statistics.noninferiority import (
+    evaluate_promotion_policy,
+    PopulationMetricOutcome,
+    PromotionDecision,
+    PromotionPolicyResult,
+    tango_paired_noninferiority,
+    TangoNoninferiorityResult,
+)
 from calibrax.statistics.ranks import (
     conformal_plus_ranks,
     conformal_quantile_rank,
@@ -18,11 +26,17 @@ from calibrax.statistics.ranks import (
     minimum_conformal_calibration_size,
     screening_cutoff_count,
 )
+from calibrax.statistics.sequential import (
+    ConfidenceSequenceResult,
+    empirical_bernstein_cs,
+    hedged_betting_cs,
+)
 from calibrax.statistics.significance import (
     alpha_investing,
     AlphaInvestingResult,
     benjamini_hochberg_adjust,
     effect_size,
+    holm_bonferroni_adjust,
     mann_whitney_u,
     minimum_detectable_effect,
     paired_significance_test,
@@ -46,12 +60,17 @@ from calibrax.statistics.tukey import (
 __all__ = [
     "AlphaInvestingResult",
     "BootstrapInterval",
+    "ConfidenceSequenceResult",
     "DEFAULT_RESAMPLES",
     "NadeauBengioResult",
     "OUTLIER_Z_THRESHOLD",
+    "PopulationMetricOutcome",
+    "PromotionDecision",
+    "PromotionPolicyResult",
     "RepeatedMeasuresTukeyResult",
     "STABILITY_CV_THRESHOLD",
     "SampleSummary",
+    "TangoNoninferiorityResult",
     "TukeyPairwiseComparison",
     "alpha_investing",
     "benjamini_hochberg_adjust",
@@ -61,7 +80,11 @@ __all__ = [
     "decimal_fraction",
     "discrete_bh_count_thresholds",
     "effect_size",
+    "empirical_bernstein_cs",
+    "evaluate_promotion_policy",
     "farey_floor_rational",
+    "hedged_betting_cs",
+    "holm_bonferroni_adjust",
     "mann_whitney_u",
     "minimum_conformal_calibration_size",
     "minimum_detectable_effect",
@@ -72,5 +95,6 @@ __all__ = [
     "screening_cutoff_count",
     "statistical_power",
     "summarize",
+    "tango_paired_noninferiority",
     "welch_t_test",
 ]
