@@ -10,6 +10,7 @@ from calibrax.metrics.functional.regression import (
     charbonnier_loss,
     crps,
     explained_variance,
+    h1_error,
     huber_loss,
     log_cosh_loss,
     mae,
@@ -21,6 +22,7 @@ from calibrax.metrics.functional.regression import (
     r_squared,
     r_squared_adjusted,
     relative_error,
+    relative_h1_error,
     relative_l2_error,
     rmse,
     smape,
@@ -28,7 +30,7 @@ from calibrax.metrics.functional.regression import (
 
 
 def register() -> None:
-    """Register all 14 regression metrics at import time."""
+    """Register all 19 regression metrics at import time."""
     registry = MetricRegistry()
     builtins = [
         _BuiltinMetricSpec(
@@ -99,6 +101,25 @@ def register() -> None:
             "Mean per-sample relative L2 error",
             MetricDirection.LOWER,
             MetricProperties(is_differentiable=True, is_jit_compatible=True),
+        ),
+        # A field and its gradient on both sides, called as
+        # ``fn(predictions, targets, prediction_gradients, target_gradients)``: CUSTOM keeps
+        # them out of ``calculate_all``'s ``fn(predictions, targets)`` dispatch.
+        _BuiltinMetricSpec(
+            "h1_error",
+            h1_error,
+            "Mean per-sample H1 (Sobolev) error of a field and its gradient",
+            MetricDirection.LOWER,
+            MetricProperties(is_differentiable=True, is_jit_compatible=True),
+            signature=MetricSignature.CUSTOM,
+        ),
+        _BuiltinMetricSpec(
+            "relative_h1_error",
+            relative_h1_error,
+            "Mean per-sample relative H1 (Sobolev) error",
+            MetricDirection.LOWER,
+            MetricProperties(is_differentiable=True, is_jit_compatible=True),
+            signature=MetricSignature.CUSTOM,
         ),
         _BuiltinMetricSpec(
             "explained_variance",

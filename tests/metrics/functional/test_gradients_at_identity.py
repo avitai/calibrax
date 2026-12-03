@@ -27,7 +27,12 @@ from calibrax.metrics.functional.manifold import (
     spd_log_euclidean_distance,
     stiefel_distance,
 )
-from calibrax.metrics.functional.regression import relative_error, relative_l2_error
+from calibrax.metrics.functional.regression import (
+    h1_error,
+    relative_error,
+    relative_h1_error,
+    relative_l2_error,
+)
 
 
 _VEC = jnp.array([0.3, -1.2, 2.0])
@@ -39,6 +44,7 @@ _ADJ = jnp.array([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
 _SPD = jnp.array([[2.0, 0.3], [0.3, 1.0]])
 _BASIS = jnp.linalg.qr(jax.random.normal(jax.random.key(2), (4, 2)))[0]
 _FIELDS = jax.random.normal(jax.random.key(3), (3, 4))
+_FIELD_GRADS = jax.random.normal(jax.random.key(4), (3, 4, 2))
 
 
 def _pattern(like: jax.Array, scale: float = 0.05) -> jax.Array:
@@ -93,6 +99,16 @@ CASES: dict[str, tuple[Callable[[jax.Array], jax.Array], jax.Array, jax.Array]] 
     ),
     "relative_l2_error": (
         lambda a: relative_l2_error(a, _FIELDS),
+        _FIELDS,
+        _FIELDS + _pattern(_FIELDS),
+    ),
+    "h1_error": (
+        lambda a: h1_error(a, _FIELDS, _FIELD_GRADS, _FIELD_GRADS),
+        _FIELDS,
+        _FIELDS + _pattern(_FIELDS),
+    ),
+    "relative_h1_error": (
+        lambda a: relative_h1_error(a, _FIELDS, _FIELD_GRADS, _FIELD_GRADS),
         _FIELDS,
         _FIELDS + _pattern(_FIELDS),
     ),

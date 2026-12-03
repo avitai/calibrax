@@ -2,7 +2,7 @@
 
 Calibrax provides a 4-tier metric system that covers everything from stateless
 pure functions to trainable embedding losses. The current `MetricRegistry`
-contains 156 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
+contains 158 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
 optional plugin metrics, and metric-learning losses are part of the package
 architecture, but they are not all registry entries today.
 
@@ -205,7 +205,7 @@ metrics with a shared evaluation context.
 
 | Domain | Count | Examples |
 |--------|-------|---------|
-| `general` | 17 | MSE, MAE, RMSE, mean error, R-squared, adjusted R-squared, Huber, Charbonnier, SMAPE, relative L2 |
+| `general` | 19 | MSE, MAE, RMSE, mean error, R-squared, adjusted R-squared, Huber, Charbonnier, SMAPE, relative L2, H1 (Sobolev) |
 | `classification` | 13 | Accuracy, F1, ROC-AUC, Matthews correlation, softmax cross-entropy |
 | `calibration` | 7 | Brier score, ECE, MCE, adaptive ECE, false discovery proportion, empirical power |
 | `segmentation` | 3 | IoU, Dice coefficient, pixel accuracy |

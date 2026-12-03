@@ -1,6 +1,6 @@
 # Metric Composition and Wrappers
 
-> Ran in 2.4 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.27, calibrax 0.1.17), from [`examples/metrics/composition.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/composition.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/composition.ipynb)). Run it from the repository root:
+> Ran in 2.7 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.43, calibrax 0.1.27), from [`examples/metrics/composition.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/composition.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/composition.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -273,7 +273,7 @@ if __name__ == "__main__":
       mae          = 0.212500
       rmse         = 0.226385
       r_squared    = 0.990238
-      Registry (general domain): ['charbonnier_loss', 'explained_variance', 'huber_loss', 'log_cosh_loss', 'mae', 'mape', 'max_error', 'mse', 'quantile_loss', 'r_squared', 'relative_error', 'relative_l2_error', 'rmse', 'smape']
+      Registry (general domain): ['charbonnier_loss', 'explained_variance', 'huber_loss', 'log_cosh_loss', 'mae', 'mape', 'max_error', 'mean_error', 'mse', 'quantile_loss', 'r_squared', 'relative_error', 'relative_l2_error', 'rmse', 'smape']
     === WeightedMetric ===
       Normalized weights: {'mse': 0.7, 'mae': 0.3}
       Weighted score: 0.099625
@@ -288,7 +288,7 @@ if __name__ == "__main__":
       robust_metrics:
         huber_loss                = 0.025625
         log_cosh_loss             = 0.025326
-      Groups from the registry's domains: ['audio', 'calibration', 'classification', 'clustering', 'distance', 'divergence', 'fairness', 'forecasting', 'general', 'generative', 'geometric', 'graph', 'image', 'information', 'manifold', 'ranking', 'segmentation', 'statistical', 'text', 'uncertainty']
+      Groups from the registry's domains: ['audio', 'calibration', 'classification', 'clustering', 'distance', 'divergence', 'fairness', 'forecasting', 'general', 'generative', 'geometric', 'graph', 'image', 'information', 'manifold', 'ranking', 'segmentation', 'seismic', 'statistical', 'survival', 'text', 'uncertainty']
     === ThresholdMetric (Quality Gate) ===
       mse below 0.1          value = 0.051250  passed = True
       r_squared above 0.95   value = 0.990238  passed = True
@@ -310,4 +310,4 @@ if __name__ == "__main__":
 - [Metric learning losses](metric_learning.md): contrastive, triplet, NTXent and ArcFace losses
 - [Metrics API reference](../../api-reference/metrics/index.md): the composition API
 
-<!-- substrax-notebooks: {"page": {"body": "9f06c6238bc71f9bb0ab6d03f40de4ea561bc1dced930f61e12b0550ef6104c5", "figures": {}, "record": "d6215649bd041606f5e509718430d98ee0a15e53c644b6d708957726cf08d079"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], ["text"]], "seconds": 2.4, "sha256": "27acebcbef5ef4c3f9e842ca4aa39aa57d502ff18b345d396aef993d4957abe1", "source": "examples/metrics/composition.py", "versions": {"calibrax": "0.1.17", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.27"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "7fd10bf5cc778f92306008b19ef168f85d3fc990843ac8714ddf28abd4d05812", "figures": {}, "record": "1d1f4bf04b28fb74f2d9a261a9fd17898773290eb450ee30f2b17dcfedbcbaf5"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], ["text"]], "seconds": 2.7, "sha256": "27acebcbef5ef4c3f9e842ca4aa39aa57d502ff18b345d396aef993d4957abe1", "source": "examples/metrics/composition.py", "versions": {"calibrax": "0.1.27", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.43"}}} -->

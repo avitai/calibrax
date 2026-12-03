@@ -12,6 +12,7 @@ from calibrax.metrics.functional.regression import (
     charbonnier_loss,
     crps,
     explained_variance,
+    h1_error,
     huber_loss,
     log_cosh_loss,
     mae,
@@ -19,11 +20,14 @@ from calibrax.metrics.functional.regression import (
     max_error,
     mean_error,
     mse,
+    per_sample_h1_error,
+    per_sample_relative_h1,
     per_sample_relative_l2,
     quantile_loss,
     r_squared,
     r_squared_adjusted,
     relative_error,
+    relative_h1_error,
     relative_l2_error,
     rmse,
     smape,
@@ -693,3 +697,122 @@ class TestMeanError:
         batched = jax.vmap(mean_error)(p, t)
         expected_rows = jnp.mean(p - t, axis=-1)
         np.testing.assert_allclose(np.asarray(batched), np.asarray(expected_rows), atol=1e-7)
+
+
+class TestH1Error:
+    """The H1 (Sobolev) error of a field and its gradient: Firedrake's norm, by quadrature.
+
+    ``||e||_H1^2 = sum_q w_q (e_q^2 + |grad e_q|^2)``; the default weights are the uniform
+    ``1 / Q``, the mean over the points of a domain of measure 1. Dyadic values keep the
+    arithmetic exact, so most comparisons are equalities.
+    """
+
+    def test_identical_fields_and_gradients_have_zero_error(self) -> None:
+        field = jnp.arange(8.0).reshape(2, 4) * 0.5
+        grads = jnp.arange(16.0).reshape(2, 4, 2) * 0.25
+        assert float(h1_error(field, field, grads, grads)) == 0.0
+        assert float(relative_h1_error(field, field, grads, grads)) == 0.0
+
+    def test_a_constant_offset_is_its_l2_norm(self) -> None:
+        """e = c with equal gradients: the uniform-weight norm is |c|."""
+        target = jnp.asarray([[1.0, 2.0, 3.0, 4.0]])
+        grads = jnp.zeros((1, 4, 2))
+        per_sample = per_sample_h1_error(target + 0.5, target, grads, grads)
+        assert per_sample.shape == (1,)
+        assert float(per_sample[0]) == 0.5
+
+    def test_the_gradient_term_counts_every_component(self) -> None:
+        """Equal values, gradients apart by (0.5, 0.5) at each point: sqrt(0.25 + 0.25)."""
+        field = jnp.ones((1, 4))
+        target_grads = jnp.zeros((1, 4, 2))
+        assert float(h1_error(field, field, target_grads + 0.5, target_grads)) == pytest.approx(
+            np.sqrt(0.5), rel=2 * np.finfo(np.float32).eps
+        )
+
+    def test_quadrature_weights_integrate(self) -> None:
+        """Weights summing to 4 (a domain of measure 4) double the norm; the ratio is unchanged."""
+        target = jnp.asarray([[1.0, 2.0, 3.0, 4.0]])
+        grads = jnp.zeros((1, 4, 2))
+        weights = jnp.ones(4)
+        unit = h1_error(target + 0.5, target, grads, grads)
+        scaled = h1_error(target + 0.5, target, grads, grads, quadrature_weights=weights)
+        assert float(scaled) == 2.0 * float(unit)
+        assert float(
+            relative_h1_error(target + 0.5, target, grads, grads, quadrature_weights=weights)
+        ) == float(relative_h1_error(target + 0.5, target, grads, grads))
+
+    def test_the_relative_error_divides_by_the_targets_norm(self) -> None:
+        """Target 1 with zero gradient has norm 1, so the relative error equals the absolute."""
+        target = jnp.ones((1, 4))
+        grads = jnp.zeros((1, 4, 2))
+        rel = per_sample_relative_h1(target + 0.5, target, grads, grads)
+        assert float(rel[0]) == 0.5
+
+    def test_firedrakes_norm_of_a_known_function(self) -> None:
+        """u = sin(pi x) sin(pi y) on the unit square has ||u||_H1^2 = 1/4 + pi^2/2.
+
+        The midpoint rule on an N x N grid is second order, so the error is O(1/N^2); N = 400
+        bounds it well below the 1e-4 relative tolerance used here (Firedrake's definition,
+        ``firedrake/norms.py``: ``inner(v, v) + inner(grad(v), grad(v))``).
+        """
+        n = 400
+        axis = (np.arange(n) + 0.5) / n
+        x, y = np.meshgrid(axis, axis, indexing="ij")
+        u = np.sin(np.pi * x) * np.sin(np.pi * y)
+        grad = np.stack(
+            [
+                np.pi * np.cos(np.pi * x) * np.sin(np.pi * y),
+                np.pi * np.sin(np.pi * x) * np.cos(np.pi * y),
+            ],
+            axis=-1,
+        )
+        with jax.enable_x64(True):
+            got = h1_error(
+                jnp.asarray(u.reshape(1, -1)),
+                jnp.zeros((1, n * n)),
+                jnp.asarray(grad.reshape(1, -1, 2)),
+                jnp.zeros((1, n * n, 2)),
+            )
+        assert float(got) == pytest.approx(np.sqrt(0.25 + np.pi**2 / 2), rel=1e-4)
+
+    def test_samples_flatten_and_reduce(self) -> None:
+        """Each sample flattens its points; the default reduction is the mean over samples."""
+        target = jnp.zeros((2, 2, 2))
+        grads = jnp.zeros((2, 2, 2, 3))
+        prediction = target.at[1].set(1.0)
+        per_sample = per_sample_h1_error(prediction, target, grads, grads)
+        assert per_sample.tolist() == [0.0, 1.0]
+        assert float(h1_error(prediction, target, grads, grads)) == 0.5
+
+    def test_a_zero_target_is_guarded(self) -> None:
+        zeros = jnp.zeros((1, 3))
+        grads = jnp.zeros((1, 3, 2))
+        assert bool(jnp.isfinite(relative_h1_error(jnp.ones((1, 3)), zeros, grads, grads)))
+
+    def test_mismatched_shapes_are_refused(self) -> None:
+        field = jnp.zeros((1, 4))
+        with pytest.raises(ValueError, match="Shape mismatch"):
+            h1_error(field, jnp.zeros((1, 5)), jnp.zeros((1, 4, 2)), jnp.zeros((1, 4, 2)))
+        with pytest.raises(ValueError, match="gradient"):
+            h1_error(field, field, jnp.zeros((1, 3, 2)), jnp.zeros((1, 3, 2)))
+        with pytest.raises(ValueError, match="gradient"):
+            h1_error(field, field, jnp.zeros((1, 4, 2)), jnp.zeros((1, 4, 3)))
+        with pytest.raises(ValueError, match="quadrature_weights"):
+            h1_error(
+                field,
+                field,
+                jnp.zeros((1, 4, 2)),
+                jnp.zeros((1, 4, 2)),
+                quadrature_weights=jnp.ones(3),
+            )
+
+    def test_jit_grad_vmap(self) -> None:
+        target = jnp.ones((3, 5))
+        grads = jnp.zeros((3, 5, 2))
+        pred = jnp.full((3, 5), 0.5)
+        value = jax.jit(relative_h1_error)(pred, target, grads, grads)
+        assert float(value) == 0.5
+        gradient = jax.grad(lambda p: h1_error(p, target, grads, grads))(target)
+        assert bool(jnp.all(jnp.isfinite(gradient)))
+        batched = jax.vmap(lambda p: h1_error(p, target, grads, grads))(jnp.stack([pred, target]))
+        assert batched.tolist() == [0.5, 0.0]
