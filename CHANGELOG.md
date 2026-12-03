@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `h1_error` and `relative_h1_error`, with their per-sample forms `per_sample_h1_error` and
+  `per_sample_relative_h1`: the H1 (Sobolev) error of a field from its values and gradients,
+  `sqrt(sum_q w_q (e_q^2 + |grad e_q|^2))` as Firedrake's `errornorm(..., "H1")` defines it,
+  evaluated by quadrature over each sample's points. `quadrature_weights` defaults to `1 / Q`,
+  the mean over the points of a domain of measure 1; the relative form divides by the same norm
+  of the target. Both are registered with a `CUSTOM` signature, since they take four arrays.
+
 ## [0.1.27] - 2026-12-02
 
 ### Changed

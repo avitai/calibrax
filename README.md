@@ -31,10 +31,10 @@ in one JAX package.
 
 ## Features
 
-### Metrics (156 registered Tier 0 metrics, 22 domains, 4-tier architecture)
+### Metrics (158 registered Tier 0 metrics, 22 domains, 4-tier architecture)
 
 Calibrax provides a 4-tier metric system covering the full spectrum of ML
-evaluation. The current registry contains 156 Tier 0 pure-function metrics;
+evaluation. The current registry contains 158 Tier 0 pure-function metrics;
 Tier 1-3 APIs, optional plugins, and metric-learning losses are part of the
 package architecture but are not all registered metric entries today.
 
@@ -131,7 +131,7 @@ src/calibrax/
 ├── storage/       JSON store, baselines
 ├── exporters/     W&B, MLflow, publication-ready output
 ├── metrics/
-│   ├── functional/   156 Tier 0 pure functions across 22 domains
+│   ├── functional/   158 Tier 0 pure functions across 22 domains
 │   ├── stateful/     Tier 1-2 base classes (FrozenBackboneMetric, LearnedMetric)
 │   ├── learning/     Tier 3 metric learning losses and miners
 │   ├── plugins/      Optional-dependency metrics (FID, BERTScore, LPIPS)

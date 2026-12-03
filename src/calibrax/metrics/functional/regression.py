@@ -19,6 +19,7 @@ means the same thing in every one of them.
 
 from __future__ import annotations
 
+import math
 from typing import Final
 
 import jax
@@ -831,4 +832,233 @@ def relative_l2_error(  # noqa: DOC502  # raised by reduce_values
         weights=weights,
         reduction=reduction,
         axis=axis,
+    )
+
+
+def _h1_squares(
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    prediction_gradients: ArrayLike,
+    target_gradients: ArrayLike,
+    quadrature_weights: ArrayLike | None,
+) -> tuple[jax.Array, jax.Array]:
+    """Per sample, the weighted sums of squares of the H1 error and of the target.
+
+    ``sum_q w_q (e_q^2 + |grad e_q|^2)`` and the same of the target, with ``w = 1 / Q`` (a
+    domain of measure 1) when no weights are given.
+
+    Args:
+        predictions: Predicted field, ``(n_samples, *points)``.
+        targets: Target field, the same shape.
+        prediction_gradients: Gradient of the predicted field, ``(n_samples, *points, dims)``.
+        target_gradients: Gradient of the target field, the same shape.
+        quadrature_weights: Weight of each point, the shape of ``points`` or of the field, or
+            ``None`` for ``1 / Q``.
+
+    Returns:
+        The error's and the target's sums of squares, each ``(n_samples,)``.
+
+    Raises:
+        ValueError: If shapes do not match, the gradients are not the field's shape plus one
+            axis, or the weights fit neither the points nor the field.
+    """
+    p, t = _prepare_arrays(predictions, targets)
+    gp, gt = jnp.asarray(prediction_gradients), jnp.asarray(target_gradients)
+    if gp.shape != gt.shape:
+        msg = (
+            f"the gradient arrays must have one shape: prediction_gradients {gp.shape} vs "
+            f"target_gradients {gt.shape}"
+        )
+        raise ValueError(msg)
+    if gp.ndim != p.ndim + 1 or gp.shape[:-1] != p.shape:
+        msg = (
+            f"the gradient arrays must be the field's shape {p.shape} plus one trailing axis "
+            f"of components, got {gp.shape}"
+        )
+        raise ValueError(msg)
+    batch, points = p.shape[0], int(math.prod(p.shape[1:]))
+    if quadrature_weights is None:
+        w = jnp.full((1, points), 1.0 / points, dtype=p.dtype)
+    else:
+        given = jnp.asarray(quadrature_weights, dtype=p.dtype)
+        if given.shape not in {p.shape[1:], p.shape}:
+            msg = (
+                f"quadrature_weights must have the points' shape {p.shape[1:]} or the field's "
+                f"{p.shape}, got {given.shape}"
+            )
+            raise ValueError(msg)
+        w = given.reshape(-1, points)
+    error = jnp.square(p - t).reshape(batch, points) + jnp.sum(
+        jnp.square(gp - gt), axis=-1
+    ).reshape(batch, points)
+    target = jnp.square(t).reshape(batch, points) + jnp.sum(jnp.square(gt), axis=-1).reshape(
+        batch, points
+    )
+    return jnp.sum(w * error, axis=1), jnp.sum(w * target, axis=1)
+
+
+def per_sample_h1_error(  # noqa: DOC502  # raised by _h1_squares
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    prediction_gradients: ArrayLike,
+    target_gradients: ArrayLike,
+    *,
+    quadrature_weights: ArrayLike | None = None,
+) -> jax.Array:
+    """The H1 (Sobolev) norm of each sample's error, from the field and its gradient.
+
+    ``||e||_H1 = sqrt(sum_q w_q (e_q^2 + |grad e_q|^2))``: Firedrake's ``errornorm(..., "H1")``,
+    ``int (e, e) + (grad e, grad e) dx`` (``firedrake/norms.py``), evaluated by quadrature
+    over each sample's points. The default weights ``1 / Q`` give the mean over the points
+    of a domain of measure 1; pass quadrature weights that sum to the domain's measure for
+    the integral itself. The derivative at a perfect match is 0, not NaN.
+
+    Note:
+        Direction: LOWER (0.0 = perfect).
+        Range: [0, inf).
+        Returns one value per sample; see ``h1_error`` for the mean.
+
+    Args:
+        predictions: Predicted field, ``(n_samples, *points)``.
+        targets: Target field, the same shape.
+        prediction_gradients: Gradient of the predicted field, ``(n_samples, *points, dims)``.
+        target_gradients: Gradient of the target field, the same shape.
+        quadrature_weights: Weight of each point, the shape of ``points`` or of the field, or
+            ``None`` for the uniform ``1 / Q``.
+
+    Returns:
+        Per-sample H1 errors, ``(n_samples,)``.
+
+    Raises:
+        ValueError: If shapes do not match, the gradients are not the field's shape plus one
+            axis, or the weights fit neither the points nor the field.
+    """
+    error, _ = _h1_squares(
+        predictions, targets, prediction_gradients, target_gradients, quadrature_weights
+    )
+    return safe_root(error)
+
+
+def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    prediction_gradients: ArrayLike,
+    target_gradients: ArrayLike,
+    *,
+    quadrature_weights: ArrayLike | None = None,
+) -> jax.Array:
+    """Each sample's H1 error divided by the H1 norm of its target, with the same weights.
+
+    The ratio does not depend on the domain's measure, so uniform weights give the same value
+    as any constant rescaling of them. A zero-norm target is guarded by the shared epsilon.
+
+    Note:
+        Direction: LOWER (0.0 = perfect).
+        Range: [0, inf).
+        Returns one value per sample; see ``relative_h1_error`` for the mean.
+
+    Args:
+        predictions: Predicted field, ``(n_samples, *points)``.
+        targets: Target field, the same shape.
+        prediction_gradients: Gradient of the predicted field, ``(n_samples, *points, dims)``.
+        target_gradients: Gradient of the target field, the same shape.
+        quadrature_weights: Weight of each point, the shape of ``points`` or of the field, or
+            ``None`` for the uniform ``1 / Q``.
+
+    Returns:
+        Per-sample relative H1 errors, ``(n_samples,)``.
+
+    Raises:
+        ValueError: If shapes do not match, the gradients are not the field's shape plus one
+            axis, or the weights fit neither the points nor the field.
+    """
+    error, target = _h1_squares(
+        predictions, targets, prediction_gradients, target_gradients, quadrature_weights
+    )
+    return safe_divide(safe_root(error), safe_root(target))
+
+
+def h1_error(  # noqa: DOC502  # raised by _h1_squares
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    prediction_gradients: ArrayLike,
+    target_gradients: ArrayLike,
+    *,
+    quadrature_weights: ArrayLike | None = None,
+    reduction: str = "mean",
+) -> jax.Array:
+    """Mean over samples of the per-sample H1 error (``per_sample_h1_error``).
+
+    Note:
+        Direction: LOWER (0.0 = perfect).
+        Range: [0, inf).
+
+    Args:
+        predictions: Predicted field, ``(n_samples, *points)``.
+        targets: Target field, the same shape.
+        prediction_gradients: Gradient of the predicted field, ``(n_samples, *points, dims)``.
+        target_gradients: Gradient of the target field, the same shape.
+        quadrature_weights: Weight of each point, the shape of ``points`` or of the field, or
+            ``None`` for the uniform ``1 / Q``.
+        reduction: ``"none"``, ``"mean"``, ``"sum"`` or ``"batch_sum"``.
+
+    Returns:
+        Scalar mean H1 error, or the reduced values.
+
+    Raises:
+        ValueError: If shapes do not match, the gradients are not the field's shape plus one
+            axis, or the weights fit neither the points nor the field.
+    """
+    return reduce_values(
+        per_sample_h1_error(
+            predictions,
+            targets,
+            prediction_gradients,
+            target_gradients,
+            quadrature_weights=quadrature_weights,
+        ),
+        reduction=reduction,
+    )
+
+
+def relative_h1_error(  # noqa: DOC502  # raised by _h1_squares
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    prediction_gradients: ArrayLike,
+    target_gradients: ArrayLike,
+    *,
+    quadrature_weights: ArrayLike | None = None,
+    reduction: str = "mean",
+) -> jax.Array:
+    """Mean over samples of the per-sample relative H1 error (``per_sample_relative_h1``).
+
+    Note:
+        Direction: LOWER (0.0 = perfect).
+        Range: [0, inf).
+
+    Args:
+        predictions: Predicted field, ``(n_samples, *points)``.
+        targets: Target field, the same shape.
+        prediction_gradients: Gradient of the predicted field, ``(n_samples, *points, dims)``.
+        target_gradients: Gradient of the target field, the same shape.
+        quadrature_weights: Weight of each point, the shape of ``points`` or of the field, or
+            ``None`` for the uniform ``1 / Q``.
+        reduction: ``"none"``, ``"mean"``, ``"sum"`` or ``"batch_sum"``.
+
+    Returns:
+        Scalar mean relative H1 error, or the reduced values.
+
+    Raises:
+        ValueError: If shapes do not match, the gradients are not the field's shape plus one
+            axis, or the weights fit neither the points nor the field.
+    """
+    return reduce_values(
+        per_sample_relative_h1(
+            predictions,
+            targets,
+            prediction_gradients,
+            target_gradients,
+            quadrature_weights=quadrature_weights,
+        ),
+        reduction=reduction,
     )

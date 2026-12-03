@@ -1,6 +1,6 @@
 # Metrics Quickstart
 
-> Ran in 2.7 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.27, calibrax 0.1.19), from [`examples/metrics/quickstart.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/quickstart.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/quickstart.ipynb)). Run it from the repository root:
+> Ran in 2.2 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.43, calibrax 0.1.27), from [`examples/metrics/quickstart.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/quickstart.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/quickstart.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -75,9 +75,6 @@ def individual_metrics(predictions: jax.Array, targets: jax.Array) -> dict[str, 
         "r_squared": float(r_squared(predictions, targets)),
     }
 ```
-
-    An NVIDIA GPU may be present on this machine, but a CUDA-enabled jaxlib is not installed. Falling back to cpu.
-
 
 ### Step 2: Evaluate every general metric at once
 
@@ -296,15 +293,15 @@ if __name__ == "__main__":
       rmse                      = 0.232379
       r_squared                 = 0.973000
     === Registry: all registered metric names ===
-      Total registered: 156
+      Total registered: 158
       First 10: ['accuracy', 'adaptive_calibration_error', 'adjusted_mutual_information', 'adjusted_rand_index', 'anees', 'average_precision', 'balanced_accuracy', 'bedroc', 'bleu', 'bregman_divergence']
     === Registry: metrics by domain ===
-      general              (17): ['mse', 'mae', 'rmse', 'mean_error', 'r_squared', 'r_squared_adjusted', 'mape', 'relative_error', 'relative_l2_error', 'explained_variance', 'max_error', 'huber_loss', 'charbonnier_loss', 'quantile_loss', 'log_cosh_loss', 'smape', 'crps']
+      general              (19): ['mse', 'mae', 'rmse', 'mean_error', 'r_squared', 'r_squared_adjusted', 'mape', 'relative_error', 'relative_l2_error', 'h1_error', 'relative_h1_error', 'explained_variance', 'max_error', 'huber_loss', 'charbonnier_loss', 'quantile_loss', 'log_cosh_loss', 'smape', 'crps']
       classification       (13): ['accuracy', 'precision', 'recall', 'f1_score', 'roc_auc', 'average_precision', 'log_loss', 'matthews_corrcoef', 'cohen_kappa', 'balanced_accuracy', 'specificity', 'sensitivity', 'softmax_cross_entropy']
       distance             (11): ['cosine_distance', 'euclidean_distance', 'manhattan_distance', 'chebyshev_distance', 'mahalanobis_distance', 'hamming_distance', 'minkowski_distance', 'jaccard_distance', 'poincare_distance', 'lorentz_distance', 'randers_distance']
       image                (4): ['psnr', 'ssim', 'ms_ssim', 'vendi_score']
     === Registry: Tier 0 pure functions ===
-      Count: 156
+      Count: 158
     === MetricEntry fields for 'mse' ===
       name:              mse
       tier:              pure_function
@@ -333,4 +330,4 @@ if __name__ == "__main__":
 - [Geometric metrics guide](../../user-guide/geometric-metrics.md): choosing the right metric for
   your task
 
-<!-- substrax-notebooks: {"page": {"body": "49da4fbcd955c4e71ee39dd9564e089586f9a8cd86663df7f85839dd9e2b1c51", "figures": {}, "record": "4553716bc6ca9af0eb819aeac6ee933e4e9703ce84744b2ad386c4abc62279ed"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], ["text"]], "seconds": 2.7, "sha256": "f4c7b78a30d02e2b4bc80b49324e655dec0ce0ff5e6f2f4d4c90e428dc98fa28", "source": "examples/metrics/quickstart.py", "versions": {"calibrax": "0.1.19", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.27"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "8555a4615135536b202a9cec369c1b3ae521d1655f79bbf8d65160f00d7b3e20", "figures": {}, "record": "ba60d1ba63b9502eda63f430c5339af813e63af333bd18f0646a6191f1be17cf"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], ["text"]], "seconds": 2.2, "sha256": "f4c7b78a30d02e2b4bc80b49324e655dec0ce0ff5e6f2f4d4c90e428dc98fa28", "source": "examples/metrics/quickstart.py", "versions": {"calibrax": "0.1.27", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.43"}}} -->

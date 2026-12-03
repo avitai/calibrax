@@ -101,6 +101,13 @@ def _ranking(k: int = 5) -> Call:
     return (_f32(_Stream.rng.normal(size=_N)), _binary()), {"k": k}
 
 
+def _h1_fields() -> tuple[jax.Array, ...]:
+    """Prediction and target fields (2 samples, 6 points) and their gradients in 2 dimensions."""
+    fields = [_f32(_Stream.rng.normal(size=(2, 6))) for _ in range(2)]
+    grads = [_f32(_Stream.rng.normal(size=(2, 6, 2))) for _ in range(2)]
+    return (fields[0], fields[1], grads[0], grads[1])
+
+
 # Inputs a signature cannot describe: arrays of a particular structure, or keyword arguments.
 # The clustering agreements are called as the registry calls them: predicted labels first.
 FIXTURES: dict[str, Callable[[], Call]] = {
@@ -184,6 +191,9 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         {},
     ),
     "ultrahyperbolic_distance": lambda: ((_hyperboloid(), _hyperboloid()), {"signature": (1, 2)}),
+    # A field and its gradient for prediction and target: (samples, points) and (..., dims).
+    "h1_error": lambda: (_h1_fields(), {}),
+    "relative_h1_error": lambda: (_h1_fields(), {}),
     # Points on the hyperboloid and inside the unit ball: the models these distances are defined on.
     "lorentz_distance": lambda: ((_hyperboloid(), _hyperboloid()), {}),
     "poincare_distance": lambda: (
@@ -346,7 +356,7 @@ def _close(a: object, b: object) -> bool:
 
 
 def test_every_registered_metric_is_covered() -> None:
-    assert len(ENTRIES) == 156
+    assert len(ENTRIES) == 158
     stale = sorted(set(FIXTURES) - set(IDS))
     assert stale == [], f"fixtures for unregistered metrics: {stale}"
 
