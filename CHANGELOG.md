@@ -7,6 +7,21 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.statistics.significance.holm_bonferroni_adjust`: JAX-traceable step-down
+  Holm-Bonferroni (1979) FWER adjustment compatible with `jax.jit` and `jax.vmap`.
+- `calibrax.statistics.sequential`: anytime-valid confidence sequences for bounded `[0, 1]`
+  streams (`ConfidenceSequenceResult`, `empirical_bernstein_cs` following Howard et al. 2021
+  and Waudby-Smith & Ramdas 2024 *JRSS-B* Theorem 2, and `hedged_betting_cs` following
+  Waudby-Smith & Ramdas 2024 *JRSS-B* Theorem 3), implemented via `jax.lax.scan`.
+- `calibrax.statistics.noninferiority`: host-side `float64` / SciPy
+  `tango_paired_noninferiority` (`TangoNoninferiorityResult`, Tango 1998 constrained-MLE score
+  test and inverted score confidence interval with exact binomial McNemar fallback for small
+  discordant counts at zero margin) and `evaluate_promotion_policy` (`PopulationMetricOutcome`,
+  `PromotionDecision`, `PromotionPolicyResult`, combining Berger 1982 IUT promotion with Holm
+  1979 FWER rollback).
+
 ## [0.1.28] - 2026-12-03
 
 ### Added

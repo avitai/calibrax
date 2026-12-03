@@ -189,6 +189,41 @@ def benjamini_hochberg_adjust(p_values: ArrayLike) -> jax.Array:
     return jnp.where(invalid, jnp.full_like(adjusted, jnp.nan), adjusted).reshape(p.shape)
 
 
+def holm_bonferroni_adjust(p_values: ArrayLike) -> jax.Array:
+    """Step-down Holm-Bonferroni FWER-adjusted p-values.
+
+    Computes ``p_adj_(k) = min(1, max_{r <= k} (m - r + 1) * p_(r))`` on sorted
+    p-values (Holm, *Scandinavian Journal of Statistics* 1979), compatible with
+    ``jax.jit`` and ``jax.vmap``. Out-of-range entries outside ``[0, 1]`` or
+    ``NaN`` propagate ``NaN`` across the returned array.
+
+    Args:
+        p_values: Unadjusted p-values in ``[0, 1]``.
+
+    Returns:
+        FWER-adjusted p-values with the same shape as ``p_values``.
+    """
+    p_raw = jnp.asarray(p_values)
+    out_dtype = jnp.result_type(p_raw.dtype, jnp.float32)
+    p = p_raw.astype(out_dtype)
+    flat = p.ravel()
+    m = flat.size
+    if m == 0:
+        return jnp.zeros(p.shape, dtype=out_dtype)
+
+    one = jnp.asarray(1.0, dtype=out_dtype)
+    zero = jnp.asarray(0.0, dtype=out_dtype)
+    invalid = jnp.any(jnp.isnan(flat) | (flat < zero) | (flat > one))
+    safe_flat = jnp.where(jnp.isnan(flat), one, jnp.clip(flat, zero, one))
+    order = jnp.argsort(safe_flat)
+    sorted_p = safe_flat[order]
+    multipliers = jnp.arange(m, 0, -1, dtype=out_dtype)
+    scaled = sorted_p * multipliers
+    monotone = jnp.minimum(lax.cummax(scaled, axis=0), one)
+    adjusted = jnp.zeros_like(safe_flat).at[order].set(monotone)
+    return jnp.where(invalid, jnp.full_like(adjusted, jnp.nan), adjusted).reshape(p.shape)
+
+
 def alpha_investing(  # noqa: DOC503
     p_values: ArrayLike,
     *,
