@@ -7,6 +7,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- The substrax dependency moves to the tested closed range `substrax>=0.1.43,<0.1.44`, in the
+  package's dependencies and in the `modal` and `test` extras; the example-conformance hook runs
+  from 0.1.43.
+
 ## [0.1.26] - 2026-12-01
 
 ### Changed
