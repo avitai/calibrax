@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.28] - 2026-12-03
+
 ### Added
 
 - `h1_error` and `relative_h1_error`, with their per-sample forms `per_sample_h1_error` and
