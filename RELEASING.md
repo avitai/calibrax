@@ -40,31 +40,21 @@ also runs the PyPI upload path.
    gh pr merge --rebase   # once its checks have passed
    ```
 
-6. Run the macOS workflow on the release commit `main` now holds and wait for it to pass. No push
-   or pull request runs on macOS, so this is the release's macOS check. A rebase merge gives the
-   release commit a new SHA, so `main` is pulled first, and the run watched is the dispatch on that
-   commit; `--exit-status` makes a failed run fail the step (`gh run watch` exits 0 without it).
+   macOS tests run separately on the nightly schedule (`macos.yml`) and on manual dispatch,
+   rather than blocking each release cut.
+
+6. Pull `main` and create and push an annotated tag on the merged release commit. Only the tag is
+   pushed: `main` itself changes only through pull requests.
 
    ```bash
    git switch main
    git pull --ff-only
    target_sha=$(git rev-parse HEAD)
-   gh workflow run macos.yml --ref main
-   sleep 15   # the dispatched run takes a few seconds to appear
-   run_id=$(gh run list --workflow macos.yml --event workflow_dispatch --branch main \
-     --commit "$target_sha" --limit 1 --json databaseId --jq '.[0].databaseId')
-   gh run watch "$run_id" --exit-status
-   ```
-
-7. Create and push an annotated tag on that commit. Only the tag is pushed: `main` itself changes
-   only through pull requests.
-
-   ```bash
    git tag -a vX.Y.Z -m "calibrax X.Y.Z" "$target_sha"
    git push origin vX.Y.Z
    ```
 
-8. Run `Publish to PyPI` from the tag, with `target=github-release` and `version_tag=vX.Y.Z`:
+7. Run `Publish to PyPI` from the tag, with `target=github-release` and `version_tag=vX.Y.Z`:
 
    ```bash
    gh workflow run publish.yml --ref vX.Y.Z -f target=github-release -f version_tag=vX.Y.Z

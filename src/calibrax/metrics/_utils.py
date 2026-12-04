@@ -9,15 +9,32 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.math import (
+    floor_at,
+    safe_asinh,
+    safe_divide,
+    safe_hypot,
+    safe_norm,
+    safe_root,
+    scaled_norm,
+)
 
 
 _EPSILON = 1e-8
 _EPSILON_CLIP = 1e-7
-#: The floor on a radius or a sum that divides, hyperbolix's ``MIN_NORM``: it only keeps a fully
-#: degenerate input from becoming ``0/0``, and a radius at it cancels out of the gradient.
+#: The floor on a radius or a sum that divides: keeps a fully degenerate input from
+#: becoming ``0/0``, and a radius at it cancels out of the gradient.
 _MIN_NORM = 1e-15
-#: The one root order with a dedicated primitive: `jnp.sqrt` rather than a general power.
-_SQUARE_ROOT_ORDER = 2.0
+
+__all__ = [
+    "floor_at",
+    "safe_asinh",
+    "safe_divide",
+    "safe_hypot",
+    "safe_norm",
+    "safe_root",
+    "scaled_norm",
+]
 
 
 def _shape_mismatch_message(predictions: jax.Array, targets: jax.Array) -> str:
@@ -86,314 +103,6 @@ def _prepare_class_arrays(
     if predictions_array.shape != targets_array.shape:
         raise ValueError(_shape_mismatch_message(predictions_array, targets_array))
     return predictions_array.astype(jnp.int32), targets_array.astype(jnp.int32)
-
-
-def safe_divide(
-    numerator: ArrayLike,
-    denominator: ArrayLike,
-    *,
-    eps: float = _EPSILON,
-) -> jax.Array:
-    """Division guarded against zero/near-zero denominators.
-
-    Replaces scattered ``x / (y + _EPSILON)`` patterns with a centralized,
-    consistent numerical stability guard. All metric modules should use
-    this instead of manual epsilon addition.
-
-    Args:
-        numerator: Dividend array or scalar.
-        denominator: Divisor array or scalar.
-        eps: Small constant added to denominator to prevent division by zero.
-
-    Returns:
-        Result of numerator / (denominator + eps).
-    """
-    return jnp.asarray(numerator) / (jnp.asarray(denominator) + eps)
-
-
-@jax.jit(inline=True)
-def _safe_sqrt(x: jax.Array) -> jax.Array:
-    """Square root of ``x`` with derivative ``0`` at ``±0.0`` and ``jnp.sqrt`` values elsewhere.
-
-    Args:
-        x: Array of radicands.
-
-    Returns:
-        ``jnp.sqrt(x)`` with ``+0.0`` and zero derivative at ``±0.0``.
-    """
-    at_the_singularity = x == 0.0
-    safe = jnp.where(at_the_singularity, 1.0, x)
-    return jnp.where(at_the_singularity, 0.0, jnp.sqrt(safe))
-
-
-def safe_root(x: ArrayLike, *, order: float = 2.0) -> jax.Array:
-    """The ``order``-th root of non-negative ``x``, with derivative 0 where ``x`` is 0.
-
-    The plain root's derivative is infinite at 0, so ``jax.grad`` of a distance built on it
-    is NaN at a perfect match. Following the JAX FAQ ("Gradients contain NaN where using
-    where"), the root is taken of a value guarded by an inner ``where`` and the zero case is
-    selected by an outer one; the outer ``where`` alone keeps the NaN. The derivative at 0 is
-    0, the convention of ``optax.safe_norm``.
-
-    **The predicate selects the degenerate branch, so a ``NaN`` reaches the root.** Written
-    the other way round -- selecting the root branch on ``x > 0.0`` -- a ``NaN`` fails that
-    comparison too and leaves as ``0.0``, silently converting missing data into a perfect
-    score. The convention this function cites does not do that: measured on optax 0.2.8,
-    ``safe_norm([nan, 1.0], 0.0)`` returns ``nan`` while ``safe_norm([0.0, 0.0], 0.0)``
-    returns ``0.0`` with a zero gradient, because its predicate is ``norm <= min_norm`` and
-    ``NaN`` fails ``<=``, landing on the unguarded side. This is that predicate.
-
-    **A negative ``x`` is out of contract and yields ``NaN``**, which is what the references
-    do; clamping it to zero instead would hide a domain error. Measured: ``numpy.sqrt(-4.0)`` is ``nan`` with
-    "invalid value encountered in sqrt", ``jax.numpy.sqrt(-4.0)`` is ``nan``,
-    ``scipy.spatial.distance.mahalanobis`` with an indefinite inverse-covariance is ``nan``
-    (scipy 1.17.0), and ``sklearn.metrics.pairwise_distances(metric="mahalanobis")`` with the
-    same matrix is ``nan`` (1.8.0), as is ``sklearn.covariance.EmpiricalCovariance``'s
-    squared distance. None of them raises and none clamps. ``optax`` cannot be consulted:
-    every one of its safe helpers norms or squares its input first, so none takes an
-    already-negative radicand.
-
-    Raising was not an option rather than a rejected one. A Python branch on the value is
-    ``TracerBoolConversionError`` under both ``jax.jit`` and ``jax.vmap``;
-    ``jax.experimental.checkify`` works but changes the return to ``(err, value)``, which
-    would propagate through all 24 call sites and every public metric built on them; and
-    ``jax.debug.print`` is a host callback that cannot stop the computation.
-
-    The guard is therefore exactly the singular point and nothing else: the derivative of
-    the root is infinite at zero, which is the one case needing a branch. A negative is not
-    a singularity, it is a domain error, and it now reads as one. Measured over 450
-    adversarial calls across all nine consumer modules -- magnitudes from 1e-20 to 1e20,
-    identical and near-identical inputs, ill-conditioned and singular matrices -- the only
-    radicand that ever goes negative is ``mahalanobis_distance``'s ``diff @ prec @ diff``
-    with a caller-supplied matrix that is **not** positive semi-definite. A PSD matrix never
-    does: over 200 trials per cell, identical points give exactly ``0`` and points 1e-7
-    apart give ``+4.4e-14``, and scipy returns no ``NaN`` in 500 near-identical PSD pairs
-    either. So the inputs this newly rejects are exactly the ones every reference rejects.
-    Sums of squares, absolute values raised to a power, and the two radicands ``mmd`` and
-    ``hellinger_distance`` already clamp with ``jnp.maximum(..., 0.0)`` are all unaffected.
-
-    **At order 2 the root is ``jnp.sqrt``, not ``x ** 0.5``.** The two are the same number
-    once compiled and not when interpreted: measured, jitted ``pow(x, 0.5)`` and jitted
-    ``sqrt(x)`` agree on all 1,000,000 float32 inputs tried, while eager ``pow`` lands one
-    ULP away on 691 of them. A power-based root therefore disagrees with its own compiled
-    path, which is what breaks an exact comparison between a jitted metric and an eager
-    reference. Their agreement is below HLO rather than in it: a ``sqrt`` module and a
-    ``pow(x, 0.5)`` module are two different graphs that compute the same float32. So
-    choosing the root does not preserve the graph -- it preserves every fusion count (21 of
-    21 compiled metrics, and 17 of 17 including the gradient and ``vmap`` forms) and every
-    jitted value, which is what callers can observe.
-
-    Eager is also faster, since ``sqrt`` is a hardware instruction and ``pow`` a
-    transcendental: on 262,144 elements the eager call was faster in all five paired rounds,
-    by a factor between 1.7 and 2.5 depending on machine load. At eight elements the
-    difference sits inside the measurement's own noise floor.
-
-    ``-inf`` turns on the choice of root. IEEE defines ``pow(-inf, 0.5)`` as
-    ``+inf``, so a power-based root reads a negative radicand of infinite magnitude as
-    *infinitely far apart* rather than as the domain error every smaller negative gives;
-    ``jnp.sqrt`` makes it ``NaN``, as does ``numpy.sqrt``. Only ``mahalanobis_distance``
-    with a matrix that is not positive semi-definite can form such a radicand.
-
-    Args:
-        x: Non-negative values.
-        order: The root's order; 2 is the square root, and is taken as ``jnp.sqrt`` when it
-            is a static Python number. A traced ``order`` takes the general power path.
-
-    Returns:
-        ``x ** (1 / order)`` element-wise; ``NaN`` where ``x`` is ``NaN`` or negative, and
-        ``+0.0`` at either signed zero, where the guard overrides the root's own sign.
-    """
-    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
-    # `order` is a Python float by contract, but `minkowski_distance` and
-    # `sliced_wasserstein` forward a caller's `p`, which `jit` over that argument turns into
-    # a tracer. `isinstance` decides the branch from the static value alone, so a traced
-    # order takes the general power path rather than raising on a Python `if`.
-    if isinstance(order, (int, float)) and order == _SQUARE_ROOT_ORDER:
-        return _safe_sqrt(arr)
-    at_the_singularity = arr == 0.0
-    safe = jnp.where(at_the_singularity, 1.0, arr)
-    return jnp.where(at_the_singularity, 0.0, safe ** (1.0 / order))
-
-
-def safe_norm(x: ArrayLike, *, axis: int | tuple[int, ...] | None = None) -> jax.Array:
-    """The Euclidean norm of ``x`` over ``axis`` (all elements when ``None``), zero-safe.
-
-    ``jnp.linalg.norm`` has a NaN gradient at the zero vector, which a distance reaches at a
-    perfect match; this is ``safe_root`` of the sum of squares, with gradient 0 there.
-
-    The radicand is ``sum(square(x))``, non-negative by construction, so the domain error
-    :func:`safe_root` reports for a negative is unreachable from here. A ``NaN`` in ``x``
-    still propagates, as it should. The sum of squares overflows float32 once ``|x|`` passes
-    about ``1.8e19``, as ``jnp.linalg.norm``'s does; an input that can reach that range by
-    construction takes :func:`scaled_norm`, which costs a rescale on every call.
-
-    Args:
-        x: Values.
-        axis: Axis or axes to reduce.
-
-    Returns:
-        The norm, reduced over ``axis``.
-    """
-    return safe_root(jnp.sum(jnp.square(x), axis=axis))
-
-
-# The rescaled norm family below (`_pow2_divisor`, `scaled_norm`, `safe_hypot`, `floor_at`,
-# `safe_asinh`) is ported from hyperbolix, `hyperbolix/utils/math_utils.py` at commit
-# 96aba0558e0b41e88a98b6670fa28928431720a7 (https://github.com/timoklein/hyperbolix), whose
-# docstrings carry the measurements behind each choice. `scaled_norm` is hyperbolix's
-# `safe_norm`, with calibrax's `axis` argument. hyperbolix is distributed under the MIT License:
-#
-#   Copyright (c) 2026 Timo Klein, Thomas Lang
-#
-#   Permission is hereby granted, free of charge, to any person obtaining a copy of this software
-#   and associated documentation files (the "Software"), to deal in the Software without
-#   restriction, including without limitation the rights to use, copy, modify, merge, publish,
-#   distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
-#   Software is furnished to do so, subject to the following conditions:
-#
-#   The above copyright notice and this permission notice shall be included in all copies or
-#   substantial portions of the Software.
-#
-#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
-#   BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-#   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-#   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-
-def _pow2_divisor(m: jax.Array) -> jax.Array:
-    """The power of two just below ``m``, ``2**floor(log2 m)``: an exact rescaling divisor.
-
-    Dividing and multiplying by a power of two only shifts the exponent, so the rescale adds no
-    rounding of its own while no intermediate can overflow. The divisor is built by masking the
-    mantissa bits off ``m`` (``ldexp`` lowers to an inexact ``power`` on GPU), floored at the
-    smallest normal power of two so a subnormal ``m`` cannot give ``0/0``. A zero or non-finite
-    ``m`` gives 1, which lets ``inf`` flow through as ``inf`` and ``NaN`` as ``NaN``.
-
-    Args:
-        m: The largest magnitude of the operands, already ``stop_gradient``-ed.
-
-    Returns:
-        An exact power of two, the shape of ``m``.
-    """
-    m_safe = jnp.where((m > 0.0) & jnp.isfinite(m), m, jnp.ones_like(m))
-    uint_dtype = jnp.dtype(f"uint{8 * m.dtype.itemsize}")
-    mantissa_mask = jnp.asarray((1 << jnp.finfo(m.dtype).nmant) - 1, dtype=uint_dtype)
-    bits = jax.lax.bitcast_convert_type(m_safe, uint_dtype)
-    truncated = jax.lax.bitcast_convert_type(bits & ~mantissa_mask, m.dtype)
-    return jnp.maximum(truncated, jnp.asarray(jnp.finfo(m.dtype).tiny, dtype=m.dtype))
-
-
-def scaled_norm(x: ArrayLike, *, axis: int | tuple[int, ...] | None = None) -> jax.Array:
-    """The Euclidean norm of ``x`` over ``axis``, zero-safe, with no overflow or underflow.
-
-    For an input whose squares can leave float32's range by construction, as a hyperboloid
-    point's spatial part does past geodesic radius 45 (``sinh(45) = 1.8e19``); bounded inputs
-    take :func:`safe_norm`, as hyperbolix takes its ``safe_sqrt`` wherever the input is bounded.
-    The values are divided by the power of two just below their largest magnitude before they are
-    squared (:func:`_pow2_divisor`), so the sum of squares sits in ``[1, 4n)`` however large or
-    small they are: a float32 norm of ``1e30`` or ``5e-34`` is computed, where the plain sum of
-    squares overflows to ``inf`` or flushes to ``0``. The scale is a ``stop_gradient``, so the
-    gradient is exactly ``x / ||x||``.
-
-    At ``x == 0`` the norm is exactly 0 with an exactly-zero gradient, where ``jnp.linalg.norm``'s
-    is NaN, which a distance reaches at a perfect match: the double ``where`` replaces the root's
-    argument so its infinite derivative is never formed. A ``NaN`` in ``x`` propagates and an
-    ``inf`` gives ``inf``.
-
-    Args:
-        x: Values.
-        axis: Axis or axes to reduce.
-
-    Returns:
-        The norm, reduced over ``axis``.
-    """
-    values = jnp.asarray(x)
-    scale = jax.lax.stop_gradient(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
-    divisor = _pow2_divisor(scale)
-    squares = jnp.sum((values / divisor) ** 2, axis=axis)
-    divisor = jnp.squeeze(divisor, axis=axis) if axis is not None else divisor.reshape(())
-    is_zero = jnp.squeeze(scale, axis=axis) == 0.0 if axis is not None else scale.reshape(()) == 0.0
-    squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
-    return jnp.where(is_zero, jnp.zeros_like(squares), divisor * jnp.sqrt(squares_safe))
-
-
-def safe_hypot(p: ArrayLike, q: ArrayLike) -> jax.Array:
-    """``sqrt(p**2 + q**2)`` without intermediate overflow or underflow.
-
-    The two-argument form of :func:`scaled_norm`, with the same power-of-two rescale and double
-    ``where``: exactly 0 with zero gradients at ``p == q == 0``, and no ``p**2`` is formed, so a
-    float32 ``safe_hypot(1e30, 1.0)`` is finite.
-
-    Args:
-        p: The first leg.
-        q: The second leg, broadcast against ``p``.
-
-    Returns:
-        The hypotenuse.
-    """
-    p, q = jnp.asarray(p), jnp.asarray(q)
-    scale = jax.lax.stop_gradient(jnp.maximum(jnp.abs(p), jnp.abs(q)))
-    is_zero = scale == 0.0
-    divisor = _pow2_divisor(scale)
-    squares = (p / divisor) ** 2 + (q / divisor) ** 2
-    squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
-    return jnp.where(is_zero, jnp.zeros_like(squares), divisor * jnp.sqrt(squares_safe))
-
-
-def floor_at(x: ArrayLike, min_value: ArrayLike) -> jax.Array:
-    """``max(x, min_value)`` as a ``where``, for floors on a differentiated path.
-
-    The same value as ``jnp.maximum`` for every input, a ``NaN`` included (``NaN < min_value`` is
-    false, so the ``NaN`` is kept). Its gradient avoids jax 0.11.1's ``maximum`` JVP, which tests
-    the operand for bit equality with the result and on XLA:GPU can zero a whole gradient branch
-    when the backward pass recomputes the operand 1 ulp differently (jax-ml/jax#40564, fixed by
-    jax-ml/jax#40578 after 0.11.1).
-
-    Args:
-        x: Values.
-        min_value: The floor, broadcast against ``x``.
-
-    Returns:
-        ``x`` where it is not below ``min_value``, ``min_value`` elsewhere.
-    """
-    x = jnp.asarray(x)
-    return jnp.where(x < min_value, min_value, x)
-
-
-@jax.custom_jvp
-def safe_asinh(x: ArrayLike) -> jax.Array:
-    """``asinh`` whose derivative does not overflow: ``1 / hypot(1, x)``.
-
-    The value is ``jnp.arcsinh``'s. jax's derivative rule, ``rsqrt(x * x + 1)``, forms ``x * x``,
-    which overflows float32 past ``1.8e19`` and makes the derivative exactly 0 there while the true
-    value ``~1/|x|`` is an ordinary float; this one is :func:`safe_hypot`'s, exact where the
-    builtin is finite.
-
-    Args:
-        x: Values.
-
-    Returns:
-        ``asinh(x)``.
-    """
-    return jnp.arcsinh(x)
-
-
-@safe_asinh.defjvp
-def _safe_asinh_jvp(
-    primals: tuple[jax.Array], tangents: tuple[jax.Array]
-) -> tuple[jax.Array, jax.Array]:
-    """The value and the overflow-free derivative of :func:`safe_asinh`.
-
-    Args:
-        primals: The input.
-        tangents: Its tangent.
-
-    Returns:
-        The value and its tangent.
-    """
-    (x,), (t,) = primals, tangents
-    return safe_asinh(x), t / safe_hypot(jnp.ones_like(x), x)
 
 
 def dense_labels(labels: ArrayLike, num_labels: int | None) -> tuple[jax.Array, int]:
