@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-03
+
 ### Added
 
 - `calibrax.statistics.significance.holm_bonferroni_adjust`: JAX-traceable step-down
