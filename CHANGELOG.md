@@ -22,6 +22,14 @@ and uses semantic versioning while the public API stabilizes.
   `PromotionDecision`, `PromotionPolicyResult`, combining Berger 1982 IUT promotion with Holm
   1979 FWER rollback).
 
+### Changed
+
+- `calibrax.metrics._utils`: delegate `safe_root`, `safe_norm`, `scaled_norm`, `safe_hypot`,
+  `floor_at`, `safe_asinh`, and `safe_divide` to `substrax.math` (`substrax>=0.1.44,<0.1.45`),
+  replacing additive-epsilon `safe_divide` with exact zero-bias double-`where` division.
+- `RELEASING.md`: align release cuts with nightly-only `macos.yml` execution rather than
+  running a manual pre-tag macOS dispatch.
+
 ## [0.1.28] - 2026-12-03
 
 ### Added
