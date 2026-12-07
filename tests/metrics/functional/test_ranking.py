@@ -798,3 +798,23 @@ class TestSequentialDiscoveryMetrics:
         grad = jax.grad(lambda h: sequential_discovery_nauc(h, total_actives=3))(policy)
         assert bool(jnp.all(jnp.isfinite(grad)))
         assert bool(jnp.all(grad > 0))
+
+    def test_preserves_float64_dtype_when_x64_enabled(self) -> None:
+        with jax.enable_x64(True):
+            oracle = jnp.array([1.0, 2.0, 3.0, 3.0, 3.0], dtype=jnp.float64)
+            policy = jnp.array([0.0, 1.0, 1.0, 2.0, 3.0], dtype=jnp.float64)
+            empty = jnp.zeros(0, dtype=jnp.float64)
+
+            nauc_val = sequential_discovery_nauc(policy, total_actives=3)
+            sf_val = sequential_shortfall(policy, oracle_cumulative_hits=oracle)
+            assert nauc_val.dtype == jnp.float64
+            assert sf_val.dtype == jnp.float64
+            assert float(nauc_val) == pytest.approx(5.5 / 10.5, abs=1e-14)
+            assert float(sf_val) == pytest.approx(1.0 - 5.5 / 10.5, abs=1e-14)
+
+            empty_nauc = sequential_discovery_nauc(empty, total_actives=3)
+            empty_sf = sequential_shortfall(empty, oracle_cumulative_hits=empty)
+            assert empty_nauc.dtype == jnp.float64
+            assert np.isnan(float(empty_nauc))
+            assert empty_sf.dtype == jnp.float64
+            assert np.isnan(float(empty_sf))

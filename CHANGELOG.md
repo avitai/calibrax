@@ -7,6 +7,17 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `calibrax.metrics.functional.censored_coverage_bounds`: compute the upper coverage bound via
+  the direct complement `mean((lower_pred <= observed_time) | (~event_indicator))` rather than
+  `1 - mean((lower_pred > observed_time) & event_indicator)`, eliminating `float32` 1-ULP
+  rounding inversions (`lower_bound > upper_bound`) on non-dyadic sample sizes while preserving
+  exact bit equality when uncensored.
+- `calibrax.metrics.functional.sequential_discovery_nauc` and `sequential_shortfall`: preserve
+  `float64` precision via `jnp.result_type(..., jnp.float32)` when `jax.enable_x64(True)` is
+  active instead of downcasting unconditionally to `float32`.
+
 ## [0.1.29] - 2026-12-03
 
 ### Added

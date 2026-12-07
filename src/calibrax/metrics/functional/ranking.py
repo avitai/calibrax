@@ -515,19 +515,23 @@ def sequential_discovery_nauc(
     Raises:
         ValueError: If ``budget`` is provided and is not positive.
     """
-    hits = jnp.asarray(cumulative_hits, dtype=jnp.float32).ravel()
+    hits_raw = jnp.asarray(cumulative_hits)
+    out_dtype = jnp.result_type(hits_raw.dtype, jnp.float32)
+    hits = hits_raw.astype(out_dtype).ravel()
     if budget is not None:
         if budget <= 0:
             raise ValueError(f"budget must be positive, got {budget}")
         hits = hits[:budget]
     if hits.size == 0:
-        return jnp.array(jnp.nan, dtype=jnp.float32)
+        return jnp.array(jnp.nan, dtype=out_dtype)
 
-    actives = jnp.asarray(total_actives, dtype=hits.dtype)
-    steps = jnp.arange(1, hits.size + 1, dtype=hits.dtype)
-    oracle = jnp.minimum(steps, jnp.maximum(actives, 0.0))
+    actives = jnp.asarray(total_actives, dtype=out_dtype)
+    steps = jnp.arange(1, hits.size + 1, dtype=out_dtype)
+    oracle = jnp.minimum(steps, jnp.maximum(actives, jnp.asarray(0.0, dtype=out_dtype)))
     policy_area, safe_oracle, valid = _normalized_discovery_areas(hits, oracle)
-    return jnp.where(valid & (actives > 0.0), policy_area / safe_oracle, jnp.nan)
+    return jnp.where(
+        valid & (actives > 0.0), policy_area / safe_oracle, jnp.asarray(jnp.nan, dtype=out_dtype)
+    )
 
 
 def sequential_shortfall(
@@ -555,15 +559,20 @@ def sequential_shortfall(
     Raises:
         ValueError: If ``cumulative_hits`` and ``oracle_cumulative_hits`` differ in length.
     """
-    hits = jnp.asarray(cumulative_hits, dtype=jnp.float32).ravel()
-    oracle = jnp.asarray(oracle_cumulative_hits, dtype=hits.dtype).ravel()
+    hits_raw = jnp.asarray(cumulative_hits)
+    oracle_raw = jnp.asarray(oracle_cumulative_hits)
+    out_dtype = jnp.result_type(hits_raw.dtype, oracle_raw.dtype, jnp.float32)
+    hits = hits_raw.astype(out_dtype).ravel()
+    oracle = oracle_raw.astype(out_dtype).ravel()
     if hits.size != oracle.size:
         raise ValueError(
             f"Shape mismatch: cumulative_hits has {hits.size} steps, "
             f"oracle_cumulative_hits has {oracle.size}"
         )
     if hits.size == 0:
-        return jnp.array(jnp.nan, dtype=jnp.float32)
+        return jnp.array(jnp.nan, dtype=out_dtype)
 
     policy_area, safe_oracle, valid = _normalized_discovery_areas(hits, oracle)
-    return jnp.where(valid, (safe_oracle - policy_area) / safe_oracle, jnp.nan)
+    return jnp.where(
+        valid, (safe_oracle - policy_area) / safe_oracle, jnp.asarray(jnp.nan, dtype=out_dtype)
+    )

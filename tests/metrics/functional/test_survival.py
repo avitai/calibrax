@@ -355,8 +355,28 @@ class TestCensoredCoverageBounds:
             l_pred = rng.uniform(0.0, 6.0, size=64).astype(np.float32)
             true_cov = float(np.mean(l_pred <= t_latent))
             lo_b, hi_b = censored_coverage_bounds(l_pred, t_obs, delta)
+            assert float(lo_b) <= float(hi_b)
             assert float(lo_b) <= true_cov + 1e-7
             assert true_cov <= float(hi_b) + 1e-7
+
+    def test_float32_complement_preserves_monotonicity_without_rounding_inversion(self) -> None:
+        # In float32, fl(2/3) = 0.666666687 > fl(1 - fl(1/3)) = 0.666666627; computing the
+        # direct complement P_hat(L <= T_obs or E == 0) guarantees LB <= UB and exact equality
+        # when uncensored across all non-dyadic sample sizes.
+        for n in (3, 6, 7, 9, 11, 13):
+            obs = jnp.full((n,), 2.0, dtype=jnp.float32)
+            ev_all = jnp.ones((n,), dtype=bool)
+            for k_cov in range(n + 1):
+                lower = jnp.array([1.0] * k_cov + [3.0] * (n - k_cov), dtype=jnp.float32)
+                lb, ub = censored_coverage_bounds(lower, obs, ev_all)
+                assert lb.dtype == jnp.float32
+                assert ub.dtype == jnp.float32
+                assert bool(lb == ub), f"Expected exact equality for n={n}, k={k_cov}"
+                # Partially censored: flipping one uncovered entry to censored strictly raises UB.
+                if k_cov < n:
+                    ev_part = ev_all.at[-1].set(False)
+                    lb_p, ub_p = censored_coverage_bounds(lower, obs, ev_part)
+                    assert bool(lb_p <= ub_p), f"Expected LB <= UB for n={n}, k={k_cov}"
 
     def test_empty_returns_nan_pair_and_shape_mismatch_raises(self) -> None:
         empty = jnp.zeros(0, dtype=jnp.float32)
