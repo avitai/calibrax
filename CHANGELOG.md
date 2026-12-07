@@ -7,6 +7,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Security
+
+- Upgrade locked `filelock` (`4.2.4 -> 4.3.3`) in `uv.lock` to resolve `CVE-2026-144333` through
+  `CVE-2026-144405`.
+
 ### Fixed
 
 - `calibrax.metrics.functional.censored_coverage_bounds`: compute the upper coverage bound via
