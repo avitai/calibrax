@@ -373,6 +373,5 @@ def censored_coverage_bounds(
 
     valid = valid_ev & (~jnp.any(jnp.isnan(lo) | jnp.isnan(obs)))
     lower_bound = jnp.mean((lo <= obs).astype(out_dtype))
-    known_miscovered = jnp.mean(((lo > obs) & ev).astype(out_dtype))
-    upper_bound = jnp.asarray(1.0, dtype=out_dtype) - known_miscovered
+    upper_bound = jnp.mean(((lo <= obs) | (~ev)).astype(out_dtype))
     return jnp.where(valid, lower_bound, nan_val), jnp.where(valid, upper_bound, nan_val)
