@@ -37,6 +37,7 @@ from calibrax.metrics._utils import (
     safe_norm,
     safe_root,
     sample_weights,
+    sanitize_sample_array,
     substitute_excluded,
 )
 
@@ -687,7 +688,14 @@ def smape(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC
     return jnp.mean(safe_divide(numerator, denominator))
 
 
-def crps(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_ensemble_arrays
+def crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_values
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+    weights: ArrayLike | None = None,
+    reduction: str = "mean",
+) -> jax.Array:
     """Continuous ranked probability score for ensemble forecasts.
 
     Computes the empirical ensemble CRPS:
@@ -702,18 +710,29 @@ def crps(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC5
         predictions: Forecast ensemble with shape ``(n_samples, n_members)``.
         targets: Observed targets with shape ``(n_samples,)``. A scalar target
             is accepted for a single forecast sample.
+        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or
+            ``None`` for all samples.
+        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or
+            ``None`` for unit weights.
+        reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"batch_sum"``.
 
     Returns:
-        Mean empirical CRPS as a scalar JAX array.
+        Reduced empirical CRPS as a scalar JAX array, or per-sample values when
+        ``reduction="none"``.
 
     Raises:
-        ValueError: If inputs do not have compatible ensemble forecast shapes.
+        ValueError: If inputs do not have compatible ensemble forecast shapes or
+            ``reduction`` is invalid.
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
+    pred = sanitize_sample_array(pred, mask=mask, weights=weights)
+    target = sanitize_sample_array(target, mask=mask, weights=weights)
     forecast_error = jnp.mean(jnp.abs(pred - target[:, None]), axis=1)
     pairwise = jnp.abs(pred[:, :, None] - pred[:, None, :])
     ensemble_spread = 0.5 * jnp.mean(pairwise, axis=(1, 2))
-    return jnp.mean(forecast_error - ensemble_spread)
+    return reduce_values(
+        forecast_error - ensemble_spread, mask=mask, weights=weights, reduction=reduction
+    )
 
 
 def per_sample_relative_l2(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
