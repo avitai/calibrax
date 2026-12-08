@@ -9,6 +9,25 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `calibrax.metrics.functional.sinkhorn_plan` and `SinkhornResult` (re-exported from
+  `calibrax.metrics.functional.divergence`): log-domain Sinkhorn-Knopp entropic optimal transport
+  coupling solver (Cuturi 2013; Peyre & Cuturi 2019) preconditioned by active row and column
+  minima, checking bounded-chunk coupling L1 row-marginal convergence against mass-relative
+  `threshold * sum(target_a)` (defaulting when `threshold=None` to
+  `max(1e-6, (2 * (n + m) + 30) * u)` derived from working precision `u` and problem size
+  `(n, m)`, Higham 2002, Eq. 3.4 & Eq. 4.4) every 10th step and at exact floating-point fixed-point
+  stationarity up to `max_iter`, and returning `SinkhornResult(plan, marginal_error, converged,
+  status)` with traced `int32` `substrax.solver.Status` codes (`SUCCESS`, `STALLED`, `MAX_ITERS`,
+  `NONFINITE`).
+  Supports 2D `(n, m)` and batched 3D `(batch, n, m)` costs, optional non-uniform, unequal-mass,
+  or zero-mass padded marginals (including `+inf` costs on zero-mass rows/columns), traced and
+  detached relative `regularization` (`None` or `relative_regularization=True` scaling by
+  `stop_gradient(std(cost))`), `float64` preservation under `jax.enable_x64(True)`, `O(n * m)`
+  reverse-mode memory via Jacobi-preconditioned symmetric Schur-complement implicit
+  differentiation with `substrax.math.pow2_divisor` right-hand-side rescaling, unit-roundoff
+  relative CG stopping, and zero ridge (Luise et al. 2018; Cuturi et al. 2022), and `NaN` tangent
+  refusal via `substrax.solver.guard_unconverged_tangents` for unsuccessful statuses
+  (`~is_successful(status)`).
 - Sample-level `mask` and `weights` support (plus `reduction` on additive scores) for
   `fair_crps`, `energy_score`, `spread_skill_ratio`, `ranked_probability_score`,
   `ensemble_ranked_probability_score` (`calibrax.metrics.functional.forecasting`), and `crps`
@@ -61,6 +80,9 @@ and uses semantic versioning while the public API stabilizes.
   `evaluation/metrics.py` `fair_crps` and `spread_skill_ratio`, and accepting integer and Python
   `list` inputs) while preserving `float64` precision for `float64`, weakly typed float, and
   integer inputs when `x64` is enabled and keeping explicit `float32` inputs in `float32`.
+- `calibrax.metrics.functional.sinkhorn_divergence`: preserve `float64` precision under
+  `jax.enable_x64(True)` via `jnp.result_type(..., 0.0)` and accept traced 0-D `regularization`
+  arrays instead of downcasting unconditionally to `float32`.
 - `calibrax.metrics.functional.censored_coverage_bounds`: compute the upper coverage bound via
   the direct complement `mean((lower_pred <= observed_time) | (~event_indicator))` rather than
   `1 - mean((lower_pred > observed_time) & event_indicator)`, eliminating `float32` 1-ULP
