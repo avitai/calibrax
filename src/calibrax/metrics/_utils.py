@@ -536,6 +536,54 @@ def substitute_excluded(
     return jnp.where(drop, 0.0, values)
 
 
+def sanitize_sample_array(
+    values: jax.Array,
+    *,
+    mask: ArrayLike | None,
+    weights: ArrayLike | None,
+) -> jax.Array:
+    """Neutralize sample-excluded entries along axis 0 before per-sample arithmetic.
+
+    Broadcasts sample-level ``mask`` and ``weights`` (shape ``(n_samples,)`` or
+    broadcastable to it) across trailing axes of ``values`` and delegates to
+    :func:`substitute_excluded`. An excluded ``NaN`` poisons neither the score nor its
+    gradient, while a finite zero-weighted observation keeps its value so ``d/dw`` stays
+    intact. A caller passing neither argument takes the static fast path with zero extra
+    operations.
+
+    Args:
+        values: Floating-point array whose leading axis indexes samples.
+        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or ``None``.
+        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or ``None``.
+
+    Returns:
+        ``values`` with sample-excluded entries replaced by zero.
+    """
+    if mask is None and weights is None:
+        return values
+    n_samples = values.shape[0]
+    trailing = (1,) * (values.ndim - 1)
+    keep = (
+        None
+        if mask is None
+        else jnp.broadcast_to(
+            jnp.broadcast_to(jnp.asarray(mask, dtype=bool), (n_samples,)).reshape(
+                n_samples, *trailing
+            ),
+            values.shape,
+        )
+    )
+    folded = (
+        None
+        if weights is None
+        else jnp.broadcast_to(
+            sample_weights(mask, weights, (n_samples,)).reshape(n_samples, *trailing),
+            values.shape,
+        )
+    )
+    return substitute_excluded(values, keep, folded)
+
+
 def excluded_difference(
     predictions: jax.Array,
     targets: jax.Array,

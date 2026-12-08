@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- Sample-level `mask` and `weights` support (plus `reduction` on additive scores) for
+  `fair_crps`, `energy_score`, `spread_skill_ratio`, `ranked_probability_score`,
+  `ensemble_ranked_probability_score` (`calibrax.metrics.functional.forecasting`), and `crps`
+  (`calibrax.metrics.functional.regression`), with pre-arithmetic exclusion sanitization
+  (`calibrax.metrics._utils.sanitize_sample_array`) and zero-overhead static fast paths when
+  unmasked and unweighted.
+
 ### Security
 
 - Upgrade locked `filelock` (`4.2.4 -> 4.3.3`) in `uv.lock` to resolve `CVE-2026-144333` through
