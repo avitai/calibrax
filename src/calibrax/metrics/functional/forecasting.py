@@ -16,9 +16,14 @@ References:
     * Epstein 1969 and Murphy 1971: ranked probability score and skill score.
     * Murphy 1973: the reliability component of the Brier decomposition.
     * Ferro, Richardson & Weigel 2008: the fair ensemble ranked probability score.
+    * Scheuerer & Hamill 2015, "Variogram-based proper scoring rules for
+      probabilistic forecasts of multivariate quantities" (*Mon. Wea. Rev.*
+      143(4), 1321-1334): the multivariate variogram score.
 """
 
 from __future__ import annotations
+
+import math
 
 import jax
 import jax.numpy as jnp
@@ -135,6 +140,104 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
         weights=weights,
         reduction=reduction,
     )
+
+
+def _safe_abs_power(diff: jax.Array, order: float) -> jax.Array:
+    """Compute ``|diff|**order`` with finite zero subgradient at ``diff == 0``."""
+    abs_diff = jnp.abs(diff)
+    if order == 0.5:  # noqa: PLR2004  # standard Scheuerer-Hamill square-root variogram order
+        return safe_root(abs_diff)
+    if order == 1.0:
+        return abs_diff
+    if order > 1.0:
+        return abs_diff**order
+    # For 0 < order < 1, d(|x|**order)/dx diverges at x == 0; double-where preserves
+    # exact primal 0 without biasing nonzero values by an epsilon clamp.
+    nonzero = abs_diff > 0.0
+    safe_x = jnp.where(nonzero, abs_diff, jnp.ones_like(abs_diff))
+    return jnp.where(nonzero, safe_x**order, jnp.zeros_like(abs_diff))
+
+
+def variogram_score(  # noqa: DOC502  # helpers raise ValueError
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    order: float = 0.5,
+    fair: bool = False,
+    feature_weights: ArrayLike | None = None,
+    mask: ArrayLike | None = None,
+    weights: ArrayLike | None = None,
+    reduction: str = "mean",
+) -> jax.Array:
+    """Variogram score of order ``p`` for multivariate ensembles (Scheuerer & Hamill 2015).
+
+    ``VS_p = sum_{i,j} w_{i,j} (|y_i - y_j|^p - mean_m |X_{m,i} - X_{m,j}|^p)^2``
+    averaged over samples. Unlike :func:`energy_score`, the variogram score is
+    directly sensitive to misspecified cross-component correlations.
+
+    When ``fair=True``, subtracts the unbiased finite-ensemble correction
+    ``Var_m(|X_{m,i} - X_{m,j}|^p, ddof=1) / M`` per pair ``(i, j)``, which equals
+    the pairwise fair estimator ``E_1 - 0.5 * E_2`` algebraically while reducing
+    compute and memory from ``O(N M^2 D^2)`` to ``O(N M D^2)``.
+
+    Note:
+        Direction: LOWER (0.0 = perfect).
+        Range: ``[0, inf)`` for ``fair=False``; ``(-inf, inf)`` for ``fair=True``.
+        Proper scoring rule for multivariate probabilistic forecasts.
+
+    Args:
+        predictions: Ensemble with shape ``(n_samples, n_members, n_outputs)``.
+        targets: Observed targets with shape ``(n_samples, n_outputs)``.
+        order: Positive variogram exponent ``p`` (default ``0.5`` per Scheuerer &
+            Hamill 2015).
+        fair: Subtract the finite-ensemble variance bias ``Var / M`` per pair.
+        feature_weights: Optional pairwise weight matrix of shape
+            ``(n_outputs, n_outputs)``; defaults to all ones.
+        mask: Samples to keep (boolean, shape ``(n_samples,)`` or scalar), or
+            ``None`` for all samples.
+        weights: Per-sample weights (shape ``(n_samples,)`` or scalar), or
+            ``None`` for unit weights.
+        reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"batch_sum"``.
+
+    Returns:
+        Reduced variogram score as a scalar JAX array, or per-sample values when
+        ``reduction="none"``.
+
+    Raises:
+        ValueError: If ``order`` is not finite and positive, ``predictions`` /
+            ``targets`` do not have compatible multivariate ensemble shapes,
+            ``feature_weights`` does not have shape ``(n_outputs, n_outputs)``,
+            ``mask`` / ``weights`` are not per sample, or ``reduction`` is invalid.
+    """
+    if isinstance(order, bool) or not math.isfinite(order) or order <= 0.0:
+        msg = f"order must be a finite positive float, got {order}"
+        raise ValueError(msg)
+    pred, target = _prepare_multivariate_ensemble_arrays(predictions, targets)
+    n_outputs = pred.shape[2]
+    pair_weights: jax.Array | None = None
+    if feature_weights is not None:
+        raw_fw = jnp.asarray(feature_weights)
+        if raw_fw.shape != (n_outputs, n_outputs):
+            msg = f"feature_weights must have shape {(n_outputs, n_outputs)}, got {raw_fw.shape}"
+            raise ValueError(msg)
+        pred, target, pair_weights = _promote_working_float(pred, target, raw_fw)
+
+    pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
+    divisor = _per_sample_pow2_divisor(pred, target)
+    pred_s = pred / divisor[:, None, None]
+    target_s = target / divisor[:, None]
+
+    pred_pair = _safe_abs_power(pred_s[:, :, :, None] - pred_s[:, :, None, :], order)
+    obs_pair = _safe_abs_power(target_s[:, :, None] - target_s[:, None, :], order)
+    mean_pair = jnp.mean(pred_pair, axis=1)
+    pair_sq = (obs_pair - mean_pair) ** 2
+    if fair:
+        pair_sq = pair_sq - jnp.var(pred_pair, axis=1, ddof=1) / pred_s.shape[1]
+    if pair_weights is not None:
+        pair_sq = pair_sq * pair_weights[None, :, :]
+    scale_back = divisor if order == 0.5 else divisor ** (2.0 * order)  # noqa: PLR2004
+    per_sample = scale_back * jnp.sum(pair_sq, axis=(-2, -1))
+    return reduce_values(per_sample, mask=mask, weights=weights, reduction=reduction)
 
 
 def rank_histogram(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_ensemble_arrays

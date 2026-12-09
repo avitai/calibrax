@@ -154,6 +154,10 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         (_f32(_Stream.rng.normal(size=(8, 5, 2))), _f32(_Stream.rng.normal(size=(8, 2)))),
         {},
     ),
+    "variogram_score": lambda: (
+        (_f32(_Stream.rng.normal(size=(8, 5, 3))), _f32(_Stream.rng.normal(size=(8, 3)))),
+        {},
+    ),
     "ensemble_ranked_probability_score": lambda: (
         (_f32(_Stream.rng.normal(size=(_N, 6))), _f32(_Stream.rng.normal(size=_N))),
         {"thresholds": jnp.array([-0.5, 0.0, 0.5])},
@@ -360,7 +364,7 @@ def _close(a: object, b: object) -> bool:
 
 
 def test_every_registered_metric_is_covered() -> None:
-    assert len(ENTRIES) == 158
+    assert len(ENTRIES) == 159
     stale = sorted(set(FIXTURES) - set(IDS))
     assert stale == [], f"fixtures for unregistered metrics: {stale}"
 

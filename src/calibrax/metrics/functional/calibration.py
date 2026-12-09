@@ -21,7 +21,14 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
-from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_divide
+from calibrax.metrics._utils import (
+    _EPSILON,
+    _prepare_arrays,
+    _promote_working_float,
+    excluded_difference,
+    reduce_values,
+    safe_divide,
+)
 from calibrax.statistics.ranks import decimal_fraction, discrete_bh_count_thresholds
 
 
@@ -69,7 +76,15 @@ def _bin_predictions(
     return bin_accuracies, bin_confidences, bin_counts, bin_edges
 
 
-def brier_score(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
+def brier_score(  # noqa: DOC502  # raised by _prepare_arrays, reduce_values
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+    weights: ArrayLike | None = None,
+    reduction: str = "mean",
+    axis: int | tuple[int, ...] | None = None,
+) -> jax.Array:
     """Brier score: mean squared error between probabilities and outcomes.
 
     Note:
@@ -79,14 +94,22 @@ def brier_score(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
         distribution.
 
     Args:
-        predictions: Predicted probabilities in [0, 1].
-        targets: Binary ground truth (0 or 1).
+        predictions: Predicted probabilities in ``[0, 1]``.
+        targets: Binary ground truth (``0`` or ``1``), matching ``predictions``'s shape.
+        mask: Elements to keep (boolean, broadcastable), or ``None`` for all.
+        weights: Element weights (broadcastable), or ``None`` for unit weights.
+        reduction: ``"none"``, ``"mean"``, ``"sum"`` or ``"batch_sum"``.
+        axis: Axis or axes for ``"mean"`` and ``"sum"``.
 
     Returns:
-        Brier score as a scalar value.
+        Brier score as a scalar value, or the reduced values.
+
+    Raises:
+        ValueError: If shapes do not match or ``reduction`` is invalid.
     """
-    p, t = _prepare_arrays(predictions, targets)
-    return jnp.mean((p.ravel() - t.ravel()) ** 2)
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
+    diff = excluded_difference(p, t, mask=mask, weights=weights)
+    return reduce_values(diff**2, mask=mask, weights=weights, reduction=reduction, axis=axis)
 
 
 def expected_calibration_error(

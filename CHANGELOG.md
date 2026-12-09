@@ -28,6 +28,23 @@ and uses semantic versioning while the public API stabilizes.
   relative CG stopping, and zero ridge (Luise et al. 2018; Cuturi et al. 2022), and `NaN` tangent
   refusal via `substrax.solver.guard_unconverged_tangents` for unsuccessful statuses
   (`~is_successful(status)`).
+- `calibrax.metrics.functional.variogram_score` (Scheuerer & Hamill 2015, registered in
+  `MetricRegistry`): multivariate ensemble variogram score of positive order `p` with optional
+  pairwise `feature_weights`, exact `O(N M D^2)` fair finite-ensemble variance correction
+  (`fair=True`), `substrax.math.pow2_divisor` scale invariance, finite zero subgradients at tied
+  components, and per-sample `mask`/`weights`/`reduction`.
+- Element-wise `mask`, `weights`, `reduction`, and `axis` support on
+  `calibrax.metrics.functional.brier_score`, preserving `float64` precision under
+  `jax.enable_x64(True)` and neutralizing masked or zero-weighted non-finite elements before
+  squaring.
+- `calibrax.statistics.diebold_mariano_test` and `DieboldMarianoResult` (Diebold & Mariano 1995;
+  Harvey, Leybourne & Newbold 1997): equal predictive accuracy test for serially correlated
+  `h`-step-ahead forecast loss differentials with HLN small-sample Student-`t_{T-1}` scaling and
+  either truncated rectangular or positive semi-definite Newey-West Bartlett long-run variance
+  estimation.
+- Contiguous time-series block resampling (`block_length`, `block_method="circular"|"moving"`) on
+  `calibrax.statistics.bootstrap_interval` (Kuensch 1989; Politis & Romano 1992), preserving
+  `jax.jit` compilation and `jax.lax.map(..., batch_size=...)` `O(batch_size * n)` memory scaling.
 - Sample-level `mask` and `weights` support (plus `reduction` on additive scores) for
   `fair_crps`, `energy_score`, `spread_skill_ratio`, `ranked_probability_score`,
   `ensemble_ranked_probability_score` (`calibrax.metrics.functional.forecasting`), and `crps`
