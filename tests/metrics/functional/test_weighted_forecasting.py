@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import nnx
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics import MetricCollection, MetricRegistry, MetricSignature
@@ -664,6 +665,93 @@ class TestFloat64PreservationUnderX64:
             )
 
 
+class TestSharedCrpsKernelAndReverseModeMemory:
+    """Shared CRPS kernel fuses antisymmetric spread JVP without O(N * M^2) tape buffers."""
+
+    def test_reverse_mode_avoids_quadratic_member_temp_allocation(self) -> None:
+        p_aval = jax.ShapeDtypeStruct((65_536, 32), jnp.float32)
+        t_aval = jax.ShapeDtypeStruct((65_536,), jnp.float32)
+        w_aval = jax.ShapeDtypeStruct((65_536,), jnp.float32)
+        # Two (n_samples, n_members) = (65_536, 32) float32 buffers occupy
+        # 2 * 65_536 * 32 * 4 = 16 MiB, whereas a single (65_536, 32, 32) float32
+        # pairwise buffer occupies 256 MiB (> 268 MiB with int8 signs unfused).
+        ceiling_bytes = 2 * 65_536 * 32 * 4
+        for fn in (fair_crps, crps):
+            bwd_ma = jax.jit(jax.grad(fn)).lower(p_aval, t_aval).compile().memory_analysis()
+            assert bwd_ma is not None
+            assert bwd_ma.temp_size_in_bytes < ceiling_bytes
+
+            weighted_ma = (
+                jax.jit(
+                    jax.grad(
+                        lambda p, t, w, _fn=fn: _fn(p, t, weights=w),
+                        argnums=(0, 2),
+                    )
+                )
+                .lower(p_aval, t_aval, w_aval)
+                .compile()
+                .memory_analysis()
+            )
+            assert weighted_ma is not None
+            assert weighted_ma.temp_size_in_bytes < ceiling_bytes
+
+    def test_tie_and_distinct_gradients_match_antisymmetric_subgradient(self) -> None:
+        with jax.enable_x64(True):
+            pred64 = jnp.array(
+                [
+                    [2.0, 2.0, 2.0, 2.0],
+                    [1.0, 2.0, 2.0, 5.0],
+                    [-0.0, 0.0, 1.5, -1.5],
+                    [-1.2, 0.4, 1.7, 3.1],
+                ],
+                dtype=jnp.float64,
+            )
+            target64 = jnp.array([0.5, 1.5, 0.25, 0.9], dtype=jnp.float64)
+            m = pred64.shape[1]
+
+            # Cross-check sign-sum identity sum_j sign(x_i - x_j) == 2 * midrank_i - (M + 1).
+            less = jnp.sum(pred64[:, :, None] > pred64[:, None, :], axis=2)
+            equal_other = jnp.sum(pred64[:, :, None] == pred64[:, None, :], axis=2) - 1
+            midrank = 1.0 + less + 0.5 * equal_other
+            np.testing.assert_array_equal(
+                np.asarray(jnp.sum(jnp.sign(pred64[:, :, None] - pred64[:, None, :]), axis=2)),
+                np.asarray(2.0 * midrank - (m + 1.0)),
+            )
+
+            for fn, div in ((fair_crps, m * (m - 1)), (crps, m * m)):
+                err_subgrad = jnp.sign(pred64 - target64[:, None]) / m
+                spread_subgrad = (
+                    jnp.sum(jnp.sign(pred64[:, :, None] - pred64[:, None, :]), axis=2) / div
+                )
+                expected_grad = (err_subgrad - spread_subgrad) / pred64.shape[0]
+                k_sub = mixed_condition_number(
+                    lambda e_t, s_t: (e_t - s_t) / pred64.shape[0],
+                    err_subgrad,
+                    spread_subgrad,
+                )
+                k_tie = mixed_condition_number(
+                    lambda n_s: jnp.full((4,), 1.0 / (m * n_s), dtype=jnp.float64),
+                    jnp.float64(pred64.shape[0]),
+                )
+
+                got_grad = jax.grad(fn)(pred64, target64)
+                got_fwd = jax.jacfwd(lambda p, _fn=fn: _fn(p, target64))(pred64)
+                chex.assert_tree_all_finite((got_grad, got_fwd))
+                assert_forward_error(
+                    got_grad, expected_grad, condition=k_sub, what="CRPS reverse subgradient"
+                )
+                assert_forward_error(
+                    got_fwd, expected_grad, condition=k_sub, what="CRPS forward subgradient"
+                )
+                # All-equal members contribute zero spread gradient, leaving pure forecast-error sign.
+                assert_forward_error(
+                    got_grad[0],
+                    jnp.full((4,), 1.0 / (m * pred64.shape[0]), dtype=jnp.float64),
+                    condition=k_tie,
+                    what="CRPS all-tie subgradient",
+                )
+
+
 class TestAtomicSampleRowSanitizationShapesAndNnx:
     """Atomic row sanitization at zero weight, per-sample shape refusals, and NNX training."""
 
@@ -922,6 +1010,60 @@ class TestAtomicSampleRowSanitizationShapesAndNnx:
         assert float(weighted_val) == 0.0
         np.testing.assert_array_equal(np.asarray(unweighted_grad), np.zeros((2, 3), np.float32))
         np.testing.assert_array_equal(np.asarray(weighted_grad), np.zeros((2, 3), np.float32))
+
+    @pytest.mark.parametrize(
+        ("fn", "np_per_sample"),
+        [
+            (fair_crps, _np_fair_crps_per_sample),
+            (crps, _np_crps_per_sample),
+        ],
+        ids=["fair_crps", "crps"],
+    )
+    def test_zero_weight_near_float32_max_does_not_overflow_to_nan(
+        self,
+        fn: Callable[..., jax.Array],
+        np_per_sample: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    ) -> None:
+        huge = jnp.float32(3.0e38)
+        half_huge = jnp.float32(1.5e38)
+        # Asymmetric [huge, 0.5*huge, -huge] against target -huge scores +0.5*huge = 1.5e38 for
+        # fair_crps and +(13/18)*huge for crps, so dropping row 0 would collapse d/dw_0 by 10^38.
+        pred_ens = jnp.array(
+            [[huge, half_huge, -huge], [0.5, 0.8, 1.1], [1.0, 1.3, 1.6]], jnp.float32
+        )
+        target_ens = jnp.array([-huge, -1.5, 4.0], jnp.float32)
+        weights = jnp.array([0.0, 1.0, 2.0], jnp.float32)
+
+        val, (grad_p, grad_w) = jax.value_and_grad(
+            lambda p, w: fn(p, target_ens, weights=w),
+            argnums=(0, 1),
+        )(pred_ens, weights)
+        chex.assert_tree_all_finite((val, grad_p, grad_w))
+        p_np = np.asarray(pred_ens, dtype=np.float64)
+        t_np = np.asarray(target_ens, dtype=np.float64)
+        w_np = np.asarray(weights, dtype=np.float64)
+        per_s_np = np_per_sample(p_np, t_np)
+        assert per_s_np[0] > 1.0e38
+        ref_val = float(np.sum(w_np[1:] * per_s_np[1:]) / np.sum(w_np[1:]))
+        ref_dw0 = _np_weighted_mean_influence_dw0(per_s_np, w_np)
+        assert ref_dw0 > 1.0e37
+        with jax.enable_x64(True):
+            p64 = pred_ens.astype(jnp.float64)
+            t64 = target_ens.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_val = mixed_condition_number(
+                lambda p, t, w: fn(p, t, weights=w), p64[1:], t64[1:], w64[1:]
+            )
+            k_dw0 = mixed_condition_number(
+                lambda p, t, w: jax.grad(lambda w_: fn(p, t, weights=w_))(w)[0],
+                p64,
+                t64,
+                w64,
+            )
+        assert_forward_error(val, ref_val, condition=k_val, what=f"zero-weight 3e38 {fn.__name__}")
+        assert_forward_error(
+            grad_w[0], ref_dw0, condition=k_dw0, what=f"zero-weight 3e38 {fn.__name__} d/dw_0"
+        )
 
     @pytest.mark.parametrize(
         "scale_mag",
@@ -1300,3 +1442,36 @@ class TestAtomicSampleRowSanitizationShapesAndNnx:
             ranked_probability_score(
                 probs_3d, targets_2d, weights=jnp.ones((3, 4, 5), dtype=jnp.float32)
             )
+
+    def test_flax_nnx_value_and_grad_step_with_weighted_fair_crps(self) -> None:
+        class _EnsembleForecaster(nnx.Module):
+            def __init__(self, in_features: int, n_members: int, *, rngs: nnx.Rngs) -> None:
+                self.proj = nnx.Linear(in_features, n_members, rngs=rngs)
+
+            def __call__(self, x: jax.Array) -> jax.Array:
+                return self.proj(x)
+
+        rng = np.random.default_rng(77)
+        x = jnp.asarray(rng.standard_normal((24, 4)), dtype=jnp.float32)
+        y = jnp.asarray(x[:, 0] * 1.5 - 0.4 * x[:, 1], dtype=jnp.float32)
+        weights = jnp.asarray(rng.uniform(0.5, 2.0, size=24), dtype=jnp.float32).at[1].set(0.0)
+        mask = jnp.asarray(np.arange(24) % 6 != 0)
+        # Row 0 is masked out (mask[0] == False) and row 1 carries zero weight; both targets are NaN.
+        y_masked = y.at[0].set(jnp.nan).at[1].set(jnp.nan)
+
+        model = _EnsembleForecaster(4, 5, rngs=nnx.Rngs(0))
+
+        @nnx.jit
+        def loss_and_grad(m: _EnsembleForecaster) -> tuple[jax.Array, nnx.State]:
+            return nnx.value_and_grad(
+                lambda mod: fair_crps(mod(x), y_masked, mask=mask, weights=weights)
+            )(m)
+
+        loss_before, grads = loss_and_grad(model)
+        assert bool(jnp.isfinite(loss_before))
+        for leaf in jax.tree.leaves(grads):
+            assert bool(jnp.all(jnp.isfinite(leaf)))
+        updated_params = jax.tree.map(lambda p, g: p - 0.2 * g, nnx.state(model, nnx.Param), grads)
+        nnx.update(model, updated_params)
+        loss_after, _ = loss_and_grad(model)
+        assert float(loss_after) < float(loss_before)
