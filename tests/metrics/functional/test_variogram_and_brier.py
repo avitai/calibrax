@@ -217,13 +217,52 @@ class TestVariogramScore:
         assert bool(jnp.all(jnp.isfinite(gp)))
         assert bool(jnp.all(jnp.isfinite(gw)))
 
-        # Extreme magnitudes rescale via pow2_divisor without overflow or underflow.
+        # Extreme magnitudes rescale via pow2_divisor without overflow or underflow,
+        # including orders != 0.5 where divisor**(2*order) alone would overflow.
         for scale in (5e17, 5e-18):
             p_sc = jnp.asarray(pred_np * scale, dtype=jnp.float32)
             t_sc = jnp.asarray(target_np * scale, dtype=jnp.float32)
             v_sc, g_sc = jax.value_and_grad(variogram_score)(p_sc, t_sc)
             assert bool(jnp.isfinite(v_sc))
             assert bool(jnp.all(jnp.isfinite(g_sc)))
+
+        # Regression cases where divisor**(2*order) overflows while the true score is representable.
+        rng_ext = np.random.default_rng(0)
+        base_p = 4.0 + 0.05 * rng_ext.standard_normal((1, 6, 4))
+        base_t = 4.0 + 0.05 * rng_ext.standard_normal((1, 4))
+        for mag_exp, order in ((66, 1.0), (88, 0.75), (43, 1.5)):
+            mag32 = np.float32(2.0**mag_exp)
+            p32 = jnp.asarray((base_p * mag32).astype(np.float32))
+            t32 = jnp.asarray((base_t * mag32).astype(np.float32))
+            got32, grad32 = jax.value_and_grad(
+                lambda p, t=t32, o=order: variogram_score(p, t, order=o)
+            )(p32)
+            assert bool(jnp.isfinite(got32))
+            assert bool(jnp.all(jnp.isfinite(grad32)))
+            ref = float(
+                np.mean(
+                    _naive_variogram_float64(
+                        np.asarray(p32, dtype=np.float64),
+                        np.asarray(t32, dtype=np.float64),
+                        order=order,
+                    )
+                )
+            )
+            assert_forward_error(
+                got32, ref, condition=25.0, what=f"extreme float32 variogram(order={order})"
+            )
+
+        with jax.enable_x64(True):
+            mag64 = 2.0**514
+            p64 = jnp.asarray(base_p * mag64, dtype=jnp.float64)
+            t64 = jnp.asarray(base_t * mag64, dtype=jnp.float64)
+            got64 = variogram_score(p64, t64, order=1.0)
+            assert bool(jnp.isfinite(got64))
+            ref_unit = float(np.mean(_naive_variogram_float64(base_p, base_t, order=1.0)))
+            ref_scaled = mag64 * (mag64 * ref_unit)
+            assert_forward_error(
+                got64, ref_scaled, condition=25.0, what="extreme float64 variogram(order=1.0)"
+            )
 
         # Registry entry exists and is marked proper + differentiable.
         entry = MetricRegistry().get("variogram_score")
