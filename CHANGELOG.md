@@ -76,6 +76,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.statistics.nadeau_bengio_t_test` and `calibrax.statistics.diebold_mariano_test`:
+  evaluate the constant-series cutoff in the ``float64`` working precision of the test arithmetic
+  (``se_iid <= 10 * eps_64 * |mean_diff|``) via shared paired-test helpers in
+  `calibrax.statistics._numerics`, preventing ``float32`` series with real differentials from
+  collapsing to ``statistic = 0.0`` and ``p_value = 1.0``.
 - `fair_crps`, `energy_score` (`calibrax.metrics.functional.forecasting`), and `crps`,
   `per_sample_relative_l2`, `relative_l2_error` (`calibrax.metrics.functional.regression`):
   rescale 1- and 0-homogeneous per-sample norms and differences unconditionally by each sample's

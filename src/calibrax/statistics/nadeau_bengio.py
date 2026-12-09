@@ -19,7 +19,12 @@ from scipy.stats import t as student_t
 from substrax.records import read_record
 from substrax.typing import JsonValue
 
-from calibrax.statistics._numerics import _higham_gamma, _MIN_SAMPLE_SIZE
+from calibrax.statistics._numerics import (
+    _is_essentially_constant,
+    _location_test_p_and_ci,
+    _MIN_SAMPLE_SIZE,
+    _validate_paired_series,
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -113,34 +118,6 @@ def _resolve_split_ratio(
     return _ratio_from_counts(n_train, n_test)
 
 
-def _student_t_p_and_ci(
-    mean_diff: float,
-    se: float,
-    df: int,
-    *,
-    alpha: float,
-    alternative: Literal["two-sided", "greater", "less"],
-) -> tuple[float, float, float, float]:
-    """Compute ``(statistic, p_value, ci_lower, ci_upper)`` with exact ``se == 0`` handling."""
-    if se == 0.0:
-        t_stat = 0.0 if mean_diff == 0.0 else math.copysign(math.inf, mean_diff)
-        if alternative == "two-sided":
-            return t_stat, (1.0 if mean_diff == 0.0 else 0.0), mean_diff, mean_diff
-        if alternative == "greater":
-            return t_stat, (0.0 if mean_diff > 0.0 else 1.0), mean_diff, math.inf
-        return t_stat, (0.0 if mean_diff < 0.0 else 1.0), -math.inf, mean_diff
-
-    t_stat = mean_diff / se
-    if alternative == "two-sided":
-        p_val = float(2.0 * student_t.sf(abs(t_stat), df))
-        half = float(student_t.ppf(1.0 - alpha / 2.0, df)) * se
-        return t_stat, p_val, mean_diff - half, mean_diff + half
-    t_crit = float(student_t.ppf(1.0 - alpha, df)) * se
-    if alternative == "greater":
-        return t_stat, float(student_t.sf(t_stat, df)), mean_diff - t_crit, math.inf
-    return t_stat, float(student_t.cdf(t_stat, df)), -math.inf, mean_diff + t_crit
-
-
 def _student_t_rope_probabilities(
     mean_diff: float, se: float, df: int, rope: float
 ) -> tuple[float, float, float]:
@@ -174,16 +151,6 @@ def _student_t_rope_probabilities(
     return p_left, p_rope, p_right
 
 
-def _check_alpha_and_rope(alpha: float, rope: float, *, alternative: str) -> None:
-    """Validate ``alpha``, ``rope``, and ``alternative`` arguments."""
-    if not (0.0 < alpha < 1.0):
-        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
-    if alternative not in ("two-sided", "greater", "less"):
-        raise ValueError(f"Unsupported alternative: {alternative!r}")
-    if not math.isfinite(rope) or rope < 0.0:
-        raise ValueError(f"rope must be finite and non-negative, got {rope}")
-
-
 def _validate_nadeau_bengio_inputs(
     scores_a: HostArrayLike | ArrayLike,
     scores_b: HostArrayLike | ArrayLike,
@@ -191,24 +158,19 @@ def _validate_nadeau_bengio_inputs(
     alpha: float,
     alternative: str,
     rope: float,
-) -> tuple[np.ndarray, np.ndarray, np.dtype[np.floating]]:
-    """Validate paired split score arrays, test hyperparameters, and input precision."""
-    raw_a = np.asarray(scores_a)
-    raw_b = np.asarray(scores_b)
-    float_dtypes = [x.dtype for x in (raw_a, raw_b) if np.issubdtype(x.dtype, np.floating)]
-    work_dtype = np.dtype(np.result_type(*float_dtypes)) if float_dtypes else np.dtype(np.float64)
-    a = raw_a.astype(np.float64)
-    b = raw_b.astype(np.float64)
-    if (a.ndim, b.ndim) != (1, 1) or a.shape != b.shape:
-        raise ValueError(
-            f"scores_a and scores_b must be 1-D arrays of identical shape, got {a.shape}, {b.shape}"
-        )
-    if a.size < _MIN_SAMPLE_SIZE:
-        raise ValueError(f"nadeau_bengio_t_test requires at least 2 paired scores, got {a.size}")
-    if not np.all(np.isfinite(a) & np.isfinite(b)):
-        raise ValueError("scores_a and scores_b must contain finite values")
-    _check_alpha_and_rope(alpha, rope, alternative=alternative)
-    return a, b, work_dtype
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate paired split score arrays and Nadeau-Bengio hyperparameters."""
+    a, b = _validate_paired_series(
+        scores_a,
+        scores_b,
+        names="scores_a and scores_b",
+        min_size_message="nadeau_bengio_t_test requires at least 2 paired scores",
+        alpha=alpha,
+        alternative=alternative,
+    )
+    if not math.isfinite(rope) or rope < 0.0:
+        raise ValueError(f"rope must be finite and non-negative, got {rope}")
+    return a, b
 
 
 def nadeau_bengio_t_test(  # noqa: PLR0913, DOC502
@@ -229,9 +191,8 @@ def nadeau_bengio_t_test(  # noqa: PLR0913, DOC502
     subsampling paired differences via ``SE = sqrt((1 / J + n_test / n_train) * s_d^2)``
     with ``df = J - 1`` (Nadeau and Bengio, *Mach. Learn.* 2003, Eq. 14) and computes
     closed-form Student-t posterior ROPE probabilities ``(p_left, p_rope, p_right)``
-    (Benavoli et al., *JMLR* 2017). Zero-variance cutoffs are bounded in the input
-    working floating-point precision via Higham (*Accuracy and Stability of Numerical
-    Algorithms*, 2nd ed., Eq. 3.4) ``|fl(sum x_i) - sum x_i| <= gamma_{n-1} sum |x_i|``.
+    (Benavoli et al., *JMLR* 2017). Essentially constant series are detected in
+    ``float64`` working precision (``se_iid <= 10 * eps_64 * |mean_diff|``).
 
     Specify the test-to-train overlap correction via **exactly one** of ``test_fraction``
     (``rho = f / (1 - f)``), ``n_folds`` (``rho = 1 / (n_folds - 1)`` for repeated K-fold
@@ -258,7 +219,7 @@ def nadeau_bengio_t_test(  # noqa: PLR0913, DOC502
             split-ratio arguments are missing or ambiguous, or ``alpha``/``rope``/
             ``alternative`` are out of range.
     """
-    a, b, work_dtype = _validate_nadeau_bengio_inputs(
+    a, b = _validate_nadeau_bengio_inputs(
         scores_a, scores_b, alpha=alpha, alternative=alternative, rope=rope
     )
     rho = _resolve_split_ratio(
@@ -269,16 +230,13 @@ def nadeau_bengio_t_test(  # noqa: PLR0913, DOC502
     df = n_splits - 1
     mean_diff = float(np.mean(diffs))
     var_d = float(np.var(diffs, ddof=1))
-    scale = float(np.max(np.abs(a) + np.abs(b)))
-    tol = _higham_gamma(n_splits + 2, work_dtype) * scale
-    if scale == 0.0 or var_d <= (float(n_splits) / float(df)) * (tol * tol):
+    se_iid = math.sqrt(var_d / float(n_splits))
+    if _is_essentially_constant(se_iid, mean_diff):
         var_d = 0.0
-        if abs(mean_diff) <= tol:
-            mean_diff = 0.0
     se = math.sqrt((1.0 / float(n_splits) + rho) * var_d)
 
-    t_stat, p_val, ci_lo, ci_hi = _student_t_p_and_ci(
-        mean_diff, se, df, alpha=alpha, alternative=alternative
+    t_stat, p_val, ci_lo, ci_hi = _location_test_p_and_ci(
+        mean_diff, se, student_t(df), alpha=alpha, alternative=alternative
     )
     rope_probs = _student_t_rope_probabilities(mean_diff, se, df, rope)
     return NadeauBengioResult(

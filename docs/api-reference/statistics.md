@@ -41,6 +41,10 @@ exact non-central Student-t power and minimum detectable effect calculations.
 
 ::: calibrax.statistics.nadeau_bengio
 
+## Diebold-Mariano Equal Predictive Accuracy Test
+
+::: calibrax.statistics.diebold_mariano
+
 ## Repeated-Measures ANOVA & Tukey HSD
 
 ::: calibrax.statistics.tukey
