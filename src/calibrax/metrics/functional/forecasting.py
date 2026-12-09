@@ -23,6 +23,7 @@ References:
 
 from __future__ import annotations
 
+import functools
 import math
 
 import jax
@@ -158,6 +159,104 @@ def _safe_abs_power(diff: jax.Array, order: float) -> jax.Array:
     return jnp.where(nonzero, safe_x**order, jnp.zeros_like(abs_diff))
 
 
+def _scale_by_pow2_power(values: jax.Array, divisor: jax.Array, exponent: float) -> jax.Array:
+    """Multiply ``values`` by ``divisor ** exponent`` without powers larger than ``divisor``.
+
+    Factors ``|exponent|`` into ``ceil(|exponent|)`` steps of magnitude ``<= 1`` so
+    every intermediate factor stays within the normal range of ``divisor`` and exact
+    integer exponents perform pure power-of-two exponent shifts.
+    """
+    if exponent == 0.0:
+        return values
+    abs_exp = abs(exponent)
+    n_factors = max(1, math.ceil(abs_exp))
+    step_exp = abs_exp / n_factors
+    factor = divisor if step_exp == 1.0 else divisor**step_exp
+    if exponent > 0.0:
+        if n_factors <= 8:  # noqa: PLR2004
+            out = values
+            for _ in range(n_factors):
+                out = factor * out
+            return out
+        return jax.lax.fori_loop(0, n_factors, lambda _, acc: factor * acc, values)
+    if n_factors <= 8:  # noqa: PLR2004
+        out = values
+        for _ in range(n_factors):
+            out = out / factor
+        return out
+    return jax.lax.fori_loop(0, n_factors, lambda _, acc: acc / factor, values)
+
+
+def _scaled_variogram_core(
+    pred_s: jax.Array,
+    target_s: jax.Array,
+    pair_weights: jax.Array | None,
+    *,
+    order: float,
+    fair: bool,
+) -> jax.Array:
+    """Evaluate per-sample variogram score on power-of-two-rescaled inputs."""
+    pred_pair = _safe_abs_power(pred_s[:, :, :, None] - pred_s[:, :, None, :], order)
+    obs_pair = _safe_abs_power(target_s[:, :, None] - target_s[:, None, :], order)
+    mean_pair = jnp.mean(pred_pair, axis=1)
+    pair_sq = (obs_pair - mean_pair) ** 2
+    if fair:
+        pair_sq = pair_sq - jnp.var(pred_pair, axis=1, ddof=1) / pred_s.shape[1]
+    if pair_weights is not None:
+        pair_sq = pair_sq * pair_weights[None, :, :]
+    return jnp.sum(pair_sq, axis=(-2, -1))
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(3, 4))
+def _variogram_per_sample(
+    pred: jax.Array,
+    target: jax.Array,
+    pair_weights: jax.Array | None,
+    order: float,
+    fair: bool,
+) -> jax.Array:
+    """Per-sample variogram score with overflow-free homogeneous ``s^(2p)`` scaling."""
+    divisor = _per_sample_pow2_divisor(pred, target)
+    scaled_sum = _scaled_variogram_core(
+        pred / divisor[:, None, None],
+        target / divisor[:, None],
+        pair_weights,
+        order=order,
+        fair=fair,
+    )
+    return _scale_by_pow2_power(scaled_sum, divisor, 2.0 * order)
+
+
+@_variogram_per_sample.defjvp
+def _variogram_per_sample_jvp(
+    order: float,
+    fair: bool,
+    primals: tuple[jax.Array, jax.Array, jax.Array | None],
+    tangents: tuple[jax.Array, jax.Array, jax.Array | None],
+) -> tuple[jax.Array, jax.Array]:
+    """Homogeneous JVP cancelling ``s^(2p) / s = s^(2p - 1)`` before reverse-mode transpose."""
+    pred, target, pair_weights = primals
+    pred_dot, target_dot, fw_dot = tangents
+    divisor = _per_sample_pow2_divisor(pred, target)
+    pred_s = pred / divisor[:, None, None]
+    target_s = target / divisor[:, None]
+    scaled_val, data_dot = jax.jvp(
+        lambda p, t: _scaled_variogram_core(p, t, pair_weights, order=order, fair=fair),
+        (pred_s, target_s),
+        (pred_dot, target_dot),
+    )
+    primal_out = _scale_by_pow2_power(scaled_val, divisor, 2.0 * order)
+    tangent_out = _scale_by_pow2_power(data_dot, divisor, 2.0 * order - 1.0)
+    if pair_weights is not None and fw_dot is not None:
+        _, fw_scaled_dot = jax.jvp(
+            lambda fw: _scaled_variogram_core(pred_s, target_s, fw, order=order, fair=fair),
+            (pair_weights,),
+            (fw_dot,),
+        )
+        tangent_out = tangent_out + _scale_by_pow2_power(fw_scaled_dot, divisor, 2.0 * order)
+    return primal_out, tangent_out
+
+
 def variogram_score(  # noqa: DOC502  # helpers raise ValueError
     predictions: ArrayLike,
     targets: ArrayLike,
@@ -223,20 +322,7 @@ def variogram_score(  # noqa: DOC502  # helpers raise ValueError
         pred, target, pair_weights = _promote_working_float(pred, target, raw_fw)
 
     pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
-    divisor = _per_sample_pow2_divisor(pred, target)
-    pred_s = pred / divisor[:, None, None]
-    target_s = target / divisor[:, None]
-
-    pred_pair = _safe_abs_power(pred_s[:, :, :, None] - pred_s[:, :, None, :], order)
-    obs_pair = _safe_abs_power(target_s[:, :, None] - target_s[:, None, :], order)
-    mean_pair = jnp.mean(pred_pair, axis=1)
-    pair_sq = (obs_pair - mean_pair) ** 2
-    if fair:
-        pair_sq = pair_sq - jnp.var(pred_pair, axis=1, ddof=1) / pred_s.shape[1]
-    if pair_weights is not None:
-        pair_sq = pair_sq * pair_weights[None, :, :]
-    scale_back = divisor if order == 0.5 else divisor ** (2.0 * order)  # noqa: PLR2004
-    per_sample = scale_back * jnp.sum(pair_sq, axis=(-2, -1))
+    per_sample = jnp.asarray(_variogram_per_sample(pred, target, pair_weights, order, fair))
     return reduce_values(per_sample, mask=mask, weights=weights, reduction=reduction)
 
 
