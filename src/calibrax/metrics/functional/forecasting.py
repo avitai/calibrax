@@ -37,6 +37,7 @@ from calibrax.metrics._utils import (
     sample_weights,
     sanitize_sample_inputs,
 )
+from calibrax.metrics.functional._crps import per_sample_crps
 
 
 def fair_crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample_inputs, reduce_values
@@ -77,12 +78,11 @@ def fair_crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_s
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
     pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
-    n_members = pred.shape[1]
-    forecast_error = jnp.mean(jnp.abs(pred - target[:, None]), axis=1)
-    pairwise = jnp.abs(pred[:, :, None] - pred[:, None, :])
-    spread = jnp.sum(pairwise, axis=(1, 2)) / (n_members * (n_members - 1))
     return reduce_values(
-        forecast_error - 0.5 * spread, mask=mask, weights=weights, reduction=reduction
+        per_sample_crps(pred, target, fair=True),
+        mask=mask,
+        weights=weights,
+        reduction=reduction,
     )
 
 

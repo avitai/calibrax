@@ -41,6 +41,7 @@ from calibrax.metrics._utils import (
     sample_weights,
     sanitize_sample_inputs,
 )
+from calibrax.metrics.functional._crps import per_sample_crps
 
 
 #: Default smoothing constant for :func:`charbonnier_loss`, and the loss at zero error.
@@ -727,11 +728,11 @@ def crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
     pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
-    forecast_error = jnp.mean(jnp.abs(pred - target[:, None]), axis=1)
-    pairwise = jnp.abs(pred[:, :, None] - pred[:, None, :])
-    ensemble_spread = 0.5 * jnp.mean(pairwise, axis=(1, 2))
     return reduce_values(
-        forecast_error - ensemble_spread, mask=mask, weights=weights, reduction=reduction
+        per_sample_crps(pred, target, fair=False),
+        mask=mask,
+        weights=weights,
+        reduction=reduction,
     )
 
 
