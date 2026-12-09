@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.30] - 2026-12-09
+
 ### Added
 
 - `calibrax.metrics.functional.sinkhorn_plan` and `SinkhornResult` (re-exported from
