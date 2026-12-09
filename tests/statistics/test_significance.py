@@ -540,6 +540,17 @@ class TestNadeauBengioTTest:
         assert roundtrip_f32.statistic == 0.0
         assert roundtrip_f32.p_value == 1.0
 
+        # Float32 series with a small real differential must not be collapsed to constant.
+        rng_f32 = np.random.default_rng(42)
+        a_f32 = (1.0 + 1e-4 * rng_f32.standard_normal(1000)).astype(np.float32)
+        b_f32 = (a_f32 - 1e-4 - 1e-4 * rng_f32.standard_normal(1000)).astype(np.float32)
+        nb32 = nadeau_bengio_t_test(a_f32, b_f32, n_folds=10)
+        nb64 = nadeau_bengio_t_test(a_f32.astype(np.float64), b_f32.astype(np.float64), n_folds=10)
+        assert nb32.se > 0.0
+        assert nb32.significant is True
+        assert nb32.statistic == nb64.statistic
+        assert nb32.p_value == nb64.p_value
+
     def test_validation_errors(self) -> None:
         with pytest.raises(ValueError, match="at least 2"):
             nadeau_bengio_t_test([0.5], [0.4], n_folds=5)

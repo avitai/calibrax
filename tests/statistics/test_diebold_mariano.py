@@ -5,12 +5,38 @@ from __future__ import annotations
 import math
 from typing import Literal
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from scipy.stats import norm, t as student_t, ttest_rel
-from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.statistics import diebold_mariano_test, DieboldMarianoResult
+
+
+def _dm_stat_se_jax(
+    a: jax.Array,
+    b: jax.Array,
+    *,
+    horizon: int,
+    hln_correction: bool,
+    variance_estimator: str,
+) -> tuple[jax.Array, jax.Array]:
+    """Differentiable JAX transcription of DM (statistic, se) for condition numbers."""
+    d = a - b
+    n = d.shape[0]
+    d_bar = jnp.mean(d)
+    c = d - d_bar
+    v_sum = jnp.sum(c * c)
+    for k in range(1, horizon):
+        w = 1.0 if variance_estimator == "rectangular" else 1.0 - k / horizon
+        v_sum = v_sum + 2.0 * w * jnp.sum(c[k:] * c[:-k])
+    se = jnp.sqrt(v_sum / float(n * n))
+    if hln_correction:
+        hln = math.sqrt((n + 1 - 2 * horizon + horizon * (horizon - 1) / n) / n)
+        se = se / hln
+    return d_bar / se, se
 
 
 def _reference_hln_dm(
@@ -67,21 +93,47 @@ class TestDieboldMarianoTest:
 
         assert res.df == 34
         assert res.horizon == 1
+        with jax.enable_x64(True):
+            a64 = jnp.asarray(losses_a, dtype=jnp.float64)
+            b64 = jnp.asarray(losses_b, dtype=jnp.float64)
+            kappa_t = mixed_condition_number(
+                lambda x, y: _dm_stat_se_jax(
+                    x, y, horizon=1, hln_correction=True, variance_estimator="rectangular"
+                )[0],
+                a64,
+                b64,
+            )
+            kappa_se = mixed_condition_number(
+                lambda x, y: _dm_stat_se_jax(
+                    x, y, horizon=1, hln_correction=True, variance_estimator="rectangular"
+                )[1],
+                a64,
+                b64,
+            )
         assert_forward_error(
-            np.float64(res.statistic), np.float64(sp_res.statistic), condition=10.0, what="DM t"
+            np.float64(res.statistic), np.float64(sp_res.statistic), condition=kappa_t, what="DM t"
         )
         assert_forward_error(
-            np.float64(res.p_value), np.float64(sp_res.pvalue), condition=20.0, what="DM p"
+            np.float64(res.p_value),
+            np.float64(sp_res.pvalue),
+            condition=max(kappa_t, 1.0),
+            what="DM p",
         )
         if math.isfinite(sp_ci.low):
             assert_forward_error(
-                np.float64(res.ci_lower), np.float64(sp_ci.low), condition=10.0, what="DM ci_lo"
+                np.float64(res.ci_lower),
+                np.float64(sp_ci.low),
+                condition=max(kappa_se, 1.0),
+                what="DM ci_lo",
             )
         else:
             assert res.ci_lower == -math.inf
         if math.isfinite(sp_ci.high):
             assert_forward_error(
-                np.float64(res.ci_upper), np.float64(sp_ci.high), condition=10.0, what="DM ci_hi"
+                np.float64(res.ci_upper),
+                np.float64(sp_ci.high),
+                condition=max(kappa_se, 1.0),
+                what="DM ci_hi",
             )
         else:
             assert res.ci_upper == math.inf
@@ -118,14 +170,45 @@ class TestDieboldMarianoTest:
             variance_estimator=variance_estimator,
         )
         assert res.df == (79 if hln_correction else None)
+        with jax.enable_x64(True):
+            a64 = jnp.asarray(losses_a, dtype=jnp.float64)
+            b64 = jnp.asarray(losses_b, dtype=jnp.float64)
+            kappa_stat = mixed_condition_number(
+                lambda x, y: _dm_stat_se_jax(
+                    x,
+                    y,
+                    horizon=horizon,
+                    hln_correction=hln_correction,
+                    variance_estimator=variance_estimator,
+                )[0],
+                a64,
+                b64,
+            )
+            kappa_se = mixed_condition_number(
+                lambda x, y: _dm_stat_se_jax(
+                    x,
+                    y,
+                    horizon=horizon,
+                    hln_correction=hln_correction,
+                    variance_estimator=variance_estimator,
+                )[1],
+                a64,
+                b64,
+            )
         assert_forward_error(
-            np.float64(res.statistic), np.float64(ref_stat), condition=15.0, what="multistep stat"
+            np.float64(res.statistic),
+            np.float64(ref_stat),
+            condition=kappa_stat,
+            what="multistep stat",
         )
         assert_forward_error(
-            np.float64(res.p_value), np.float64(ref_p), condition=25.0, what="multistep p"
+            np.float64(res.p_value),
+            np.float64(ref_p),
+            condition=max(kappa_stat, 1.0),
+            what="multistep p",
         )
         assert_forward_error(
-            np.float64(res.se), np.float64(ref_se), condition=15.0, what="multistep se"
+            np.float64(res.se), np.float64(ref_se), condition=kappa_se, what="multistep se"
         )
 
     def test_nonpositive_rectangular_variance_returns_nan_while_bartlett_stays_positive(
@@ -169,6 +252,37 @@ class TestDieboldMarianoTest:
         res = diebold_mariano_test(rng.normal(size=20), rng.normal(size=20), horizon=3)
         restored = DieboldMarianoResult.from_dict(res.to_dict())
         assert restored == res
+
+    @pytest.mark.parametrize("n_obs", [1000, 10000])
+    def test_float32_series_with_small_real_differential_matches_float64(self, n_obs: int) -> None:
+        rng = np.random.default_rng(42)
+        a64 = 1.0 + 1e-4 * rng.standard_normal(n_obs)
+        b64 = a64 - 1e-4 - 1e-4 * rng.standard_normal(n_obs)
+        a32 = a64.astype(np.float32)
+        b32 = b64.astype(np.float32)
+
+        dm32 = diebold_mariano_test(a32, b32)
+        dm64 = diebold_mariano_test(a32.astype(np.float64), b32.astype(np.float64))
+        sp = ttest_rel(a32.astype(np.float64), b32.astype(np.float64))
+
+        assert dm32.significant is True
+        assert dm32.se > 0.0
+        assert dm32.statistic == dm64.statistic
+        assert dm32.p_value == dm64.p_value
+        with jax.enable_x64(True):
+            kappa_f32 = mixed_condition_number(
+                lambda x, y: _dm_stat_se_jax(
+                    x, y, horizon=1, hln_correction=True, variance_estimator="rectangular"
+                )[0],
+                jnp.asarray(a32, dtype=jnp.float64),
+                jnp.asarray(b32, dtype=jnp.float64),
+            )
+        assert_forward_error(
+            np.float64(dm32.statistic),
+            np.float64(sp.statistic),
+            condition=kappa_f32,
+            what=f"float32 DM t (n={n_obs})",
+        )
 
     def test_validation_errors(self) -> None:
         a = np.ones(5)
