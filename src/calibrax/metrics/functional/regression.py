@@ -28,6 +28,7 @@ from jax.typing import ArrayLike
 
 from calibrax.metrics._utils import (
     _EPSILON,
+    _per_sample_pow2_divisor,
     _prepare_arrays,
     _prepare_ensemble_arrays,
     _promote_working_float,
@@ -761,22 +762,29 @@ def per_sample_relative_l2(predictions: ArrayLike, targets: ArrayLike) -> jax.Ar
     return _relative_l2_of_arrays(p, t)
 
 
+@jax.jit(inline=True)
 def _relative_l2_of_arrays(pred: jax.Array, target: jax.Array) -> jax.Array:
-    """:func:`per_sample_relative_l2` of arrays already converted and checked.
+    """:func:`per_sample_relative_l2` of floating-point arrays already converted and checked.
 
     For :func:`relative_l2_error`, which converts its inputs once to substitute the excluded
-    samples; converting them again costs eager dispatch for nothing.
+    samples; converting them again costs eager dispatch for nothing. Divides per sample by the
+    exact normal power of two :func:`substrax.math.pow2_divisor` so magnitudes across the entire
+    finite range neither overflow nor underflow, and ``@jax.jit(inline=True)`` fuses eager calls
+    into a single compiled kernel.
 
     Args:
-        pred: Predicted fields, ``(n_samples, *field_dims)``.
-        target: Ground truth fields, the same shape.
+        pred: Predicted fields, ``(n_samples, *field_dims)`` in working floating dtype.
+        target: Ground truth fields, the same shape and dtype.
 
     Returns:
         Per-sample relative L2 errors, ``(n_samples,)``.
     """
     batch = pred.shape[0]
-    numerator = safe_norm((pred - target).reshape(batch, -1), axis=1)
-    denominator = safe_norm(target.reshape(batch, -1), axis=1)
+    divisor = _per_sample_pow2_divisor(pred, target)[:, None]
+    pred_s = pred.reshape(batch, -1) / divisor
+    target_s = target.reshape(batch, -1) / divisor
+    numerator = safe_norm(pred_s - target_s, axis=1)
+    denominator = safe_norm(target_s, axis=1)
     return safe_divide(numerator, denominator)
 
 

@@ -32,6 +32,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `fair_crps`, `energy_score`, `spread_skill_ratio`, `ranked_probability_score`,
   `ensemble_ranked_probability_score` (`calibrax.metrics.functional.forecasting`), and `crps`,
   `relative_l2_error` (`calibrax.metrics.functional.regression`): atomically neutralize excluded
@@ -166,6 +172,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - The timing examples teach the default wait. `TimingCollector` waits for each batch's whole
   result with `jax.block_until_ready`, but its docstring still asked for a `sync_fn` calling the
   array-only `.block_until_ready()` method, written before that default existed. The
@@ -252,6 +264,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `benjamini_hochberg_adjust`, `conformal_fdr_selection`, `harrell_c_index`, `uno_c_index`, and
   `censored_coverage_bounds` convert Python sequences (`list`, `tuple`) before resolving
   floating-point output dtypes, and `conformal_fdr_selection`, `uno_c_index`, `alpha_investing`,
@@ -302,6 +320,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `CompilationProfiler._input_signature` hashes full PyTree structure and dynamic leaf `(shape,
   dtype)` across positional and keyword arguments (plus NNX graph state), fixing false cache-hit
   counts when PyTree leaves or keyword arrays change shape or dtype.
@@ -337,6 +361,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - **Breaking:** `seismic_wasserstein2_misfit` sorted each trace's envelope density by value and
   compared the sorted values, which discards where the energy arrives: a trace shifted by any
   number of samples scored 0 (a 10-sample shift of a Ricker trace read 0 where W2^2 is 100
@@ -448,6 +478,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `lorentz_distance` is exactly 0 for identical points, with an exactly-zero gradient for a point
   against itself, where `arccosh(-<x, y>)` behind a `1 + 1e-8` clamp gave `1.0e-4`; and it keeps
   its accuracy far from the origin, where the arccosh form subtracted two terms of size
@@ -548,6 +584,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `roc_auc` and `average_precision` give tied scores one point of their curve, as
   scikit-learn's thresholds do, so they no longer depend on the order of tied records. Before,
   four records scored 0.5 gave a ROC AUC of 1.0 or 0.0 depending on which label came first, and
@@ -598,6 +640,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `EnergyMonitor` takes a last reading when its block ends, so CPU energy is the RAPL counter's
   increase from enter to exit and GPU energy and `duration_sec` run to the exit, as zeus's
   `end_window` reads the counters it began with. Before, both stopped at the last sample and
@@ -707,6 +755,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - **Breaking:** `mel_cepstral_distortion` refuses a mismatched pair in the words every other
   metric uses. It already refused one -- it was the single metric of the forty-three that
   refuse whose message named neither argument nor contract -- but the `ValueError` came from
@@ -1204,6 +1258,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `register_metric` returns the function it decorates typed as it was declared. It was typed
   `Callable[[MetricFn], MetricFn]`, so a type checker saw every decorated metric as the
   registry's generic `MetricFn` and every call as returning `jax.Array | float`, whatever the
@@ -1533,6 +1593,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `mmd` is Gretton et al.'s (2012) `MMD_b`, the kernel distance between the samples' mean
   embeddings (eq. 5), non-negative by construction. It took the root of the unbiased `MMD^2`
   estimate clamped at 0, which is neither: the clamp biases it upward and the root of an
@@ -1739,6 +1805,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `FIDMetric` took the square root of the eigenvalues of the plain product of the two
   covariance matrices. That product is not symmetric, so the trace term was wrong whenever
   the covariances did not commute: between 2.8% and 21.7% high on 4- to 64-dimensional
@@ -1831,6 +1903,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `HARDWARE_SPECS["tpu_v5e"]` carried a 1.6 TB/s memory bandwidth, the TPU v6e figure;
   the v5e chip has 819 GB/s, so its ridge point is 240 FLOPs/byte rather than 123 and
   the roofline classified memory-bound work on v5e as compute-bound. Each entry's
@@ -1868,6 +1946,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `energy_score` (`calibrax.metrics.functional.forecasting`) and `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): rescale 1- and 0-homogeneous
+  per-sample norms unconditionally by each sample's exact normal power of two
+  (`substrax.math.pow2_divisor`) so finite values across the full floating-point range up to
+  `finfo(dtype).max` evaluate without intermediate overflow or subnormal flush-to-zero while
+  preserving exact mantissas on ordinary inputs.
 - `FlopsCounter` counted 0 FLOPs for anything inside a nested `jax.jit`, a
   `jax.checkpoint` or a custom-derivative call such as `jax.nn.relu`, and skipped
   `lax.cond` branches: its hand-maintained primitive table had not followed jax's
