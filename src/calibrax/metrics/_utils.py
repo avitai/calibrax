@@ -188,6 +188,30 @@ _MIN_ENSEMBLE_MEMBERS = 2
 _MULTIVARIATE_ENSEMBLE_NDIM = 3
 
 
+def _promote_working_float(*arrays: jax.Array) -> tuple[jax.Array, ...]:
+    """Promote converted JAX arrays to a common floating dtype of at least ``float32``.
+
+    Upcasts half-precision (``float16``, ``bfloat16``) and integer arrays to at least ``float32``
+    so reductions and pairwise scores do not overflow or lose mantissa precision in half precision,
+    while keeping explicit ``float32`` inputs in ``float32`` and preserving ``float64`` (including
+    weakly typed floats and integers when ``jax.enable_x64(True)`` is active).
+
+    Args:
+        *arrays: One or more converted JAX arrays.
+
+    Returns:
+        Tuple of JAX arrays cast to their promoted working floating dtype.
+    """
+    dtype = jnp.promote_types(jnp.result_type(*arrays, 0.0), jnp.float32)
+    return tuple(arr if arr.dtype == dtype else arr.astype(dtype) for arr in arrays)
+
+
+def _cast_forecast_pair(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
+    """Convert forecast predictions and targets to their joint working floating-point dtype."""
+    pred, target = _promote_working_float(jnp.asarray(predictions), jnp.asarray(targets))
+    return pred, target
+
+
 def _prepare_ensemble_arrays(
     predictions: ArrayLike, targets: ArrayLike
 ) -> tuple[jax.Array, jax.Array]:
@@ -199,14 +223,14 @@ def _prepare_ensemble_arrays(
             for a single sample.
 
     Returns:
-        Tuple of float32 JAX arrays ``(predictions, targets)``.
+        Tuple of floating-point JAX arrays ``(predictions, targets)`` in at least
+        ``float32``, preserving ``float64`` when ``jax.enable_x64(True)`` is active.
 
     Raises:
         ValueError: If the ensemble is not two-dimensional with at least two
             members, or the targets do not match its sample count.
     """
-    pred = jnp.asarray(predictions, dtype=jnp.float32)
-    target = jnp.asarray(targets, dtype=jnp.float32)
+    pred, target = _cast_forecast_pair(predictions, targets)
     if pred.ndim != _ENSEMBLE_NDIM:
         msg = f"predictions must be 2-dimensional, got shape {pred.shape}"
         raise ValueError(msg)
@@ -237,14 +261,14 @@ def _prepare_multivariate_ensemble_arrays(
         targets: Observed targets with shape ``(n_samples, n_outputs)``.
 
     Returns:
-        Tuple of float32 JAX arrays ``(predictions, targets)``.
+        Tuple of floating-point JAX arrays ``(predictions, targets)`` preserving
+        ``float64`` when ``jax.enable_x64(True)`` is active.
 
     Raises:
         ValueError: If the shapes are not ``(n, m, d)`` and ``(n, d)`` with at
             least two members.
     """
-    pred = jnp.asarray(predictions, dtype=jnp.float32)
-    target = jnp.asarray(targets, dtype=jnp.float32)
+    pred, target = _cast_forecast_pair(predictions, targets)
     if pred.ndim != _MULTIVARIATE_ENSEMBLE_NDIM:
         msg = f"predictions must be 3-dimensional (samples, members, outputs), got {pred.shape}"
         raise ValueError(msg)
@@ -286,6 +310,8 @@ def sample_weights(
     mask: ArrayLike | None,
     weights: ArrayLike | None,
     shape: tuple[int, ...],
+    *,
+    dtype: jnp.dtype | None = None,
 ) -> jax.Array:
     """Fold a mask and per-element weights into the single weight vector both mean.
 
@@ -302,14 +328,23 @@ def sample_weights(
         mask: Elements to keep (boolean, broadcastable), or ``None`` for all.
         weights: Element weights (broadcastable), or ``None`` for unit weights.
         shape: Shape the weights must broadcast to.
+        dtype: Optional floating-point dtype for the folded weight vector.
 
     Returns:
         One weight array of shape ``shape``, zero wherever the mask excludes.
     """
-    combined = jnp.ones(shape) if weights is None else jnp.broadcast_to(jnp.asarray(weights), shape)
+    combined = (
+        jnp.ones(shape, dtype=dtype)
+        if weights is None
+        else jnp.broadcast_to(jnp.asarray(weights, dtype=dtype), shape)
+    )
     if mask is None:
         return combined
-    return jnp.where(jnp.broadcast_to(jnp.asarray(mask), shape), combined, 0.0)
+    return jnp.where(
+        jnp.broadcast_to(jnp.asarray(mask), shape),
+        combined,
+        jnp.zeros((), dtype=combined.dtype),
+    )
 
 
 def weighted_mean(values: ArrayLike, weights: ArrayLike) -> jax.Array:
@@ -690,7 +725,11 @@ def reduce_values(
         # The plain reductions: no scale array, no guarded division, so a loss without a
         # mask or weights costs what the bare formula costs.
         return _plain_reduction(values, reduction, axis)
-    scale = jnp.ones_like(values) if weights is None else jnp.broadcast_to(weights, values.shape)
+    scale = (
+        jnp.ones_like(values)
+        if weights is None
+        else jnp.broadcast_to(jnp.asarray(weights), values.shape)
+    )
     if mask is not None:
         scale = jnp.where(jnp.asarray(mask), scale, jnp.zeros_like(scale))
     # No guard here: by the time a loss reaches this point its `values` are already

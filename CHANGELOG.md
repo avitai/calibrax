@@ -23,6 +23,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- **Breaking** (`jax.enable_x64(True)` only): `fair_crps`, `energy_score`,
+  `spread_skill_ratio`, `ensemble_ranked_probability_score`, `ranked_probability_score`
+  (`calibrax.metrics.functional.forecasting`), and `crps`, `per_sample_relative_l2`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`) now promote working precision
+  to at least `float32` (preventing `float16` pairwise overflow and `bfloat16` accumulation loss
+  and accepting integer and Python `list` inputs) while preserving `float64` precision for
+  `float64`, weakly typed float, and integer inputs when `x64` is enabled and keeping explicit
+  `float32` inputs in `float32`.
 - `calibrax.metrics.functional.censored_coverage_bounds`: compute the upper coverage bound via
   the direct complement `mean((lower_pred <= observed_time) | (~event_indicator))` rather than
   `1 - mean((lower_pred > observed_time) & event_indicator)`, eliminating `float32` 1-ULP
