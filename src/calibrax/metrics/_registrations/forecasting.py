@@ -13,6 +13,7 @@ from calibrax.metrics.functional.forecasting import (
     fair_crps,
     ranked_probability_score,
     spread_skill_ratio,
+    variogram_score,
 )
 
 
@@ -38,6 +39,15 @@ def register() -> None:
             "energy_score",
             energy_score,
             "Energy score for multivariate ensemble forecasts",
+            MetricDirection.LOWER,
+            proper,
+            signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
+            domain="forecasting",
+        ),
+        _BuiltinMetricSpec(
+            "variogram_score",
+            variogram_score,
+            "Variogram score for multivariate ensemble correlation structure",
             MetricDirection.LOWER,
             proper,
             signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,

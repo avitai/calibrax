@@ -5,6 +5,10 @@ from calibrax.statistics.bootstrap import (
     BootstrapInterval,
     DEFAULT_RESAMPLES,
 )
+from calibrax.statistics.diebold_mariano import (
+    diebold_mariano_test,
+    DieboldMarianoResult,
+)
 from calibrax.statistics.nadeau_bengio import (
     nadeau_bengio_t_test,
     NadeauBengioResult,
@@ -62,6 +66,7 @@ __all__ = [
     "BootstrapInterval",
     "ConfidenceSequenceResult",
     "DEFAULT_RESAMPLES",
+    "DieboldMarianoResult",
     "NadeauBengioResult",
     "OUTLIER_Z_THRESHOLD",
     "PopulationMetricOutcome",
@@ -78,6 +83,7 @@ __all__ = [
     "conformal_plus_ranks",
     "conformal_quantile_rank",
     "decimal_fraction",
+    "diebold_mariano_test",
     "discrete_bh_count_thresholds",
     "effect_size",
     "empirical_bernstein_cs",

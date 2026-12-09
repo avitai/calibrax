@@ -31,6 +31,7 @@ from scipy.stats import (
 
 from calibrax.core._validation import validate_scalar_numeric
 from calibrax.core.models import SignificanceResult
+from calibrax.statistics.diebold_mariano import diebold_mariano_test, DieboldMarianoResult
 from calibrax.statistics.nadeau_bengio import nadeau_bengio_t_test, NadeauBengioResult
 from calibrax.statistics.tukey import (
     RepeatedMeasuresTukeyResult,
@@ -421,11 +422,13 @@ def minimum_detectable_effect(
 
 __all__ = [
     "AlphaInvestingResult",
+    "DieboldMarianoResult",
     "NadeauBengioResult",
     "RepeatedMeasuresTukeyResult",
     "TukeyPairwiseComparison",
     "alpha_investing",
     "benjamini_hochberg_adjust",
+    "diebold_mariano_test",
     "effect_size",
     "mann_whitney_u",
     "minimum_detectable_effect",

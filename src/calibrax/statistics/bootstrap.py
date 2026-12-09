@@ -188,7 +188,88 @@ def _bca_bounds(
     )
 
 
-def bootstrap_interval(
+def _draw_bootstrap_indices(
+    draw_key: jax.Array,
+    length: int,
+    *,
+    block_length: int,
+    block_method: Literal["moving", "circular"],
+) -> jax.Array:
+    """Draw ``length`` int32 resampling indices for i.i.d. or contiguous block bootstrap."""
+    if block_length == 1:
+        return jax.random.randint(draw_key, (length,), 0, length, dtype=jnp.int32)
+    num_blocks = (length + block_length - 1) // block_length
+    max_start = length if block_method == "circular" else length - block_length + 1
+    starts = jax.random.randint(draw_key, (num_blocks,), 0, max_start, dtype=jnp.int32)
+    offsets = jnp.arange(block_length, dtype=jnp.int32)
+    indices = (starts[:, None] + offsets[None, :]).reshape(-1)[:length]
+    if block_method == "circular":
+        return indices % length
+    return indices
+
+
+def _validate_block_options(
+    length: int,
+    *,
+    method: str,
+    block_length: int,
+    block_method: str,
+) -> None:
+    """Validate block-bootstrap parameters against sample length and interval method."""
+    if block_method not in ("moving", "circular"):
+        msg = f"block_method must be 'moving' or 'circular', got {block_method!r}"
+        raise ValueError(msg)
+    if isinstance(block_length, bool) or not isinstance(block_length, int) or block_length < 1:
+        msg = f"block_length must be an integer >= 1, got {block_length}"
+        raise ValueError(msg)
+    if block_length > length:
+        msg = f"block_length ({block_length}) must not exceed array length ({length})"
+        raise ValueError(msg)
+    if method == "bca" and block_length > 1:
+        msg = "method='bca' uses i.i.d. leave-one-out jackknife and requires block_length=1"
+        raise ValueError(msg)
+
+
+def _validate_bootstrap_args(
+    data: tuple[ArrayLike, ...],
+    *,
+    num_resamples: int,
+    confidence: float,
+    batch_size: int | None,
+    method: str,
+    block_length: int,
+    block_method: str,
+) -> list[jax.Array]:
+    """Validate bootstrap arguments and return converted data arrays of matching length."""
+    if not data:
+        msg = "bootstrap_interval needs at least one array to resample"
+        raise ValueError(msg)
+    if num_resamples < 1:
+        msg = f"num_resamples must be at least 1, got {num_resamples}"
+        raise ValueError(msg)
+    if batch_size is not None and batch_size < 1:
+        msg = f"batch_size must be at least 1 when given, got {batch_size}"
+        raise ValueError(msg)
+    if method not in ("percentile", "bca"):
+        msg = f"method must be 'percentile' or 'bca', got {method!r}"
+        raise ValueError(msg)
+    check_confidence(confidence)
+    arrays = [jnp.asarray(array) for array in data]
+    length = arrays[0].shape[0]
+    if any(array.shape[0] != length for array in arrays):
+        lengths = [array.shape[0] for array in arrays]
+        msg = f"arrays resampled together must have the same length, got {lengths}"
+        raise ValueError(msg)
+    _validate_block_options(
+        length, method=method, block_length=block_length, block_method=block_method
+    )
+    if method == "bca" and length < _MIN_BCA_LENGTH:
+        msg = f"BCa bootstrap requires at least 2 observations, got {length}"
+        raise ValueError(msg)
+    return arrays
+
+
+def bootstrap_interval(  # noqa: DOC502  # validated in helper
     statistic: Callable[..., ArrayLike],
     *data: ArrayLike,
     key: jax.Array | nnx.Rngs,
@@ -196,8 +277,18 @@ def bootstrap_interval(
     confidence: float = 0.95,
     batch_size: int | None = None,
     method: Literal["percentile", "bca"] = "percentile",
+    block_length: int = 1,
+    block_method: Literal["moving", "circular"] = "circular",
 ) -> BootstrapInterval:
     """The percentile or BCa bootstrap confidence interval of ``statistic`` over ``data``.
+
+    With ``block_length=1`` (default), performs standard i.i.d. resampling with
+    replacement. With ``block_length > 1``, performs contiguous block resampling for
+    serially dependent time series using either circular wrap-around blocks
+    (``block_method="circular"``, Politis and Romano 1992 — equal marginal selection
+    probability per observation) or non-wrapping moving blocks
+    (``block_method="moving"``, Kuensch 1989), while preserving ``jax.lax.map``
+    ``O(batch_size * n)`` memory control and ``jax.jit`` compatibility.
 
     Args:
         statistic: A function of the arrays in ``data`` returning a scalar; it must trace under
@@ -219,7 +310,13 @@ def bootstrap_interval(
             before adopting it under figures pinned exactly.
         method: Interval construction method: ``"percentile"`` (default) or ``"bca"``
             (Efron's bias-corrected and accelerated interval using leave-one-out jackknife
-            acceleration, matching ``scipy.stats.bootstrap(..., method="BCa")``).
+            acceleration, matching ``scipy.stats.bootstrap(..., method="BCa")``). Requires
+            ``block_length=1``.
+        block_length: Contiguous block length for time-series resampling (``1 <= block_length
+            <= n``; default ``1`` for i.i.d. bootstrap).
+        block_method: Block boundary convention when ``block_length > 1``: ``"circular"``
+            (default, wraps modulo ``n`` per Politis & Romano 1992) or ``"moving"``
+            (overlapping blocks in ``[0, n - block_length]`` per Kuensch 1989).
 
     Returns:
         The statistic's value, the interval and the resampled values.
@@ -227,32 +324,21 @@ def bootstrap_interval(
     Raises:
         ValueError: If no array is given, the arrays differ in length, ``num_resamples`` is below
             one, ``batch_size`` is given and below one, ``confidence`` is outside ``(0, 1)``,
-            ``method`` is unsupported, or ``method="bca"`` is requested with fewer than two
-            observations.
+            ``method`` or ``block_method`` is unsupported, ``block_length`` is outside
+            ``[1, length]``, or ``method="bca"`` is requested with ``block_length > 1`` or fewer
+            than two observations.
     """
     resample_key = key_from(key, streams=("sample", "default"), context="bootstrap_interval")
-    if not data:
-        msg = "bootstrap_interval needs at least one array to resample"
-        raise ValueError(msg)
-    if num_resamples < 1:
-        msg = f"num_resamples must be at least 1, got {num_resamples}"
-        raise ValueError(msg)
-    if batch_size is not None and batch_size < 1:
-        msg = f"batch_size must be at least 1 when given, got {batch_size}"
-        raise ValueError(msg)
-    if method not in ("percentile", "bca"):
-        msg = f"method must be 'percentile' or 'bca', got {method!r}"
-        raise ValueError(msg)
-    check_confidence(confidence)
-    arrays = [jnp.asarray(array) for array in data]
+    arrays = _validate_bootstrap_args(
+        data,
+        num_resamples=num_resamples,
+        confidence=confidence,
+        batch_size=batch_size,
+        method=method,
+        block_length=block_length,
+        block_method=block_method,
+    )
     length = arrays[0].shape[0]
-    if any(array.shape[0] != length for array in arrays):
-        lengths = [array.shape[0] for array in arrays]
-        msg = f"arrays resampled together must have the same length, got {lengths}"
-        raise ValueError(msg)
-    if method == "bca" and length < _MIN_BCA_LENGTH:
-        msg = f"BCa bootstrap requires at least 2 observations, got {length}"
-        raise ValueError(msg)
 
     value = jnp.asarray(statistic(*arrays))
     # One key per resample, and each resample draws its own indices inside the mapped function,
@@ -262,7 +348,9 @@ def bootstrap_interval(
     resample_keys = jax.random.split(resample_key, num_resamples)
 
     def one_resample(draw_key: jax.Array) -> jax.Array:
-        index = jax.random.randint(draw_key, (length,), 0, length, dtype=jnp.int32)
+        index = _draw_bootstrap_indices(
+            draw_key, length, block_length=block_length, block_method=block_method
+        )
         return jnp.asarray(statistic(*(a[index] for a in arrays)))
 
     # `batch_size=None` evaluates every resample in one `jax.vmap`. With a batch size,

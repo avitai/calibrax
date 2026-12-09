@@ -93,6 +93,7 @@ from calibrax.metrics.functional.forecasting import (
     ranked_probability_score,
     ranked_probability_skill_score,
     spread_skill_ratio,
+    variogram_score,
 )
 from calibrax.metrics.functional.generative import (
     density_weighted_precision,
@@ -414,6 +415,7 @@ __all__ = [
     "ultrahyperbolic_distance",
     "uno_c_index",
     "v_measure",
+    "variogram_score",
     "vendi_score",
     "wasserstein_1d",
     "winkler_score",
