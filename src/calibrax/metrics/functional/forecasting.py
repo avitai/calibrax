@@ -28,6 +28,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+from jax.custom_derivatives import SymbolicZero
 from jax.scipy.stats.norm import cdf as _norm_cdf
 from jax.typing import ArrayLike
 
@@ -144,7 +145,7 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
 
 
 def _safe_abs_power(diff: jax.Array, order: float) -> jax.Array:
-    """Compute ``|diff|**order`` with finite zero subgradient at ``diff == 0``."""
+    """Compute ``|diff|**order`` with finite zero at ``diff == 0`` and exact ``NaN`` propagation."""
     abs_diff = jnp.abs(diff)
     if order == 0.5:  # noqa: PLR2004  # standard Scheuerer-Hamill square-root variogram order
         return safe_root(abs_diff)
@@ -152,11 +153,21 @@ def _safe_abs_power(diff: jax.Array, order: float) -> jax.Array:
         return abs_diff
     if order > 1.0:
         return abs_diff**order
-    # For 0 < order < 1, d(|x|**order)/dx diverges at x == 0; double-where preserves
-    # exact primal 0 without biasing nonzero values by an epsilon clamp.
-    nonzero = abs_diff > 0.0
-    safe_x = jnp.where(nonzero, abs_diff, jnp.ones_like(abs_diff))
-    return jnp.where(nonzero, safe_x**order, jnp.zeros_like(abs_diff))
+    # Guard only exact zero (NaN == 0.0 is False, preserving NaN propagation).
+    is_zero = diff == 0.0
+    safe_x = jnp.where(is_zero, jnp.ones_like(abs_diff), abs_diff)
+    return jnp.where(is_zero, jnp.zeros_like(abs_diff), safe_x**order)
+
+
+def _safe_abs_power_deriv(diff: jax.Array, order: float) -> jax.Array:
+    """Compute ``d(|diff|**order)/d(diff)`` with zero at ``diff == 0`` and ``NaN`` propagation."""
+    is_zero = diff == 0.0
+    if order == 1.0:
+        return jnp.where(is_zero, jnp.zeros_like(diff), jnp.sign(diff))
+    abs_diff = jnp.abs(diff)
+    safe_abs = jnp.where(is_zero, jnp.ones_like(abs_diff), abs_diff)
+    deriv = order * jnp.sign(diff) * (safe_abs ** (order - 1.0))
+    return jnp.where(is_zero, jnp.zeros_like(diff), deriv)
 
 
 def _scale_by_pow2_power(values: jax.Array, divisor: jax.Array, exponent: float) -> jax.Array:
@@ -187,24 +198,82 @@ def _scale_by_pow2_power(values: jax.Array, divisor: jax.Array, exponent: float)
     return jax.lax.fori_loop(0, n_factors, lambda _, acc: acc / factor, values)
 
 
-def _scaled_variogram_core(
+def _welford_pair_stats(
     pred_s: jax.Array,
+    *,
+    order: float,
+    fair: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Stream member-wise Welford mean and ``M2`` of ``|X_{m,i} - X_{m,j}|^order`` in ``O(N D^2)``."""
+    n_samples, n_members, n_outputs = pred_s.shape
+    dtype = pred_s.dtype
+    init_mean = jnp.zeros((n_samples, n_outputs, n_outputs), dtype=dtype)
+    init_m2 = jnp.zeros((n_samples, n_outputs, n_outputs), dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+
+    def _step(
+        carry: tuple[jax.Array, jax.Array],
+        member_and_idx: tuple[jax.Array, jax.Array],
+    ) -> tuple[tuple[jax.Array, jax.Array], None]:
+        mean_acc, m2_acc = carry
+        x_m, idx = member_and_idx
+        z_m = _safe_abs_power(x_m[:, :, None] - x_m[:, None, :], order)
+        count = idx.astype(dtype) + one
+        delta = z_m - mean_acc
+        new_mean = mean_acc + delta / count
+        new_m2 = m2_acc + delta * (z_m - new_mean) if fair else m2_acc
+        return (new_mean, new_m2), None
+
+    (mean_pair, m2_pair), _ = jax.lax.scan(
+        _step,
+        (init_mean, init_m2),
+        (jnp.swapaxes(pred_s, 0, 1), jnp.arange(n_members)),
+    )
+    return mean_pair, m2_pair
+
+
+def _variogram_pair_sq(
     target_s: jax.Array,
-    pair_weights: jax.Array | None,
+    mean_pair: jax.Array,
+    m2_pair: jax.Array,
+    *,
+    n_members: int,
+    order: float,
+    fair: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute observed pairwise differences and (optionally fair) squared variogram terms."""
+    obs_pair = _safe_abs_power(target_s[:, :, None] - target_s[:, None, :], order)
+    pair_sq = (obs_pair - mean_pair) ** 2
+    if fair:
+        pair_sq = pair_sq - m2_pair / float(n_members * (n_members - 1))
+    return obs_pair, pair_sq
+
+
+def _variogram_pred_partial(
+    pred_s: jax.Array,
+    mean_pair: jax.Array,
+    residual: jax.Array,
+    w_sym: jax.Array,
     *,
     order: float,
     fair: bool,
 ) -> jax.Array:
-    """Evaluate per-sample variogram score on power-of-two-rescaled inputs."""
-    pred_pair = _safe_abs_power(pred_s[:, :, :, None] - pred_s[:, :, None, :], order)
-    obs_pair = _safe_abs_power(target_s[:, :, None] - target_s[:, None, :], order)
-    mean_pair = jnp.mean(pred_pair, axis=1)
-    pair_sq = (obs_pair - mean_pair) ** 2
-    if fair:
-        pair_sq = pair_sq - jnp.var(pred_pair, axis=1, ddof=1) / pred_s.shape[1]
-    if pair_weights is not None:
-        pair_sq = pair_sq * pair_weights[None, :, :]
-    return jnp.sum(pair_sq, axis=(-2, -1))
+    """Stream exact ``d(scaled_vs)/d(pred_s)`` across members in ``O(N D^2)`` temporary memory."""
+    n_members = pred_s.shape[1]
+    base_coeff = (-2.0 / float(n_members)) * w_sym[None, :, :] * residual
+    fair_scale = -2.0 / float(n_members * (n_members - 1))
+
+    def _member_grad(_carry: None, x_m: jax.Array) -> tuple[None, jax.Array]:
+        diff_m = x_m[:, :, None] - x_m[:, None, :]
+        dphi_m = _safe_abs_power_deriv(diff_m, order)
+        coeff = base_coeff
+        if fair:
+            z_m = _safe_abs_power(diff_m, order)
+            coeff = coeff + (fair_scale * w_sym[None, :, :]) * (z_m - mean_pair)
+        return None, jnp.sum(coeff * dphi_m, axis=-1)
+
+    _, g_members_first = jax.lax.scan(_member_grad, None, jnp.swapaxes(pred_s, 0, 1))
+    return jnp.swapaxes(g_members_first, 0, 1)
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(3, 4))
@@ -215,45 +284,67 @@ def _variogram_per_sample(
     order: float,
     fair: bool,
 ) -> jax.Array:
-    """Per-sample variogram score with overflow-free homogeneous ``s^(2p)`` scaling."""
+    """Per-sample variogram score in ``O(N D^2)`` memory with overflow-free ``s^(2p)`` scaling."""
     divisor = _per_sample_pow2_divisor(pred, target)
-    scaled_sum = _scaled_variogram_core(
-        pred / divisor[:, None, None],
-        target / divisor[:, None],
-        pair_weights,
-        order=order,
-        fair=fair,
+    pred_s = pred / divisor[:, None, None]
+    target_s = target / divisor[:, None]
+    mean_pair, m2_pair = _welford_pair_stats(pred_s, order=order, fair=fair)
+    _, pair_sq = _variogram_pair_sq(
+        target_s, mean_pair, m2_pair, n_members=pred_s.shape[1], order=order, fair=fair
     )
-    return _scale_by_pow2_power(scaled_sum, divisor, 2.0 * order)
+    weighted_sq = pair_sq * pair_weights[None, :, :] if pair_weights is not None else pair_sq
+    return _scale_by_pow2_power(jnp.sum(weighted_sq, axis=(-2, -1)), divisor, 2.0 * order)
 
 
-@_variogram_per_sample.defjvp
+@functools.partial(_variogram_per_sample.defjvp, symbolic_zeros=True)
 def _variogram_per_sample_jvp(
     order: float,
     fair: bool,
     primals: tuple[jax.Array, jax.Array, jax.Array | None],
-    tangents: tuple[jax.Array, jax.Array, jax.Array | None],
+    tangents: tuple[
+        jax.Array | SymbolicZero, jax.Array | SymbolicZero, jax.Array | SymbolicZero | None
+    ],
 ) -> tuple[jax.Array, jax.Array]:
-    """Homogeneous JVP cancelling ``s^(2p) / s = s^(2p - 1)`` before reverse-mode transpose."""
+    """Closed-form ``O(N D^2)`` JVP scaling primal partials by ``s^(2p - 1)`` before contraction."""
     pred, target, pair_weights = primals
     pred_dot, target_dot, fw_dot = tangents
     divisor = _per_sample_pow2_divisor(pred, target)
     pred_s = pred / divisor[:, None, None]
     target_s = target / divisor[:, None]
-    scaled_val, data_dot = jax.jvp(
-        lambda p, t: _scaled_variogram_core(p, t, pair_weights, order=order, fair=fair),
-        (pred_s, target_s),
-        (pred_dot, target_dot),
+    n_members = pred_s.shape[1]
+    mean_pair, m2_pair = _welford_pair_stats(pred_s, order=order, fair=fair)
+    obs_pair, pair_sq = _variogram_pair_sq(
+        target_s, mean_pair, m2_pair, n_members=n_members, order=order, fair=fair
     )
-    primal_out = _scale_by_pow2_power(scaled_val, divisor, 2.0 * order)
-    tangent_out = _scale_by_pow2_power(data_dot, divisor, 2.0 * order - 1.0)
-    if pair_weights is not None and fw_dot is not None:
-        _, fw_scaled_dot = jax.jvp(
-            lambda fw: _scaled_variogram_core(pred_s, target_s, fw, order=order, fair=fair),
-            (pair_weights,),
-            (fw_dot,),
+    weighted_sq = pair_sq * pair_weights[None, :, :] if pair_weights is not None else pair_sq
+    primal_out = _scale_by_pow2_power(jnp.sum(weighted_sq, axis=(-2, -1)), divisor, 2.0 * order)
+
+    tangent_out = jnp.zeros_like(primal_out)
+    w_sym = (
+        pair_weights + pair_weights.T
+        if pair_weights is not None
+        else jnp.full((pred.shape[2], pred.shape[2]), 2.0, dtype=pred.dtype)
+    )
+    residual = obs_pair - mean_pair
+
+    if not isinstance(pred_dot, SymbolicZero):
+        g_pred_s = _variogram_pred_partial(
+            pred_s, mean_pair, residual, w_sym, order=order, fair=fair
         )
-        tangent_out = tangent_out + _scale_by_pow2_power(fw_scaled_dot, divisor, 2.0 * order)
+        g_pred = _scale_by_pow2_power(g_pred_s, divisor[:, None, None], 2.0 * order - 1.0)
+        tangent_out = tangent_out + jnp.sum(g_pred * pred_dot, axis=(1, 2))
+
+    if not isinstance(target_dot, SymbolicZero):
+        diff_y = target_s[:, :, None] - target_s[:, None, :]
+        dphi_y = _safe_abs_power_deriv(diff_y, order)
+        g_target_s = jnp.sum((2.0 * w_sym[None, :, :] * residual) * dphi_y, axis=-1)
+        g_target = _scale_by_pow2_power(g_target_s, divisor[:, None], 2.0 * order - 1.0)
+        tangent_out = tangent_out + jnp.sum(g_target * target_dot, axis=-1)
+
+    if pair_weights is not None and fw_dot is not None and not isinstance(fw_dot, SymbolicZero):
+        g_fw = _scale_by_pow2_power(pair_sq, divisor[:, None, None], 2.0 * order)
+        tangent_out = tangent_out + jnp.sum(g_fw * fw_dot[None, :, :], axis=(-2, -1))
+
     return primal_out, tangent_out
 
 
@@ -277,7 +368,9 @@ def variogram_score(  # noqa: DOC502  # helpers raise ValueError
     When ``fair=True``, subtracts the unbiased finite-ensemble correction
     ``Var_m(|X_{m,i} - X_{m,j}|^p, ddof=1) / M`` per pair ``(i, j)``, which equals
     the pairwise fair estimator ``E_1 - 0.5 * E_2`` algebraically while reducing
-    compute and memory from ``O(N M^2 D^2)`` to ``O(N M D^2)``.
+    compute from ``O(N M^2 D^2)`` to ``O(N M D^2)``. Member-wise Welford streaming
+    and closed-form ``custom_jvp`` partials keep both forward and reverse-mode
+    temporary memory at ``O(N D^2)`` independent of ``M``.
 
     Note:
         Direction: LOWER (0.0 = perfect).

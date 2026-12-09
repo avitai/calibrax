@@ -226,11 +226,12 @@ class TestVariogramScore:
             assert bool(jnp.isfinite(v_sc))
             assert bool(jnp.all(jnp.isfinite(g_sc)))
 
-        # Regression cases where divisor**(2*order) overflows while the true score is representable.
+        # Regression cases where divisor**(2*order) or reverse-mode divisor**(2*order - 1)
+        # overflows while the true score and gradient are representable.
         rng_ext = np.random.default_rng(0)
         base_p = 4.0 + 0.05 * rng_ext.standard_normal((1, 6, 4))
         base_t = 4.0 + 0.05 * rng_ext.standard_normal((1, 4))
-        for mag_exp, order in ((66, 1.0), (88, 0.75), (43, 1.5)):
+        for mag_exp, order in ((66, 1.0), (88, 0.75), (43, 1.5), (18, 4.0)):
             mag32 = np.float32(2.0**mag_exp)
             p32 = jnp.asarray((base_p * mag32).astype(np.float32))
             t32 = jnp.asarray((base_t * mag32).astype(np.float32))
@@ -268,6 +269,46 @@ class TestVariogramScore:
         entry = MetricRegistry().get("variogram_score")
         assert entry.properties.is_proper is True
         assert entry.properties.is_differentiable is True
+
+    def test_streaming_memory_nan_propagation_and_jacfwd_jacrev_agreement(self) -> None:
+        rng = np.random.default_rng(13)
+        pred_np = rng.normal(size=(4, 5, 3))
+        target_np = rng.normal(size=(4, 3))
+
+        # Unmasked NaN must propagate NaN in both primal and gradient (never zeroed by guard).
+        p_nan = jnp.asarray(pred_np, dtype=jnp.float32).at[0, 0, 0].set(jnp.nan)
+        v_nan, g_nan = jax.value_and_grad(lambda p: variogram_score(p, target_np, order=0.5))(p_nan)
+        assert bool(jnp.isnan(v_nan))
+        assert bool(jnp.any(jnp.isnan(g_nan)))
+
+        # Streaming O(N D^2) reverse-mode memory stays independent of M (<< 67 MiB vectorized).
+        p_mem = jnp.ones((256, 50, 32), dtype=jnp.float32)
+        t_mem = jnp.ones((256, 32), dtype=jnp.float32)
+        mem_vg = (
+            jax.jit(jax.value_and_grad(lambda p, t: variogram_score(p, t, order=0.5, fair=True)))
+            .lower(p_mem, t_mem)
+            .compile()
+            .memory_analysis()
+        )
+        assert mem_vg is not None
+        assert mem_vg.temp_size_in_bytes < 16 * 1024 * 1024
+
+        # Forward-mode (jacfwd) and reverse-mode (jacrev) match across all three arguments.
+        fw_asym = jnp.array([[1.0, 0.3, 0.7], [0.9, 1.0, 0.4], [0.2, 0.8, 1.0]], dtype=jnp.float32)
+        p_small = jnp.asarray(pred_np[:2, :4], dtype=jnp.float32)
+        t_small = jnp.asarray(target_np[:2], dtype=jnp.float32)
+        jf = jax.jacfwd(
+            lambda p, t, w: variogram_score(p, t, order=0.75, fair=True, feature_weights=w),
+            argnums=(0, 1, 2),
+        )(p_small, t_small, fw_asym)
+        jr = jax.jacrev(
+            lambda p, t, w: variogram_score(p, t, order=0.75, fair=True, feature_weights=w),
+            argnums=(0, 1, 2),
+        )(p_small, t_small, fw_asym)
+        for g_fwd, g_rev in zip(jf, jr, strict=True):
+            assert_forward_error(
+                g_fwd, np.asarray(g_rev, dtype=np.float64), condition=10.0, what="jacfwd vs jacrev"
+            )
 
     def test_validation_errors(self) -> None:
         pred = jnp.ones((4, 3, 2), dtype=jnp.float32)
