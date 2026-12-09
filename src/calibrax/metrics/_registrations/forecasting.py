@@ -58,7 +58,7 @@ def register() -> None:
             "Ranked probability score for ordered categories",
             MetricDirection.LOWER,
             proper,
-            signature=MetricSignature.PREDICTIONS_TARGETS,
+            signature=MetricSignature.CUSTOM,
             domain="forecasting",
         ),
         _BuiltinMetricSpec(

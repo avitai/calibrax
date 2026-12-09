@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
+from calibrax.metrics import MetricCollection, MetricRegistry, MetricSignature
 from calibrax.metrics.functional.forecasting import (
     energy_score,
     ensemble_ranked_probability_score,
@@ -643,8 +644,172 @@ class TestFloat64PreservationUnderX64:
             )
 
 
-class TestPrecisionPromotionUnderX64AndHalfInputs:
-    """Python lists, integers, and half-precision inputs promote cleanly and preserve x64."""
+class TestAtomicSampleRowSanitizationShapesAndNnx:
+    """Atomic row sanitization at zero weight, per-sample shape refusals, and NNX training."""
+
+    def test_partial_nan_at_zero_weight_neutralizes_entire_sample_row(self) -> None:
+        pred, target, weights, _ = _ensemble_fixture()
+        w_zero = weights.at[0].set(0.0)
+
+        # Target NaN with non-zero finite ensemble at w_0 = 0 must neutralize row 0 to 0.0,
+        # not evaluate fair_crps(pred[0], 0.0)!
+        shifted_pred = pred.at[0, :].set(jnp.array([10.0, 12.0, 14.0, 16.0, 18.0, 20.0]))
+        nan_target = target.at[0].set(jnp.nan)
+        p_tail_np = np.asarray(shifted_pred[1:], dtype=np.float64)
+        t_tail_np = np.asarray(target[1:], dtype=np.float64)
+        w_tail_np = np.asarray(w_zero[1:], dtype=np.float64)
+        tail_crps = _np_fair_crps_per_sample(p_tail_np, t_tail_np)
+        expected_crps_dw0 = float(
+            -np.sum(w_tail_np * tail_crps) / (np.sum(w_tail_np) * np.sum(w_tail_np))
+        )
+        with jax.enable_x64(True):
+            p_tail64 = shifted_pred[1:].astype(jnp.float64)
+            t_tail64 = target[1:].astype(jnp.float64)
+            w_tail64 = w_zero[1:].astype(jnp.float64)
+            k_crps_dw0 = mixed_condition_number(
+                lambda p, t, w: -fair_crps(p, t, weights=w) / jnp.sum(w),
+                p_tail64,
+                t_tail64,
+                w_tail64,
+            )
+        g_target_nan = jax.grad(lambda w: fair_crps(shifted_pred, nan_target, weights=w))(w_zero)
+        chex.assert_tree_all_finite(g_target_nan)
+        assert_forward_error(
+            g_target_nan[0],
+            expected_crps_dw0,
+            condition=k_crps_dw0,
+            what="zero-weight target-NaN row neutralization",
+        )
+
+        # Single-member NaN at w_0 = 0 must neutralize row 0 to 0.0, not score [0.0, pred[0, 1:]].
+        member_nan_pred = shifted_pred.at[0, 0].set(jnp.nan)
+        g_member_nan = jax.grad(lambda w: fair_crps(member_nan_pred, target, weights=w))(w_zero)
+        chex.assert_tree_all_finite(g_member_nan)
+        assert_forward_error(
+            g_member_nan[0],
+            expected_crps_dw0,
+            condition=k_crps_dw0,
+            what="zero-weight partial-member-NaN row neutralization",
+        )
+
+        # RPS NaN probability at w_0 = 0 must neutralize both probs[0] and one_hot(target[0])
+        # so per_sample[0] == 0.0 rather than fabricating K - target[0].
+        probs, cat_targets, cat_w, _ = _categorical_fixture()
+        cat_w_zero = cat_w.at[0].set(0.0)
+        probs_tail_np = np.asarray(probs[1:], dtype=np.float64)
+        cat_tail_np = np.asarray(cat_targets[1:], dtype=np.int64)
+        cat_w_tail_np = np.asarray(cat_w_zero[1:], dtype=np.float64)
+        tail_rps = _np_rps_per_sample(probs_tail_np, cat_tail_np)
+        expected_rps_dw0 = float(
+            -np.sum(cat_w_tail_np * tail_rps) / (np.sum(cat_w_tail_np) * np.sum(cat_w_tail_np))
+        )
+        with jax.enable_x64(True):
+            probs_tail64 = probs[1:].astype(jnp.float64)
+            cat_w_tail64 = cat_w_zero[1:].astype(jnp.float64)
+            k_rps_dw0 = mixed_condition_number(
+                lambda p, w: -ranked_probability_score(p, cat_targets[1:], weights=w) / jnp.sum(w),
+                probs_tail64,
+                cat_w_tail64,
+            )
+        g_rps_nan = jax.grad(
+            lambda w: ranked_probability_score(probs.at[0, 1].set(jnp.nan), cat_targets, weights=w)
+        )(cat_w_zero)
+        chex.assert_tree_all_finite(g_rps_nan)
+        assert_forward_error(
+            g_rps_nan[0],
+            expected_rps_dw0,
+            condition=k_rps_dw0,
+            what="zero-weight RPS NaN row neutralization",
+        )
+
+    @pytest.mark.parametrize("bad_value", [2.0, float("nan"), float("inf"), float("-inf"), 1e30])
+    def test_masked_slot_has_exact_zero_weight_gradient_including_overflow(
+        self, bad_value: float
+    ) -> None:
+        pred, target, weights, _ = _ensemble_fixture()
+        keep = jnp.ones(16, dtype=bool).at[1].set(False)
+        poisoned_pred = pred.at[1, :].set(bad_value)
+        poisoned_target = target.at[1].set(bad_value)
+
+        g_crps = jax.grad(
+            lambda w: fair_crps(poisoned_pred, poisoned_target, mask=keep, weights=w)
+        )(weights)
+        g_ssr = jax.grad(
+            lambda w: spread_skill_ratio(poisoned_pred, poisoned_target, mask=keep, weights=w)
+        )(weights)
+        assert float(g_crps[1]) == 0.0
+        assert float(g_ssr[1]) == 0.0
+        assert bool(jnp.all(jnp.isfinite(g_crps)))
+        assert bool(jnp.all(jnp.isfinite(g_ssr)))
+
+    def test_sum_reduction_all_zero_weights_and_float_mask_parity(self) -> None:
+        pred, target, _, mask = _ensemble_fixture()
+        zero_w = jnp.zeros(16, dtype=jnp.float32)
+        grad_all_zero = jax.grad(lambda w: fair_crps(pred, target, weights=w, reduction="sum"))(
+            zero_w
+        )
+        per_sample = fair_crps(pred, target, reduction="none")
+        np.testing.assert_array_equal(np.asarray(grad_all_zero), np.asarray(per_sample))
+
+        float_mask = mask.astype(jnp.float32)
+        assert float(fair_crps(pred, target, mask=float_mask)) == float(
+            fair_crps(pred, target, mask=mask)
+        )
+        assert float(spread_skill_ratio(pred, target, mask=float_mask)) == float(
+            spread_skill_ratio(pred, target, mask=mask)
+        )
+
+    def test_non_sample_mask_and_weight_shapes_are_refused(self) -> None:
+        single_pred = jnp.ones((1, 6), dtype=jnp.float32)
+        single_target = jnp.ones((1,), dtype=jnp.float32)
+        with pytest.raises(ValueError, match="must be per sample"):
+            fair_crps(single_pred, single_target, weights=jnp.ones((1, 6), dtype=jnp.float32))
+        with pytest.raises(ValueError, match="must be per sample"):
+            fair_crps(single_pred, single_target, mask=jnp.ones((1, 1), dtype=bool))
+        with pytest.raises(ValueError, match="must be per sample"):
+            spread_skill_ratio(
+                single_pred, single_target, weights=jnp.ones((6,), dtype=jnp.float32)
+            )
+        with pytest.raises(ValueError, match="must be per sample"):
+            ranked_probability_score(
+                jnp.ones((1, 4), dtype=jnp.float32),
+                jnp.zeros((1,), dtype=jnp.int32),
+                weights=jnp.ones((1, 4), dtype=jnp.float32),
+            )
+        with pytest.raises(ValueError, match="probabilities must have shape"):
+            ranked_probability_score(
+                jnp.asarray(1.0, dtype=jnp.float32), jnp.asarray(0, dtype=jnp.int32)
+            )
+        with pytest.raises(ValueError, match="targets must have shape"):
+            ranked_probability_score(
+                jnp.ones((4,), dtype=jnp.float32), jnp.zeros((1,), dtype=jnp.int32)
+            )
+        with pytest.raises(ValueError, match="targets must have shape"):
+            ranked_probability_score(
+                jnp.ones((2, 4), dtype=jnp.float32), jnp.zeros((3,), dtype=jnp.int32)
+            )
+        assert (
+            float(
+                ranked_probability_score(
+                    jnp.array([[0.0, 1.0, 0.0]]), jnp.asarray(1, dtype=jnp.int32)
+                )
+            )
+            == 0.0
+        )
+        with pytest.raises(ValueError, match="must be per sample"):
+            energy_score(
+                jnp.ones((1, 4, 2), dtype=jnp.float32),
+                jnp.ones((1, 2), dtype=jnp.float32),
+                mask=jnp.ones((1, 4), dtype=bool),
+            )
+        # Forecast registry collection filters to same-shape (predictions, targets) metrics;
+        # ranked_probability_score carries MetricSignature.CUSTOM so compute_functional succeeds.
+        assert MetricRegistry().get("ranked_probability_score").signature == MetricSignature.CUSTOM
+        pred_f, target_f, _, _ = _ensemble_fixture()
+        collection = MetricCollection.from_registry(domain="forecasting")
+        assert "ranked_probability_score" not in collection.names
+        results = collection.compute_functional(pred_f, target_f[:, None].repeat(6, axis=1))
+        assert len(results) > 0
 
     def test_python_list_inputs_work_across_all_forecast_scores_and_x64(self) -> None:
         ens_list: Any = [[0.1, 0.4, 0.3], [0.8, 1.2, 1.0]]
@@ -721,6 +886,22 @@ class TestPrecisionPromotionUnderX64AndHalfInputs:
                 ensemble_ranked_probability_score(int_ens, int_tgt, thresholds=int_th).dtype
                 == jnp.float64
             )
+
+    def test_spread_skill_ratio_zero_variance_gradient_matches_weighted_path(self) -> None:
+        zero_var_pred = jnp.array([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]], dtype=jnp.float32)
+        target = jnp.array([0.5, 2.75], dtype=jnp.float32)
+        unit_w = jnp.ones(2, dtype=jnp.float32)
+
+        unweighted_val, unweighted_grad = jax.value_and_grad(spread_skill_ratio)(
+            zero_var_pred, target
+        )
+        weighted_val, weighted_grad = jax.value_and_grad(
+            lambda p: spread_skill_ratio(p, target, weights=unit_w)
+        )(zero_var_pred)
+        assert float(unweighted_val) == 0.0
+        assert float(weighted_val) == 0.0
+        np.testing.assert_array_equal(np.asarray(unweighted_grad), np.zeros((2, 3), np.float32))
+        np.testing.assert_array_equal(np.asarray(weighted_grad), np.zeros((2, 3), np.float32))
 
     @pytest.mark.parametrize("half_dtype", [jnp.float16, jnp.bfloat16], ids=["float16", "bfloat16"])
     def test_half_precision_inputs_promote_to_float32_without_pairwise_overflow(
@@ -823,3 +1004,55 @@ class TestPrecisionPromotionUnderX64AndHalfInputs:
         assert_forward_error(
             got_weighted, expected_weighted, condition=k_weighted, what=f"{int_dtype} weighted"
         )
+
+    def test_ranked_probability_score_1d_scalar_and_batched_shapes(self) -> None:
+        probs_1d = jnp.array([0.1, 0.6, 0.2, 0.1], dtype=jnp.float32)
+        target_0d = jnp.asarray(1, dtype=jnp.int32)
+        got_1d = ranked_probability_score(probs_1d, target_0d)
+        got_1d_none = ranked_probability_score(probs_1d, target_0d, reduction="none")
+        assert got_1d.shape == ()
+        assert got_1d_none.shape == ()
+        expected_1d = float(
+            _np_rps_per_sample(
+                np.asarray(probs_1d[None, :], dtype=np.float64),
+                np.array([1], dtype=np.int64),
+            )[0]
+        )
+        with jax.enable_x64(True):
+            k_1d = mixed_condition_number(
+                lambda p: ranked_probability_score(p, target_0d), probs_1d.astype(jnp.float64)
+            )
+        assert_forward_error(got_1d, expected_1d, condition=k_1d, what="1D+scalar RPS")
+        assert_forward_error(got_1d_none, expected_1d, condition=k_1d, what="1D+scalar RPS none")
+
+        rng = np.random.default_rng(8201)
+        logits_3d = rng.standard_normal((3, 4, 5))
+        exp_3d = np.exp(logits_3d - logits_3d.max(axis=-1, keepdims=True))
+        probs_3d = jnp.asarray(exp_3d / exp_3d.sum(axis=-1, keepdims=True), dtype=jnp.float32)
+        targets_2d = jnp.asarray(rng.integers(0, 5, size=(3, 4)), dtype=jnp.int32)
+        mask_2d = jnp.asarray(np.arange(12).reshape(3, 4) % 3 != 0)
+        weights_2d = jnp.asarray(rng.uniform(0.4, 2.0, size=(3, 4)), dtype=jnp.float32)
+
+        got_3d_none = ranked_probability_score(
+            probs_3d, targets_2d, mask=mask_2d, weights=weights_2d, reduction="none"
+        )
+        assert got_3d_none.shape == (3, 4)
+        got_3d = ranked_probability_score(probs_3d, targets_2d, mask=mask_2d, weights=weights_2d)
+        per_s_flat = _np_rps_per_sample(
+            np.asarray(probs_3d.reshape(-1, 5), dtype=np.float64),
+            np.asarray(targets_2d.reshape(-1), dtype=np.int64),
+        )
+        w_eff = np.where(np.asarray(mask_2d), np.asarray(weights_2d, dtype=np.float64), 0.0)
+        expected_3d = float(np.sum(w_eff.reshape(-1) * per_s_flat) / np.sum(w_eff))
+        with jax.enable_x64(True):
+            k_3d = mixed_condition_number(
+                lambda p, w: ranked_probability_score(p, targets_2d, mask=mask_2d, weights=w),
+                probs_3d.astype(jnp.float64),
+                weights_2d.astype(jnp.float64),
+            )
+        assert_forward_error(got_3d, expected_3d, condition=k_3d, what="3D batched weighted RPS")
+
+        with pytest.raises(ValueError, match="must be per sample"):
+            ranked_probability_score(
+                probs_3d, targets_2d, weights=jnp.ones((3, 4, 5), dtype=jnp.float32)
+            )
