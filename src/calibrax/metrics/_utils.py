@@ -11,6 +11,7 @@ import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.math import (
     floor_at,
+    pow2_divisor,
     safe_asinh,
     safe_divide,
     safe_hypot,
@@ -28,6 +29,7 @@ _MIN_NORM = 1e-15
 
 __all__ = [
     "floor_at",
+    "pow2_divisor",
     "safe_asinh",
     "safe_divide",
     "safe_hypot",
@@ -210,6 +212,28 @@ def _cast_forecast_pair(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax
     """Convert forecast predictions and targets to their joint working floating-point dtype."""
     pred, target = _promote_working_float(jnp.asarray(predictions), jnp.asarray(targets))
     return pred, target
+
+
+def _per_sample_pow2_divisor(*arrays: jax.Array) -> jax.Array:
+    """Exact normal per-sample power-of-two divisor with normal reciprocal.
+
+    Delegates to :func:`substrax.math.pow2_divisor` over the per-sample maximum magnitude of
+    ``arrays`` so dividing inputs by ``divisor`` and scaling 1-homogeneous scores back by
+    ``divisor`` shifts only IEEE-754 exponents across the entire finite range without mantissa
+    rounding error, unscaled threshold bands, or subnormal reciprocals under XLA broadcast
+    division.
+
+    Args:
+        *arrays: Floating-point JAX arrays sharing leading sample dimension ``n_samples``.
+
+    Returns:
+        Positive normal power-of-two vector of shape ``(n_samples,)`` with ``stop_gradient``.
+    """
+    n_samples = arrays[0].shape[0]
+    max_abs = jnp.max(jnp.abs(arrays[0].reshape(n_samples, -1)), axis=1)
+    for arr in arrays[1:]:
+        max_abs = jnp.maximum(max_abs, jnp.max(jnp.abs(arr.reshape(n_samples, -1)), axis=1))
+    return pow2_divisor(max_abs)
 
 
 def _prepare_ensemble_arrays(

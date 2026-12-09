@@ -26,6 +26,7 @@ from jax.scipy.stats.norm import cdf as _norm_cdf
 from jax.typing import ArrayLike
 
 from calibrax.metrics._utils import (
+    _per_sample_pow2_divisor,
     _prepare_arrays,
     _prepare_ensemble_arrays,
     _prepare_multivariate_ensemble_arrays,
@@ -122,11 +123,14 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
     """
     pred, target = _prepare_multivariate_ensemble_arrays(predictions, targets)
     pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
-    forecast_error = jnp.mean(safe_norm(pred - target[:, None, :], axis=-1), axis=1)
+    divisor = _per_sample_pow2_divisor(pred, target)
+    pred_s = pred / divisor[:, None, None]
+    target_s = target / divisor[:, None]
+    forecast_error = jnp.mean(safe_norm(pred_s - target_s[:, None, :], axis=-1), axis=1)
     # Each member's distance to itself is 0, so a bare norm made the gradient NaN everywhere.
-    pairwise = safe_norm(pred[:, :, None, :] - pred[:, None, :, :], axis=-1)
+    pairwise = safe_norm(pred_s[:, :, None, :] - pred_s[:, None, :, :], axis=-1)
     return reduce_values(
-        forecast_error - 0.5 * jnp.mean(pairwise, axis=(1, 2)),
+        divisor * (forecast_error - 0.5 * jnp.mean(pairwise, axis=(1, 2))),
         mask=mask,
         weights=weights,
         reduction=reduction,

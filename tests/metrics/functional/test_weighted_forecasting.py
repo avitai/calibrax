@@ -10,6 +10,8 @@ and JAX transform composition (``jit``, ``grad``, ``vmap``).
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from typing import Any
 
 import chex
@@ -111,6 +113,24 @@ def _np_rel_l2_per_sample(pred: np.ndarray, target: np.ndarray) -> np.ndarray:
     num = np.linalg.norm(pred_s - target_s, axis=1)
     den = np.linalg.norm(target_s, axis=1)
     return np.where(den > 0.0, num / np.where(den > 0.0, den, 1.0), 0.0)
+
+
+def _np_weighted_mean_influence_dw0(per_sample: np.ndarray, w: np.ndarray) -> float:
+    w_tail = w[1:]
+    w_sum = float(np.sum(w_tail))
+    mean_tail = float(np.sum(w_tail * per_sample[1:]) / w_sum)
+    return float((per_sample[0] - mean_tail) / w_sum)
+
+
+def _np_weighted_ssr_influence_dw0(pred: np.ndarray, target: np.ndarray, w: np.ndarray) -> float:
+    m = pred.shape[1]
+    var = np.var(pred, axis=1, ddof=1)
+    u = (np.mean(pred, axis=1) - target) ** 2 - var / m
+    w_tail = w[1:]
+    s_v = float(np.sum(w_tail * var[1:]))
+    s_u = float(np.sum(w_tail * u[1:]))
+    r_tail = float(np.sqrt(s_v / s_u))
+    return float(0.5 / r_tail * (var[0] * s_u - u[0] * s_v) / (s_u * s_u))
 
 
 def _np_rps_per_sample(probs: np.ndarray, targets: np.ndarray) -> np.ndarray:
@@ -903,6 +923,189 @@ class TestAtomicSampleRowSanitizationShapesAndNnx:
         np.testing.assert_array_equal(np.asarray(unweighted_grad), np.zeros((2, 3), np.float32))
         np.testing.assert_array_equal(np.asarray(weighted_grad), np.zeros((2, 3), np.float32))
 
+    @pytest.mark.parametrize(
+        "scale_mag",
+        [1.5e38, 0.99 * float(np.sqrt(np.finfo(np.float32).max)) / 2.0],
+        ids=["1.5e38", "half_sqrt_max"],
+    )
+    def test_zero_weight_extreme_energy_score_and_relative_l2_rescale_cleanly(
+        self, scale_mag: float
+    ) -> None:
+        mag = jnp.float32(scale_mag)
+        weights = jnp.array([0.0, 1.0, 2.0], jnp.float32)
+        w_np = np.asarray(weights, dtype=np.float64)
+        mv_pred = jnp.array(
+            [
+                [[mag, mag], [-mag, mag]],
+                [[0.5, 0.2], [1.0, 0.8]],
+                [[1.0, 1.5], [2.0, 2.5]],
+            ],
+            dtype=jnp.float32,
+        )
+        mv_target = jnp.array([[-mag, -mag], [0.6, 0.4], [1.4, 2.0]], dtype=jnp.float32)
+        val_es, (grad_es_p, grad_es_w) = jax.value_and_grad(
+            lambda p, w: energy_score(p, mv_target, weights=w),
+            argnums=(0, 1),
+        )(mv_pred, weights)
+        chex.assert_tree_all_finite((val_es, grad_es_p, grad_es_w))
+        es_per_s = _np_energy_per_sample(
+            np.asarray(mv_pred, dtype=np.float64), np.asarray(mv_target, dtype=np.float64)
+        )
+        ref_es = float(np.sum(w_np[1:] * es_per_s[1:]) / np.sum(w_np[1:]))
+        ref_es_dw0 = _np_weighted_mean_influence_dw0(es_per_s, w_np)
+        with jax.enable_x64(True):
+            mvp64 = mv_pred.astype(jnp.float64)
+            mvt64 = mv_target.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_es = mixed_condition_number(
+                lambda p, t, w: energy_score(p, t, weights=w), mvp64[1:], mvt64[1:], w64[1:]
+            )
+            k_es_dw0 = mixed_condition_number(
+                lambda p, t, w: jax.grad(lambda w_: energy_score(p, t, weights=w_))(w)[0],
+                mvp64,
+                mvt64,
+                w64,
+            )
+        assert_forward_error(
+            val_es, ref_es, condition=k_es, what="zero-weight extreme energy_score"
+        )
+        assert_forward_error(
+            grad_es_w[0],
+            ref_es_dw0,
+            condition=k_es_dw0,
+            what="zero-weight extreme energy_score d/dw_0",
+        )
+
+        field_p = jnp.array([[mag, mag], [1.2, 0.8], [2.1, 1.9]], dtype=jnp.float32)
+        field_t = jnp.array([[-mag, mag], [1.0, 1.0], [2.0, 2.0]], dtype=jnp.float32)
+        val_rel, (grad_rel_p, grad_rel_w) = jax.value_and_grad(
+            lambda p, w: relative_l2_error(p, field_t, weights=w),
+            argnums=(0, 1),
+        )(field_p, weights)
+        chex.assert_tree_all_finite((val_rel, grad_rel_p, grad_rel_w))
+        rel_per_s = _np_rel_l2_per_sample(
+            np.asarray(field_p, dtype=np.float64), np.asarray(field_t, dtype=np.float64)
+        )
+        ref_rel = float(np.sum(w_np[1:] * rel_per_s[1:]) / np.sum(w_np[1:]))
+        ref_rel_dw0 = _np_weighted_mean_influence_dw0(rel_per_s, w_np)
+        with jax.enable_x64(True):
+            fp64 = field_p.astype(jnp.float64)
+            ft64 = field_t.astype(jnp.float64)
+            k_rel = mixed_condition_number(
+                lambda p, t, w: relative_l2_error(p, t, weights=w), fp64[1:], ft64[1:], w64[1:]
+            )
+            k_rel_dw0 = mixed_condition_number(
+                lambda p, t, w: jax.grad(lambda w_: relative_l2_error(p, t, weights=w_))(w)[0],
+                fp64,
+                ft64,
+                w64,
+            )
+        assert_forward_error(
+            val_rel, ref_rel, condition=k_rel, what="zero-weight extreme relative_l2_error"
+        )
+        assert_forward_error(
+            grad_rel_w[0],
+            ref_rel_dw0,
+            condition=k_rel_dw0,
+            what="zero-weight extreme relative_l2_error d/dw_0",
+        )
+
+    def test_large_finite_zero_weighted_row_preserves_influence_and_masked_ssr(self) -> None:
+        rng = np.random.default_rng(5050)
+        row_large = jnp.linspace(7.0e17, 7.8e17, 50, dtype=jnp.float32)
+        tail_pred = jnp.asarray(0.4 * rng.standard_normal((3, 50)), dtype=jnp.float32)
+        pred50 = jnp.concatenate([row_large[None, :], tail_pred], axis=0)
+        target50 = jnp.array([0.0, -2.0, 2.5, -1.8], dtype=jnp.float32)
+        w50 = jnp.array([0.0, 1.0, 1.5, 2.0], dtype=jnp.float32)
+        thresholds50 = jnp.array([-1.0, 0.0, 1.0], dtype=jnp.float32)
+        pred50_np = np.asarray(pred50, dtype=np.float64)
+        target50_np = np.asarray(target50, dtype=np.float64)
+        w50_np = np.asarray(w50, dtype=np.float64)
+        thresh50_np = np.asarray(thresholds50, dtype=np.float64)
+
+        def _check_influence(
+            name: str,
+            fn32: Callable[..., jax.Array],
+            fn64: Callable[..., jax.Array],
+            analytic_dw0: float,
+        ) -> None:
+            dw0 = jax.grad(lambda w_: fn32(pred50, target50, w_))(w50)[0]
+            with jax.enable_x64(True):
+                p64 = pred50.astype(jnp.float64)
+                t64 = target50.astype(jnp.float64)
+                w64 = w50.astype(jnp.float64)
+                k_dw0 = mixed_condition_number(
+                    lambda w_: jax.grad(lambda ww: fn64(p64, t64, ww))(w_)[0],
+                    w64,
+                )
+            chex.assert_tree_all_finite(dw0)
+            assert math.isfinite(analytic_dw0)
+            assert_forward_error(
+                dw0, analytic_dw0, condition=k_dw0, what=f"7.4e17 M=50 {name} d/dw_0"
+            )
+
+        _check_influence(
+            "fair_crps",
+            lambda p, t, w: fair_crps(p, t, weights=w),
+            lambda p, t, w: fair_crps(p, t, weights=w),
+            _np_weighted_mean_influence_dw0(
+                _np_fair_crps_per_sample(pred50_np, target50_np), w50_np
+            ),
+        )
+        with jax.enable_x64(True):
+            thresholds50_64 = thresholds50.astype(jnp.float64)
+        _check_influence(
+            "ensemble_rps",
+            lambda p, t, w: ensemble_ranked_probability_score(
+                p, t, thresholds=thresholds50, weights=w
+            ),
+            lambda p, t, w: ensemble_ranked_probability_score(
+                p, t, thresholds=thresholds50_64, weights=w
+            ),
+            _np_weighted_mean_influence_dw0(
+                _np_ensemble_rps_per_sample(pred50_np, target50_np, thresh50_np, fair=True),
+                w50_np,
+            ),
+        )
+        _check_influence(
+            "spread_skill_ratio",
+            lambda p, t, w: spread_skill_ratio(p, t, weights=w),
+            lambda p, t, w: spread_skill_ratio(p, t, weights=w),
+            _np_weighted_ssr_influence_dw0(pred50_np, target50_np, w50_np),
+        )
+
+        # For squared-term spread_skill_ratio on a positive-unbiased-MSE fixture, masking discards
+        # 3e38 while zero weight discards NaN.
+        huge = jnp.float32(3.0e38)
+        ssr_pred = jnp.array([[huge, -huge, huge], [0.5, 0.8, 1.1], [1.0, 1.3, 1.6]], jnp.float32)
+        ssr_target = jnp.array([huge, -1.5, 4.0], jnp.float32)
+        ssr_mask = jnp.array([False, True, True])
+        ssr_w = jnp.array([0.0, 1.0, 2.0], jnp.float32)
+        val_masked, (gp_m, gw_m) = jax.value_and_grad(
+            lambda p, w: spread_skill_ratio(p, ssr_target, mask=ssr_mask, weights=w),
+            argnums=(0, 1),
+        )(ssr_pred, jnp.array([1.0, 1.0, 2.0], jnp.float32))
+        val_nan_w, (gp_n, gw_n) = jax.value_and_grad(
+            lambda p, w: spread_skill_ratio(p, ssr_target.at[0].set(jnp.nan), weights=w),
+            argnums=(0, 1),
+        )(ssr_pred.at[0, :].set(jnp.nan), ssr_w)
+        chex.assert_tree_all_finite((val_masked, gp_m, gw_m, val_nan_w, gp_n, gw_n))
+        clean_ssr = _np_weighted_ssr(
+            np.asarray(ssr_pred[1:], dtype=np.float64),
+            np.asarray(ssr_target[1:], dtype=np.float64),
+            np.asarray(ssr_w[1:], dtype=np.float64),
+        )
+        with jax.enable_x64(True):
+            sp64 = ssr_pred[1:].astype(jnp.float64)
+            st64 = ssr_target[1:].astype(jnp.float64)
+            sw64 = ssr_w[1:].astype(jnp.float64)
+            k_ssr = mixed_condition_number(
+                lambda p, t, w: spread_skill_ratio(p, t, weights=w), sp64, st64, sw64
+            )
+        assert math.isfinite(clean_ssr)
+        assert_forward_error(val_masked, clean_ssr, condition=k_ssr, what="masked 3e38 ssr")
+        assert_forward_error(val_nan_w, clean_ssr, condition=k_ssr, what="zero-weight NaN ssr")
+
     @pytest.mark.parametrize("half_dtype", [jnp.float16, jnp.bfloat16], ids=["float16", "bfloat16"])
     def test_half_precision_inputs_promote_to_float32_without_pairwise_overflow(
         self, half_dtype: jnp.dtype
@@ -1003,6 +1206,47 @@ class TestAtomicSampleRowSanitizationShapesAndNnx:
         )
         assert_forward_error(
             got_weighted, expected_weighted, condition=k_weighted, what=f"{int_dtype} weighted"
+        )
+
+    def test_high_dimensional_5e17_energy_score_and_relative_l2_do_not_overflow(self) -> None:
+        # 1024 / 4096 components near 5e17 have per-element magnitudes ~2e18 (< sqrt(f32_max)/8),
+        # yet their unscaled sum of squares (~1024 * (5e17)^2 = 2.56e38 / ~1e39) overflows float32.
+        rng = np.random.default_rng(7109)
+        mv_p = jnp.asarray(5.0e17 * rng.standard_normal((2, 8, 1024)), dtype=jnp.float32)
+        mv_t = jnp.asarray(5.0e17 * rng.standard_normal((2, 1024)), dtype=jnp.float32)
+        val_es, grad_es = jax.value_and_grad(energy_score)(mv_p, mv_t)
+        chex.assert_tree_all_finite((val_es, grad_es))
+        expected_es = float(
+            np.mean(
+                _np_energy_per_sample(
+                    np.asarray(mv_p, dtype=np.float64), np.asarray(mv_t, dtype=np.float64)
+                )
+            )
+        )
+        with jax.enable_x64(True):
+            k_es = mixed_condition_number(
+                energy_score, mv_p.astype(jnp.float64), mv_t.astype(jnp.float64)
+            )
+        assert_forward_error(val_es, expected_es, condition=k_es, what="1024-dim 5e17 energy_score")
+
+        field_p = jnp.asarray(5.0e17 * rng.standard_normal((2, 4096)), dtype=jnp.float32)
+        field_t = jnp.asarray(5.0e17 * rng.standard_normal((2, 4096)), dtype=jnp.float32)
+        got_ps = per_sample_relative_l2(field_p, field_t)
+        val_rel, grad_rel = jax.value_and_grad(relative_l2_error)(field_p, field_t)
+        chex.assert_tree_all_finite((got_ps, val_rel, grad_rel))
+        expected_ps = _np_rel_l2_per_sample(
+            np.asarray(field_p, dtype=np.float64), np.asarray(field_t, dtype=np.float64)
+        )
+        with jax.enable_x64(True):
+            k_ps = mixed_condition_number(
+                per_sample_relative_l2, field_p.astype(jnp.float64), field_t.astype(jnp.float64)
+            )
+            k_rel = mixed_condition_number(
+                relative_l2_error, field_p.astype(jnp.float64), field_t.astype(jnp.float64)
+            )
+        assert_forward_error(got_ps, expected_ps, condition=k_ps, what="4096-col 5e17 per_sample")
+        assert_forward_error(
+            val_rel, float(np.mean(expected_ps)), condition=k_rel, what="4096-col 5e17 rel_l2"
         )
 
     def test_ranked_probability_score_1d_scalar_and_batched_shapes(self) -> None:
