@@ -12,17 +12,33 @@ and uses semantic versioning while the public API stabilizes.
 - Sample-level `mask` and `weights` support (plus `reduction` on additive scores) for
   `fair_crps`, `energy_score`, `spread_skill_ratio`, `ranked_probability_score`,
   `ensemble_ranked_probability_score` (`calibrax.metrics.functional.forecasting`), and `crps`
-  (`calibrax.metrics.functional.regression`), with pre-arithmetic exclusion sanitization
-  (`calibrax.metrics._utils.sanitize_sample_array`) and zero-overhead static fast paths when
-  unmasked and unweighted.
+  (`calibrax.metrics.functional.regression`), with atomic per-sample exclusion sanitization and
+  zero-overhead static fast paths when unmasked and unweighted.
 
 ### Security
 
 - Upgrade locked `filelock` (`4.2.4 -> 4.3.3`) in `uv.lock` to resolve `CVE-2026-144333` through
   `CVE-2026-144405`.
 
+### Changed
+
+- `calibrax.metrics.functional.forecasting.ranked_probability_score` now validates
+  `(*batch_shape, n_classes)` probabilities against `(*batch_shape)` integer targets (accepting
+  1-D `(n_classes,)` with a scalar target, 2-D `(n_samples, n_classes)`, and batched leading
+  axes while refusing mismatched shapes with `ValueError`) and registers in `MetricRegistry`
+  with `MetricSignature.CUSTOM` rather than `MetricSignature.PREDICTIONS_TARGETS` so
+  `MetricCollection.from_registry(domain="forecasting")` includes only same-shape
+  `(predictions, targets)` forecasting metrics.
+
 ### Fixed
 
+- `fair_crps`, `energy_score`, `spread_skill_ratio`, `ranked_probability_score`,
+  `ensemble_ranked_probability_score` (`calibrax.metrics.functional.forecasting`), and `crps`,
+  `relative_l2_error` (`calibrax.metrics.functional.regression`): atomically neutralize excluded
+  sample slices across coupled forecast and target arrays when masked or when zero-weighted with
+  any non-finite entry on that sample (`sanitize_sample_inputs`), validate per-sample `mask` and
+  `weights` shapes against leading sample axes, and unify zero-variance `spread_skill_ratio`
+  subgradients across unweighted and weighted paths.
 - **Breaking** (`jax.enable_x64(True)` only): `fair_crps`, `energy_score`,
   `spread_skill_ratio`, `ensemble_ranked_probability_score`, `ranked_probability_score`
   (`calibrax.metrics.functional.forecasting`), and `crps`, `per_sample_relative_l2`,

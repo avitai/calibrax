@@ -38,8 +38,7 @@ from calibrax.metrics._utils import (
     safe_norm,
     safe_root,
     sample_weights,
-    sanitize_sample_array,
-    substitute_excluded,
+    sanitize_sample_inputs,
 )
 
 
@@ -689,7 +688,7 @@ def smape(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC
     return jnp.mean(safe_divide(numerator, denominator))
 
 
-def crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_values
+def crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample_inputs, reduce_values
     predictions: ArrayLike,
     targets: ArrayLike,
     *,
@@ -711,9 +710,9 @@ def crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_values
         predictions: Forecast ensemble with shape ``(n_samples, n_members)``.
         targets: Observed targets with shape ``(n_samples,)``. A scalar target
             is accepted for a single forecast sample.
-        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or
+        mask: Samples to keep (boolean, shape ``(n_samples,)`` or scalar), or
             ``None`` for all samples.
-        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or
+        weights: Per-sample weights (shape ``(n_samples,)`` or scalar), or
             ``None`` for unit weights.
         reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"batch_sum"``.
 
@@ -722,12 +721,11 @@ def crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_values
         ``reduction="none"``.
 
     Raises:
-        ValueError: If inputs do not have compatible ensemble forecast shapes or
-            ``reduction`` is invalid.
+        ValueError: If inputs do not have compatible ensemble forecast shapes,
+            ``mask`` / ``weights`` are not per sample, or ``reduction`` is invalid.
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
-    pred = sanitize_sample_array(pred, mask=mask, weights=weights)
-    target = sanitize_sample_array(target, mask=mask, weights=weights)
+    pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
     forecast_error = jnp.mean(jnp.abs(pred - target[:, None]), axis=1)
     pairwise = jnp.abs(pred[:, :, None] - pred[:, None, :])
     ensemble_spread = 0.5 * jnp.mean(pairwise, axis=(1, 2))
@@ -740,8 +738,8 @@ def per_sample_relative_l2(predictions: ArrayLike, targets: ArrayLike) -> jax.Ar
     """Relative L2 error of each sample, ``||pred_i - target_i|| / ||target_i||``.
 
     Each leading-axis sample is flattened before the norms are taken (the PDEBench
-    convention for operator learning); a zero-norm target is guarded by the shared
-    epsilon.
+    convention for operator learning); a zero-norm target returns ``0.0`` via
+    :func:`substrax.math.safe_divide`.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -782,7 +780,7 @@ def _relative_l2_of_arrays(pred: jax.Array, target: jax.Array) -> jax.Array:
     return safe_divide(numerator, denominator)
 
 
-def relative_l2_error(  # noqa: DOC502  # raised by reduce_values
+def relative_l2_error(  # noqa: DOC502  # raised by _prepare_arrays, sanitize_sample_inputs, reduce_values
     predictions: ArrayLike,
     targets: ArrayLike,
     *,
@@ -820,33 +818,7 @@ def relative_l2_error(  # noqa: DOC502  # raised by reduce_values
             per_sample_relative_l2(predictions, targets), reduction=reduction, axis=axis
         )
     p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
-    # The only function here whose mask is dimensioned against the *output*: one value
-    # per sample, while the NaN sits inside that sample's field. So fold at the sample
-    # axis and restore the field axes, rather than folding at the input's own shape --
-    # which rejects the documented ``(n_samples,)`` mask outright for a 2-D field.
-    keep = None if mask is None else jnp.asarray(mask, dtype=bool)
-    scale = None if weights is None else jnp.asarray(weights)
-    for label, given in (("mask", keep), ("weights", scale)):
-        if given is None:
-            continue
-        shape = given.shape
-        if shape not in {(), p.shape[:1]}:
-            msg = (
-                f"{label} must be per sample: shape {p.shape[:1]} or scalar, got {shape}. "
-                f"This metric reduces to one value per sample, so its {label} is "
-                f"dimensioned against the sample axis, not against the field "
-                f"{p.shape}."
-            )
-            raise ValueError(msg)
-    field_shape = p.shape[:1] + (1,) * (p.ndim - 1)
-    field_mask = None if keep is None else jnp.broadcast_to(keep, p.shape[:1]).reshape(field_shape)
-    # The folded weights only where weights were given: with a mask alone the mask says
-    # everything, and folding a vector of ones to say it again is eager dispatch for nothing.
-    field_weights = (
-        None if scale is None else sample_weights(keep, scale, p.shape[:1]).reshape(field_shape)
-    )
-    p = substitute_excluded(p, field_mask, field_weights)
-    t = substitute_excluded(t, field_mask, field_weights)
+    p, t = sanitize_sample_inputs(p, t, mask=mask, weights=weights)
     return reduce_values(
         _relative_l2_of_arrays(p, t),
         mask=mask,

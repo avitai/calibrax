@@ -25,8 +25,16 @@ import pytest
 from substrax.testing import by_package, counted_calls
 
 from calibrax.metrics._utils import safe_root
+from calibrax.metrics.functional.forecasting import (
+    energy_score,
+    ensemble_ranked_probability_score,
+    fair_crps,
+    ranked_probability_score,
+    spread_skill_ratio,
+)
 from calibrax.metrics.functional.regression import (
     charbonnier_loss,
+    crps,
     huber_loss,
     mae,
     mean_error,
@@ -95,6 +103,13 @@ _W = _RNG.uniform(0.5, 2.0, size=64).astype(np.float32)
 _FIELD_P = _RNG.normal(size=(16, 8)).astype(np.float32)
 _FIELD_T = _RNG.normal(size=(16, 8)).astype(np.float32)
 _SAMPLE_KEEP = _RNG.random(16) > 0.3
+_ENS_T = _RNG.normal(size=16).astype(np.float32)
+_MV_P = _RNG.normal(size=(16, 4, 3)).astype(np.float32)
+_MV_T = _RNG.normal(size=(16, 3)).astype(np.float32)
+_PROBS = np.full((16, 4), 0.25, dtype=np.float32)
+_CAT_T = _RNG.integers(0, 4, size=16, dtype=np.int32)
+_THRESH = np.array([-0.5, 0.0, 0.5], dtype=np.float32)
+_SAMPLE_W = _SAMPLE_KEEP.astype(np.float32)
 
 #: Every masked metric, called with a mask alone and with weights.
 _MASKED: list[tuple[str, Callable[..., object], Callable[..., object]]] = [
@@ -136,7 +151,41 @@ _MASKED: list[tuple[str, Callable[..., object], Callable[..., object]]] = [
     (
         "relative_l2_error",
         lambda: relative_l2_error(_FIELD_P, _FIELD_T, mask=_SAMPLE_KEEP),
-        lambda: relative_l2_error(_FIELD_P, _FIELD_T, weights=_SAMPLE_KEEP.astype(np.float32)),
+        lambda: relative_l2_error(_FIELD_P, _FIELD_T, weights=_SAMPLE_W),
+    ),
+    (
+        "fair_crps",
+        lambda: fair_crps(_FIELD_P, _ENS_T, mask=_SAMPLE_KEEP),
+        lambda: fair_crps(_FIELD_P, _ENS_T, weights=_SAMPLE_W),
+    ),
+    (
+        "crps",
+        lambda: crps(_FIELD_P, _ENS_T, mask=_SAMPLE_KEEP),
+        lambda: crps(_FIELD_P, _ENS_T, weights=_SAMPLE_W),
+    ),
+    (
+        "energy_score",
+        lambda: energy_score(_MV_P, _MV_T, mask=_SAMPLE_KEEP),
+        lambda: energy_score(_MV_P, _MV_T, weights=_SAMPLE_W),
+    ),
+    (
+        "spread_skill_ratio",
+        lambda: spread_skill_ratio(_FIELD_P, _ENS_T, mask=_SAMPLE_KEEP),
+        lambda: spread_skill_ratio(_FIELD_P, _ENS_T, weights=_SAMPLE_W),
+    ),
+    (
+        "ranked_probability_score",
+        lambda: ranked_probability_score(_PROBS, _CAT_T, mask=_SAMPLE_KEEP),
+        lambda: ranked_probability_score(_PROBS, _CAT_T, weights=_SAMPLE_W),
+    ),
+    (
+        "ensemble_ranked_probability_score",
+        lambda: ensemble_ranked_probability_score(
+            _FIELD_P, _ENS_T, thresholds=_THRESH, mask=_SAMPLE_KEEP
+        ),
+        lambda: ensemble_ranked_probability_score(
+            _FIELD_P, _ENS_T, thresholds=_THRESH, weights=_SAMPLE_W
+        ),
     ),
 ]
 

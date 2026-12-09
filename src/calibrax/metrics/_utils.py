@@ -571,52 +571,106 @@ def substitute_excluded(
     return jnp.where(drop, 0.0, values)
 
 
-def sanitize_sample_array(
-    values: jax.Array,
+def _validate_per_sample_shape(
+    given: jax.Array,
     *,
-    mask: ArrayLike | None,
-    weights: ArrayLike | None,
-) -> jax.Array:
-    """Neutralize sample-excluded entries along axis 0 before per-sample arithmetic.
-
-    Broadcasts sample-level ``mask`` and ``weights`` (shape ``(n_samples,)`` or
-    broadcastable to it) across trailing axes of ``values`` and delegates to
-    :func:`substitute_excluded`. An excluded ``NaN`` poisons neither the score nor its
-    gradient, while a finite zero-weighted observation keeps its value so ``d/dw`` stays
-    intact. A caller passing neither argument takes the static fast path with zero extra
-    operations.
+    label: str,
+    sample_shape: tuple[int, ...],
+    field_shape: tuple[int, ...],
+) -> None:
+    """Refuse ``mask`` or ``weights`` not dimensioned as ``()`` or ``sample_shape``.
 
     Args:
-        values: Floating-point array whose leading axis indexes samples.
-        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or ``None``.
-        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or ``None``.
+        given: Converted ``mask`` or ``weights`` array.
+        label: Parameter name (``"mask"`` or ``"weights"``) for the error message.
+        sample_shape: Leading sample axes shape (for example ``(n_samples,)``).
+        field_shape: Shape of the primary sample-indexed input array.
+
+    Raises:
+        ValueError: If ``given.shape`` is neither ``()`` nor ``sample_shape``.
+    """
+    if given.shape not in {(), sample_shape}:
+        msg = (
+            f"{label} must be per sample: shape {sample_shape} or scalar, got {given.shape}. "
+            f"This metric reduces to one value per sample, so its {label} is "
+            f"dimensioned against the sample axis, not against {field_shape}."
+        )
+        raise ValueError(msg)
+
+
+def sanitize_sample_inputs(  # noqa: DOC502  # raised by _validate_per_sample_shape
+    *arrays: jax.Array,
+    mask: ArrayLike | None,
+    weights: ArrayLike | None,
+    sample_shape: tuple[int, ...] | None = None,
+) -> tuple[jax.Array, ...]:
+    """Atomically neutralize excluded sample slices across coupled per-sample arrays.
+
+    Validates that ``mask`` and ``weights`` have shape ``()`` or ``sample_shape`` (defaulting
+    to ``(arrays[0].shape[0],)``) and applies the same zero-weight exclusion policy as
+    :func:`substitute_excluded` and :func:`excluded_difference` jointly across coupled
+    forecast and target slices:
+
+    - A masked sample (``mask == False``) is zeroed across all ``arrays`` unconditionally,
+      with no finiteness scan when ``weights is None``.
+    - A zero-weighted unmasked sample (``w_i == 0``) is zeroed across every array together if
+      and only if any entry in sample ``i`` is non-finite (``NaN`` or ``Inf``), preventing
+      ``0 * NaN`` or a fabricated partial observation while keeping every finite sample intact
+      so ``d/dw_i`` equals the observation's exact influence (Lam et al. 2023; Rasp et al.
+      2024). As in :func:`excluded_difference`, callers of squared-term scores whose finite
+      values would overflow when squared should exclude those samples via ``mask``.
+    - Passing neither ``mask`` nor ``weights`` returns ``arrays`` unchanged.
+
+    Args:
+        *arrays: One or more floating-point JAX arrays sharing leading ``sample_shape``.
+        mask: Per-sample mask of shape ``sample_shape`` or scalar, or ``None``.
+        weights: Per-sample weights of shape ``sample_shape`` or scalar, or ``None``.
+        sample_shape: Leading sample dimensions; defaults to ``(arrays[0].shape[0],)``.
 
     Returns:
-        ``values`` with sample-excluded entries replaced by zero.
+        Tuple of sanitized arrays with each input's original ``dtype`` preserved.
+
+    Raises:
+        ValueError: If ``mask`` or ``weights`` is neither scalar nor ``sample_shape``.
     """
-    if mask is None and weights is None:
-        return values
-    n_samples = values.shape[0]
-    trailing = (1,) * (values.ndim - 1)
-    keep = (
-        None
-        if mask is None
-        else jnp.broadcast_to(
-            jnp.broadcast_to(jnp.asarray(mask, dtype=bool), (n_samples,)).reshape(
-                n_samples, *trailing
-            ),
-            values.shape,
+    resolved_shape = (arrays[0].shape[0],) if sample_shape is None else sample_shape
+    sample_ndim = len(resolved_shape)
+    field_shape = arrays[0].shape
+    keep = None if mask is None else jnp.asarray(mask, dtype=bool)
+    if keep is not None:
+        _validate_per_sample_shape(
+            keep, label="mask", sample_shape=resolved_shape, field_shape=field_shape
         )
-    )
-    folded = (
-        None
-        if weights is None
-        else jnp.broadcast_to(
-            sample_weights(mask, weights, (n_samples,)).reshape(n_samples, *trailing),
-            values.shape,
+    if weights is None:
+        if keep is None:
+            return arrays
+        keep_b = keep if keep.shape == resolved_shape else jnp.broadcast_to(keep, resolved_shape)
+        return tuple(
+            substitute_excluded(
+                arr, keep_b.reshape(resolved_shape + (1,) * (arr.ndim - sample_ndim))
+            )
+            for arr in arrays
         )
+    scale = jnp.asarray(weights)
+    _validate_per_sample_shape(
+        scale, label="weights", sample_shape=resolved_shape, field_shape=field_shape
     )
-    return substitute_excluded(values, keep, folded)
+    folded_w = sample_weights(keep, scale, resolved_shape)
+    n_flat = 1
+    for dim in resolved_shape:
+        n_flat *= dim
+    rows_finite = jnp.ones((n_flat,), dtype=bool)
+    for arr in arrays:
+        rows_finite = rows_finite & jnp.all(jnp.isfinite(arr.reshape(n_flat, -1)), axis=1)
+    keep_samples = (folded_w != 0.0) | rows_finite.reshape(resolved_shape)
+    if keep is not None:
+        keep_samples = keep_samples & jnp.broadcast_to(keep, resolved_shape)
+    return tuple(
+        substitute_excluded(
+            arr, keep_samples.reshape(resolved_shape + (1,) * (arr.ndim - sample_ndim))
+        )
+        for arr in arrays
+    )
 
 
 def excluded_difference(

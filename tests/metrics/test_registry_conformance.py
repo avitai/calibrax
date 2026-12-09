@@ -143,6 +143,10 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         {"num_classes": 3},
     ),
     "softmax_cross_entropy": lambda: ((_f32(_Stream.rng.normal(size=(_N, 3))), _labels(3)), {}),
+    "ranked_probability_score": lambda: (
+        (jax.nn.softmax(_f32(_Stream.rng.normal(size=(_N, 4)))), _labels(4)),
+        {},
+    ),
     "conditional_entropy": lambda: ((_joint(),), {}),
     "mutual_information": lambda: ((_joint(),), {}),
     "normalized_mutual_information": lambda: ((_joint(),), {}),

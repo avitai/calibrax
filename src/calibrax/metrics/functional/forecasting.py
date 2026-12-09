@@ -34,11 +34,11 @@ from calibrax.metrics._utils import (
     safe_norm,
     safe_root,
     sample_weights,
-    sanitize_sample_array,
+    sanitize_sample_inputs,
 )
 
 
-def fair_crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_values
+def fair_crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample_inputs, reduce_values
     predictions: ArrayLike,
     targets: ArrayLike,
     *,
@@ -60,9 +60,9 @@ def fair_crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_val
     Args:
         predictions: Forecast ensemble with shape ``(n_samples, n_members)``.
         targets: Observed targets with shape ``(n_samples,)``.
-        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or
+        mask: Samples to keep (boolean, shape ``(n_samples,)`` or scalar), or
             ``None`` for all samples.
-        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or
+        weights: Per-sample weights (shape ``(n_samples,)`` or scalar), or
             ``None`` for unit weights.
         reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"batch_sum"``.
 
@@ -71,24 +71,21 @@ def fair_crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_val
         ``reduction="none"``.
 
     Raises:
-        ValueError: If inputs do not have compatible ensemble forecast shapes or
-            ``reduction`` is invalid.
+        ValueError: If inputs do not have compatible ensemble forecast shapes,
+            ``mask`` / ``weights`` are not per sample, or ``reduction`` is invalid.
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
-    pred = sanitize_sample_array(pred, mask=mask, weights=weights)
-    target = sanitize_sample_array(target, mask=mask, weights=weights)
+    pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
     n_members = pred.shape[1]
     forecast_error = jnp.mean(jnp.abs(pred - target[:, None]), axis=1)
     pairwise = jnp.abs(pred[:, :, None] - pred[:, None, :])
-    # The diagonal is zero, so summing all pairs and dividing by M(M-1) is the
-    # unbiased mean over the M(M-1) distinct pairs.
     spread = jnp.sum(pairwise, axis=(1, 2)) / (n_members * (n_members - 1))
     return reduce_values(
         forecast_error - 0.5 * spread, mask=mask, weights=weights, reduction=reduction
     )
 
 
-def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_arrays, reduce_values
+def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_arrays, sanitize_sample_inputs, reduce_values
     predictions: ArrayLike,
     targets: ArrayLike,
     *,
@@ -109,9 +106,9 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
     Args:
         predictions: Ensemble with shape ``(n_samples, n_members, n_outputs)``.
         targets: Observed targets with shape ``(n_samples, n_outputs)``.
-        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or
+        mask: Samples to keep (boolean, shape ``(n_samples,)`` or scalar), or
             ``None`` for all samples.
-        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or
+        weights: Per-sample weights (shape ``(n_samples,)`` or scalar), or
             ``None`` for unit weights.
         reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"batch_sum"``.
 
@@ -120,12 +117,11 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
         ``reduction="none"``.
 
     Raises:
-        ValueError: If inputs do not have compatible multivariate ensemble shapes
-            or ``reduction`` is invalid.
+        ValueError: If inputs do not have compatible multivariate ensemble shapes,
+            ``mask`` / ``weights`` are not per sample, or ``reduction`` is invalid.
     """
     pred, target = _prepare_multivariate_ensemble_arrays(predictions, targets)
-    pred = sanitize_sample_array(pred, mask=mask, weights=weights)
-    target = sanitize_sample_array(target, mask=mask, weights=weights)
+    pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
     forecast_error = jnp.mean(safe_norm(pred - target[:, None, :], axis=-1), axis=1)
     # Each member's distance to itself is 0, so a bare norm made the gradient NaN everywhere.
     pairwise = safe_norm(pred[:, :, None, :] - pred[:, None, :, :], axis=-1)
@@ -161,7 +157,7 @@ def rank_histogram(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # 
     return jnp.bincount(ranks, length=pred.shape[1] + 1)
 
 
-def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays
+def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample_inputs
     predictions: ArrayLike,
     targets: ArrayLike,
     *,
@@ -176,7 +172,11 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays
     ``UnbiasedEnsembleMeanSquaredError``.
 
     No ``reduction`` parameter, matching :func:`r_squared`: this is a ratio of two
-    weighted means over the sample rather than a reduction of per-sample scores.
+    weighted means over the sample rather than a reduction of per-sample scores. When
+    every kept ensemble has zero spread (``mean_var == 0``) while ``unbiased_mse > 0``,
+    the deterministic ensemble has ratio ``0.0`` and ``d(Var)/dp == 0`` at identical
+    members, so :func:`~calibrax.metrics._utils.safe_root` assigns the zero subgradient
+    at the origin across both unweighted and weighted paths instead of ``0 * inf = NaN``.
 
     Note:
         Direction: NEUTRAL; 1.0 is calibrated dispersion, below 1 is
@@ -187,9 +187,9 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays
     Args:
         predictions: Forecast ensemble with shape ``(n_samples, n_members)``.
         targets: Observed targets with shape ``(n_samples,)``.
-        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or
+        mask: Samples to keep (boolean, shape ``(n_samples,)`` or scalar), or
             ``None`` for all samples.
-        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or
+        weights: Per-sample weights (shape ``(n_samples,)`` or scalar), or
             ``None`` for unit weights.
 
     Returns:
@@ -197,34 +197,38 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays
         non-positive unbiased MSE.
 
     Raises:
-        ValueError: If inputs do not have compatible ensemble forecast shapes.
+        ValueError: If inputs do not have compatible ensemble forecast shapes or
+            ``mask`` / ``weights`` are not per sample.
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
     n_members = pred.shape[1]
     if mask is None and weights is None:
         per_sample_variance = jnp.var(pred, axis=1, ddof=1)
         squared_error = (jnp.mean(pred, axis=1) - target) ** 2
+        mean_var = jnp.mean(per_sample_variance)
         unbiased_mse = jnp.mean(squared_error - per_sample_variance / n_members)
-        return jnp.sqrt(jnp.mean(per_sample_variance) / unbiased_mse)
-
-    pred = sanitize_sample_array(pred, mask=mask, weights=weights)
-    target = sanitize_sample_array(target, mask=mask, weights=weights)
-    per_sample_variance = jnp.var(pred, axis=1, ddof=1)
-    squared_error = (jnp.mean(pred, axis=1) - target) ** 2
-    raw_w = None if weights is None else jnp.asarray(weights)
-    if raw_w is None:
-        w = sample_weights(mask, None, (pred.shape[0],), dtype=pred.dtype)
+        zero = jnp.zeros((), dtype=pred.dtype)
+        one = jnp.ones((), dtype=pred.dtype)
+        nan = jnp.asarray(jnp.nan, dtype=pred.dtype)
+        valid = unbiased_mse > zero
     else:
-        _, promoted_w = _promote_working_float(pred, raw_w)
-        w = sample_weights(mask, promoted_w, (pred.shape[0],), dtype=promoted_w.dtype)
-    zero = jnp.zeros((), dtype=w.dtype)
-    one = jnp.ones((), dtype=w.dtype)
-    nan = jnp.asarray(jnp.nan, dtype=w.dtype)
-    w_sum = jnp.sum(w)
-    safe_w_sum = jnp.where(w_sum > zero, w_sum, one)
-    mean_var = jnp.sum(w * per_sample_variance) / safe_w_sum
-    unbiased_mse = jnp.sum(w * (squared_error - per_sample_variance / n_members)) / safe_w_sum
-    valid = (w_sum > zero) & (unbiased_mse > zero)
+        raw_w = None if weights is None else jnp.asarray(weights)
+        pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=raw_w)
+        per_sample_variance = jnp.var(pred, axis=1, ddof=1)
+        squared_error = (jnp.mean(pred, axis=1) - target) ** 2
+        if raw_w is None:
+            w = sample_weights(mask, None, (pred.shape[0],), dtype=pred.dtype)
+        else:
+            _, promoted_w = _promote_working_float(pred, raw_w)
+            w = sample_weights(mask, promoted_w, (pred.shape[0],), dtype=promoted_w.dtype)
+        zero = jnp.zeros((), dtype=w.dtype)
+        one = jnp.ones((), dtype=w.dtype)
+        nan = jnp.asarray(jnp.nan, dtype=w.dtype)
+        w_sum = jnp.sum(w)
+        safe_w_sum = jnp.where(w_sum > zero, w_sum, one)
+        mean_var = jnp.sum(w * per_sample_variance) / safe_w_sum
+        unbiased_mse = jnp.sum(w * (squared_error - per_sample_variance / n_members)) / safe_w_sum
+        valid = (w_sum > zero) & (unbiased_mse > zero)
     safe_denom = jnp.where(valid, unbiased_mse, one)
     safe_ratio = jnp.where(valid, jnp.maximum(mean_var, zero) / safe_denom, zero)
     return jnp.where(valid, safe_root(safe_ratio), nan)
@@ -260,7 +264,7 @@ def pit_histogram(  # noqa: DOC502  # raised by _prepare_arrays
     return jnp.bincount(bin_index.reshape(-1), length=num_bins)
 
 
-def ranked_probability_score(  # noqa: DOC502  # raised by reduce_values
+def ranked_probability_score(
     probabilities: ArrayLike,
     targets: ArrayLike,
     *,
@@ -272,7 +276,7 @@ def ranked_probability_score(  # noqa: DOC502  # raised by reduce_values
 
     ``RPS = sum_k (F_k - O_k)^2`` where ``F_k`` is the cumulative predicted
     probability through class ``k`` and ``O_k`` the cumulative observation, averaged
-    over samples.
+    over leading sample dimensions.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -280,25 +284,53 @@ def ranked_probability_score(  # noqa: DOC502  # raised by reduce_values
         Proper scoring rule for ordinal categorical forecasts.
 
     Args:
-        probabilities: Per-class probabilities with shape ``(n_samples, n_classes)``.
-        targets: Integer class indices with shape ``(n_samples,)``.
-        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or
+        probabilities: Per-class probabilities with shape ``(*batch_shape, n_classes)``
+            (including 1-D ``(n_classes,)`` paired with a scalar target or 2-D
+            ``(n_samples, n_classes)``).
+        targets: Integer class indices with shape ``(*batch_shape)`` (or scalar when
+            ``batch_shape == (1,)``).
+        mask: Samples to keep (boolean, shape ``(*batch_shape)`` or scalar), or
             ``None`` for all samples.
-        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or
+        weights: Per-sample weights (shape ``(*batch_shape)`` or scalar), or
             ``None`` for unit weights.
         reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"batch_sum"``.
 
     Returns:
-        Reduced RPS as a scalar JAX array, or per-sample values when
-        ``reduction="none"``.
+        Reduced RPS as a scalar JAX array, or per-sample values of shape
+        ``(*batch_shape)`` when ``reduction="none"``.
 
     Raises:
-        ValueError: If ``reduction`` is invalid.
+        ValueError: If ``probabilities`` is 0-D or empty on its class axis, ``targets``
+            does not match ``probabilities.shape[:-1]``, ``mask`` / ``weights`` are not
+            per sample, or ``reduction`` is invalid.
     """
-    probs = sanitize_sample_array(jnp.asarray(probabilities), mask=mask, weights=weights)
-    target = jnp.asarray(targets).astype(jnp.int32)
+    (probs,) = _promote_working_float(jnp.asarray(probabilities))
+    target = jnp.asarray(targets, dtype=jnp.int32)
+    if probs.ndim < 1 or probs.shape[-1] < 1:
+        msg = (
+            "probabilities must have shape (..., n_classes) with n_classes >= 1, "
+            f"got shape {probs.shape}"
+        )
+        raise ValueError(msg)
+    batch_shape = probs.shape[:-1]
+    if target.ndim == 0 and batch_shape == (1,):
+        target = target[None]
+    if target.shape != batch_shape:
+        msg = (
+            f"targets must have shape {batch_shape} matching probabilities.shape[:-1], "
+            f"got shape {target.shape}"
+        )
+        raise ValueError(msg)
+    one_hot = jax.nn.one_hot(target, probs.shape[-1], dtype=probs.dtype)
+    probs, one_hot = sanitize_sample_inputs(
+        probs,
+        one_hot,
+        mask=mask,
+        weights=weights,
+        sample_shape=batch_shape,
+    )
     cumulative_probs = jnp.cumsum(probs, axis=-1)
-    cumulative_obs = jnp.cumsum(jax.nn.one_hot(target, probs.shape[-1]), axis=-1)
+    cumulative_obs = jnp.cumsum(one_hot, axis=-1)
     per_sample = jnp.sum((cumulative_probs - cumulative_obs) ** 2, axis=-1)
     return reduce_values(per_sample, mask=mask, weights=weights, reduction=reduction)
 
@@ -339,7 +371,7 @@ def event_reliability(  # noqa: DOC502  # raised by _prepare_arrays
     return jnp.sum(counts * (mean_probs - mean_events) ** 2) / probs.shape[0]
 
 
-def ensemble_ranked_probability_score(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, reduce_values
+def ensemble_ranked_probability_score(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample_inputs, reduce_values
     predictions: ArrayLike,
     targets: ArrayLike,
     *,
@@ -367,9 +399,9 @@ def ensemble_ranked_probability_score(  # noqa: DOC502  # raised by _prepare_ens
         targets: Observed targets with shape ``(n_samples,)``.
         thresholds: Increasing threshold values with shape ``(num_thresholds,)``.
         fair: Apply the finite-ensemble debiasing.
-        mask: Samples to keep (boolean, broadcastable to ``(n_samples,)``), or
+        mask: Samples to keep (boolean, shape ``(n_samples,)`` or scalar), or
             ``None`` for all samples.
-        weights: Per-sample weights (broadcastable to ``(n_samples,)``), or
+        weights: Per-sample weights (shape ``(n_samples,)`` or scalar), or
             ``None`` for unit weights.
         reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"batch_sum"``.
 
@@ -378,16 +410,20 @@ def ensemble_ranked_probability_score(  # noqa: DOC502  # raised by _prepare_ens
         ``reduction="none"``.
 
     Raises:
-        ValueError: If inputs do not have compatible ensemble forecast shapes or
-            ``reduction`` is invalid.
+        ValueError: If inputs do not have compatible ensemble forecast shapes,
+            ``mask`` / ``weights`` are not per sample, or ``reduction`` is invalid.
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
-    pred = sanitize_sample_array(pred, mask=mask, weights=weights)
-    target = sanitize_sample_array(target, mask=mask, weights=weights)
-    levels = jnp.asarray(thresholds)
-    below = (pred[:, :, None] <= levels[None, None, :]).astype(jnp.float32)
+    pred, target, levels = _promote_working_float(pred, target, jnp.asarray(thresholds))
+    pred, target = sanitize_sample_inputs(
+        pred,
+        target,
+        mask=mask,
+        weights=weights,
+    )
+    below = (pred[:, :, None] <= levels[None, None, :]).astype(pred.dtype)
     predicted_cdf = jnp.mean(below, axis=1)
-    target_cdf = (target[:, None] <= levels[None, :]).astype(jnp.float32)
+    target_cdf = (target[:, None] <= levels[None, :]).astype(pred.dtype)
     squared_gap = (predicted_cdf - target_cdf) ** 2
     if fair:
         squared_gap = squared_gap - jnp.var(below, axis=1, ddof=1) / pred.shape[1]
