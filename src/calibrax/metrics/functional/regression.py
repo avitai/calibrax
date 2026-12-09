@@ -30,6 +30,7 @@ from calibrax.metrics._utils import (
     _EPSILON,
     _prepare_arrays,
     _prepare_ensemble_arrays,
+    _promote_working_float,
     coefficient_of_determination,
     excluded_difference,
     reduce_values,
@@ -758,7 +759,8 @@ def per_sample_relative_l2(predictions: ArrayLike, targets: ArrayLike) -> jax.Ar
     Raises:
         ValueError: If shapes do not match.
     """
-    return _relative_l2_of_arrays(*_prepare_arrays(predictions, targets))
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
+    return _relative_l2_of_arrays(p, t)
 
 
 def _relative_l2_of_arrays(pred: jax.Array, target: jax.Array) -> jax.Array:
@@ -817,7 +819,7 @@ def relative_l2_error(  # noqa: DOC502  # raised by reduce_values
         return reduce_values(
             per_sample_relative_l2(predictions, targets), reduction=reduction, axis=axis
         )
-    p, t = _prepare_arrays(predictions, targets)
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
     # The only function here whose mask is dimensioned against the *output*: one value
     # per sample, while the NaN sits inside that sample's field. So fold at the sample
     # axis and restore the field axes, rather than folding at the input's own shape --

@@ -29,6 +29,7 @@ from calibrax.metrics._utils import (
     _prepare_arrays,
     _prepare_ensemble_arrays,
     _prepare_multivariate_ensemble_arrays,
+    _promote_working_float,
     reduce_values,
     safe_norm,
     safe_root,
@@ -210,15 +211,23 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays
     target = sanitize_sample_array(target, mask=mask, weights=weights)
     per_sample_variance = jnp.var(pred, axis=1, ddof=1)
     squared_error = (jnp.mean(pred, axis=1) - target) ** 2
-    w = sample_weights(mask, weights, (pred.shape[0],))
+    raw_w = None if weights is None else jnp.asarray(weights)
+    if raw_w is None:
+        w = sample_weights(mask, None, (pred.shape[0],), dtype=pred.dtype)
+    else:
+        _, promoted_w = _promote_working_float(pred, raw_w)
+        w = sample_weights(mask, promoted_w, (pred.shape[0],), dtype=promoted_w.dtype)
+    zero = jnp.zeros((), dtype=w.dtype)
+    one = jnp.ones((), dtype=w.dtype)
+    nan = jnp.asarray(jnp.nan, dtype=w.dtype)
     w_sum = jnp.sum(w)
-    safe_w_sum = jnp.where(w_sum > 0.0, w_sum, 1.0)
+    safe_w_sum = jnp.where(w_sum > zero, w_sum, one)
     mean_var = jnp.sum(w * per_sample_variance) / safe_w_sum
     unbiased_mse = jnp.sum(w * (squared_error - per_sample_variance / n_members)) / safe_w_sum
-    valid = (w_sum > 0.0) & (unbiased_mse > 0.0)
-    safe_denom = jnp.where(valid, unbiased_mse, 1.0)
-    safe_ratio = jnp.where(valid, jnp.maximum(mean_var, 0.0) / safe_denom, 0.0)
-    return jnp.where(valid, safe_root(safe_ratio), jnp.nan)
+    valid = (w_sum > zero) & (unbiased_mse > zero)
+    safe_denom = jnp.where(valid, unbiased_mse, one)
+    safe_ratio = jnp.where(valid, jnp.maximum(mean_var, zero) / safe_denom, zero)
+    return jnp.where(valid, safe_root(safe_ratio), nan)
 
 
 def pit_histogram(  # noqa: DOC502  # raised by _prepare_arrays

@@ -10,11 +10,14 @@ and JAX transform composition (``jit``, ``grad``, ``vmap``).
 
 from __future__ import annotations
 
+from typing import Any
+
+import chex
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics.functional.forecasting import (
     energy_score,
@@ -23,7 +26,11 @@ from calibrax.metrics.functional.forecasting import (
     ranked_probability_score,
     spread_skill_ratio,
 )
-from calibrax.metrics.functional.regression import crps
+from calibrax.metrics.functional.regression import (
+    crps,
+    per_sample_relative_l2,
+    relative_l2_error,
+)
 
 
 def _ensemble_fixture() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -55,25 +62,54 @@ def _categorical_fixture() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     return probs, targets, weights, mask
 
 
+def _np_pow2_scale_rows(
+    pred: np.ndarray, target: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n_samples = pred.shape[0]
+    max_abs = np.maximum(
+        np.max(np.abs(pred.reshape(n_samples, -1)), axis=1),
+        np.max(np.abs(target.reshape(n_samples, -1)), axis=1),
+    )
+    _, exp = np.frexp(max_abs)
+    shift = np.where(max_abs > 0.0, exp - 1, 0)
+    scale = np.ldexp(np.ones(n_samples, dtype=np.float64), shift)
+    pred_s = np.ldexp(pred, -shift.reshape((n_samples,) + (1,) * (pred.ndim - 1)))
+    target_s = np.ldexp(target, -shift.reshape((n_samples,) + (1,) * (target.ndim - 1)))
+    return pred_s, target_s, scale
+
+
 def _np_fair_crps_per_sample(pred: np.ndarray, target: np.ndarray) -> np.ndarray:
     m = pred.shape[1]
-    err = np.mean(np.abs(pred - target[:, None]), axis=1)
-    pair = np.abs(pred[:, :, None] - pred[:, None, :])
+    pred_s, target_s, scale = _np_pow2_scale_rows(pred, target)
+    err = np.mean(np.abs(pred_s - target_s[:, None]), axis=1)
+    pair = np.abs(pred_s[:, :, None] - pred_s[:, None, :])
     spread = np.sum(pair, axis=(1, 2)) / (m * (m - 1))
-    return err - 0.5 * spread
+    return scale * (err - 0.5 * spread)
 
 
 def _np_crps_per_sample(pred: np.ndarray, target: np.ndarray) -> np.ndarray:
-    err = np.mean(np.abs(pred - target[:, None]), axis=1)
-    pair = np.abs(pred[:, :, None] - pred[:, None, :])
+    pred_s, target_s, scale = _np_pow2_scale_rows(pred, target)
+    err = np.mean(np.abs(pred_s - target_s[:, None]), axis=1)
+    pair = np.abs(pred_s[:, :, None] - pred_s[:, None, :])
     spread = np.mean(pair, axis=(1, 2))
-    return err - 0.5 * spread
+    return scale * (err - 0.5 * spread)
 
 
 def _np_energy_per_sample(pred: np.ndarray, target: np.ndarray) -> np.ndarray:
-    err = np.mean(np.linalg.norm(pred - target[:, None, :], axis=-1), axis=1)
-    pair = np.linalg.norm(pred[:, :, None, :] - pred[:, None, :, :], axis=-1)
-    return err - 0.5 * np.mean(pair, axis=(1, 2))
+    pred_s, target_s, scale = _np_pow2_scale_rows(pred, target)
+    err = np.mean(np.linalg.norm(pred_s - target_s[:, None, :], axis=-1), axis=1)
+    pair = np.linalg.norm(pred_s[:, :, None, :] - pred_s[:, None, :, :], axis=-1)
+    return scale * (err - 0.5 * np.mean(pair, axis=(1, 2)))
+
+
+def _np_rel_l2_per_sample(pred: np.ndarray, target: np.ndarray) -> np.ndarray:
+    n_samples = pred.shape[0]
+    pred_s, target_s, _ = _np_pow2_scale_rows(
+        pred.reshape(n_samples, -1), target.reshape(n_samples, -1)
+    )
+    num = np.linalg.norm(pred_s - target_s, axis=1)
+    den = np.linalg.norm(target_s, axis=1)
+    return np.where(den > 0.0, num / np.where(den > 0.0, den, 1.0), 0.0)
 
 
 def _np_rps_per_sample(probs: np.ndarray, targets: np.ndarray) -> np.ndarray:
@@ -114,13 +150,23 @@ class TestWeightedAndMaskedValues:
         )
         w = np.where(np.asarray(mask), np.asarray(weights, dtype=np.float64), 0.0)
         expected = float(np.sum(w * per_s) / np.sum(w))
+        with jax.enable_x64(True):
+            p64 = pred.astype(jnp.float64)
+            t64 = target.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_wm = mixed_condition_number(
+                lambda p, t, wt: fair_crps(p, t, mask=mask, weights=wt), p64, t64, w64
+            )
+            k_m = mixed_condition_number(lambda p, t: fair_crps(p, t, mask=mask), p64, t64)
+            ref_sub = fair_crps(p64[mask], t64[mask])
 
         got = fair_crps(pred, target, mask=mask, weights=weights)
-        assert_forward_error(got, expected, condition=10.0, what="weighted masked fair_crps")
-
-        subset = fair_crps(pred[mask], target[mask])
+        assert_forward_error(got, expected, condition=k_wm, what="weighted masked fair_crps")
         assert_forward_error(
-            fair_crps(pred, target, mask=mask), subset, condition=10.0, what="masked fair_crps"
+            fair_crps(pred, target, mask=mask), ref_sub, condition=k_m, what="masked fair_crps"
+        )
+        assert_forward_error(
+            fair_crps(pred[mask], target[mask]), ref_sub, condition=k_m, what="subset fair_crps"
         )
 
     def test_empirical_crps_weighted_and_masked(self) -> None:
@@ -130,13 +176,23 @@ class TestWeightedAndMaskedValues:
         )
         w = np.where(np.asarray(mask), np.asarray(weights, dtype=np.float64), 0.0)
         expected = float(np.sum(w * per_s) / np.sum(w))
+        with jax.enable_x64(True):
+            p64 = pred.astype(jnp.float64)
+            t64 = target.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_wm = mixed_condition_number(
+                lambda p, t, wt: crps(p, t, mask=mask, weights=wt), p64, t64, w64
+            )
+            k_m = mixed_condition_number(lambda p, t: crps(p, t, mask=mask), p64, t64)
+            ref_sub = crps(p64[mask], t64[mask])
 
         got = crps(pred, target, mask=mask, weights=weights)
-        assert_forward_error(got, expected, condition=10.0, what="weighted masked crps")
-
-        subset = crps(pred[mask], target[mask])
+        assert_forward_error(got, expected, condition=k_wm, what="weighted masked crps")
         assert_forward_error(
-            crps(pred, target, mask=mask), subset, condition=10.0, what="masked crps"
+            crps(pred, target, mask=mask), ref_sub, condition=k_m, what="masked crps"
+        )
+        assert_forward_error(
+            crps(pred[mask], target[mask]), ref_sub, condition=k_m, what="subset crps"
         )
 
     def test_energy_score_weighted_and_masked(self) -> None:
@@ -146,16 +202,29 @@ class TestWeightedAndMaskedValues:
         )
         w = np.where(np.asarray(mask), np.asarray(weights, dtype=np.float64), 0.0)
         expected = float(np.sum(w * per_s) / np.sum(w))
+        with jax.enable_x64(True):
+            p64 = pred.astype(jnp.float64)
+            t64 = target.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_wm = mixed_condition_number(
+                lambda p, t, wt: energy_score(p, t, mask=mask, weights=wt), p64, t64, w64
+            )
+            k_m = mixed_condition_number(lambda p, t: energy_score(p, t, mask=mask), p64, t64)
+            ref_sub = energy_score(p64[mask], t64[mask])
 
         got = energy_score(pred, target, mask=mask, weights=weights)
-        assert_forward_error(got, expected, condition=10.0, what="weighted masked energy_score")
-
-        subset = energy_score(pred[mask], target[mask])
+        assert_forward_error(got, expected, condition=k_wm, what="weighted masked energy_score")
         assert_forward_error(
             energy_score(pred, target, mask=mask),
-            subset,
-            condition=10.0,
+            ref_sub,
+            condition=k_m,
             what="masked energy_score",
+        )
+        assert_forward_error(
+            energy_score(pred[mask], target[mask]),
+            ref_sub,
+            condition=k_m,
+            what="subset energy_score",
         )
 
     def test_ranked_probability_score_weighted_and_masked(self) -> None:
@@ -165,16 +234,30 @@ class TestWeightedAndMaskedValues:
         )
         w = np.where(np.asarray(mask), np.asarray(weights, dtype=np.float64), 0.0)
         expected = float(np.sum(w * per_s) / np.sum(w))
+        with jax.enable_x64(True):
+            p64 = probs.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_wm = mixed_condition_number(
+                lambda p, wt: ranked_probability_score(p, targets, mask=mask, weights=wt), p64, w64
+            )
+            k_m = mixed_condition_number(
+                lambda p: ranked_probability_score(p, targets, mask=mask), p64
+            )
+            ref_sub = ranked_probability_score(p64[mask], targets[mask])
 
         got = ranked_probability_score(probs, targets, mask=mask, weights=weights)
-        assert_forward_error(got, expected, condition=10.0, what="weighted masked rps")
-
-        subset = ranked_probability_score(probs[mask], targets[mask])
+        assert_forward_error(got, expected, condition=k_wm, what="weighted masked rps")
         assert_forward_error(
             ranked_probability_score(probs, targets, mask=mask),
-            subset,
-            condition=10.0,
+            ref_sub,
+            condition=k_m,
             what="masked rps",
+        )
+        assert_forward_error(
+            ranked_probability_score(probs[mask], targets[mask]),
+            ref_sub,
+            condition=k_m,
+            what="subset rps",
         )
 
     @pytest.mark.parametrize("fair", [True, False])
@@ -189,22 +272,51 @@ class TestWeightedAndMaskedValues:
         )
         w = np.where(np.asarray(mask), np.asarray(weights, dtype=np.float64), 0.0)
         expected = float(np.sum(w * per_s) / np.sum(w))
+        with jax.enable_x64(True):
+            p64 = pred.astype(jnp.float64)
+            t64 = target.astype(jnp.float64)
+            th64 = thresholds.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_w = mixed_condition_number(
+                lambda wt: ensemble_ranked_probability_score(
+                    p64, t64, thresholds=th64, fair=fair, mask=mask, weights=wt
+                ),
+                w64,
+            )
+            ref_sub = ensemble_ranked_probability_score(
+                p64[mask], t64[mask], thresholds=th64, fair=fair
+            )
+            unit_sub_w = jnp.ones((int(jnp.sum(mask)),), dtype=jnp.float64)
+            k_m = mixed_condition_number(
+                lambda wt: ensemble_ranked_probability_score(
+                    p64[mask], t64[mask], thresholds=th64, fair=fair, weights=wt
+                ),
+                unit_sub_w,
+            )
 
         got = ensemble_ranked_probability_score(
             pred, target, thresholds=thresholds, fair=fair, mask=mask, weights=weights
         )
-        assert_forward_error(got, expected, condition=10.0, what="weighted masked ensemble_rps")
-
-        subset = ensemble_ranked_probability_score(
+        chex.assert_tree_all_finite(got)
+        assert_forward_error(got, expected, condition=k_w, what="weighted masked ensemble_rps")
+        got_masked = ensemble_ranked_probability_score(
+            pred, target, thresholds=thresholds, fair=fair, mask=mask
+        )
+        got_subset = ensemble_ranked_probability_score(
             pred[mask], target[mask], thresholds=thresholds, fair=fair
         )
+        chex.assert_tree_all_finite((got_masked, got_subset))
         assert_forward_error(
-            ensemble_ranked_probability_score(
-                pred, target, thresholds=thresholds, fair=fair, mask=mask
-            ),
-            subset,
-            condition=10.0,
+            got_masked,
+            ref_sub,
+            condition=k_m,
             what="masked ensemble_rps",
+        )
+        assert_forward_error(
+            got_subset,
+            ref_sub,
+            condition=k_m,
+            what="subset ensemble_rps",
         )
 
     def test_spread_skill_ratio_weighted_and_masked(self) -> None:
@@ -217,13 +329,23 @@ class TestWeightedAndMaskedValues:
         expected = _np_weighted_ssr(
             np.asarray(pred, dtype=np.float64), np.asarray(target, dtype=np.float64), w
         )
+        with jax.enable_x64(True):
+            p64 = pred.astype(jnp.float64)
+            t64 = target.astype(jnp.float64)
+            w64 = weights.astype(jnp.float64)
+            k_wm = mixed_condition_number(
+                lambda p, t, wt: spread_skill_ratio(p, t, mask=mask, weights=wt), p64, t64, w64
+            )
+            k_m = mixed_condition_number(lambda p, t: spread_skill_ratio(p, t, mask=mask), p64, t64)
+            ref_sub = spread_skill_ratio(p64[mask], t64[mask])
 
         got = spread_skill_ratio(pred, target, mask=mask, weights=weights)
-        assert_forward_error(got, expected, condition=10.0, what="weighted masked ssr")
-
-        subset = spread_skill_ratio(pred[mask], target[mask])
+        assert_forward_error(got, expected, condition=k_wm, what="weighted masked ssr")
         assert_forward_error(
-            spread_skill_ratio(pred, target, mask=mask), subset, condition=10.0, what="masked ssr"
+            spread_skill_ratio(pred, target, mask=mask), ref_sub, condition=k_m, what="masked ssr"
+        )
+        assert_forward_error(
+            spread_skill_ratio(pred[mask], target[mask]), ref_sub, condition=k_m, what="subset ssr"
         )
 
 
@@ -234,10 +356,15 @@ class TestReductionsAndEmptySelections:
         pred, target, weights, mask = _ensemble_fixture()
         per_sample = fair_crps(pred, target, reduction="none")
         assert per_sample.shape == (16,)
+        with jax.enable_x64(True):
+            p64 = pred.astype(jnp.float64)
+            t64 = target.astype(jnp.float64)
+            ref_sum = fair_crps(p64, t64, reduction="sum")
+            k_sum = mixed_condition_number(lambda p, t: fair_crps(p, t, reduction="sum"), p64, t64)
         assert_forward_error(
             fair_crps(pred, target, reduction="sum"),
-            jnp.sum(per_sample),
-            condition=10.0,
+            ref_sum,
+            condition=k_sum,
             what="fair_crps sum",
         )
         masked_none = fair_crps(pred, target, mask=mask, weights=weights, reduction="none")
@@ -330,15 +457,24 @@ class TestExcludedNanAndGradientHygiene:
         pred, target, weights, _ = _ensemble_fixture()
         w_with_zero = weights.at[0].set(0.0)
         g_w = jax.grad(lambda w: fair_crps(pred, target, weights=w))(w_with_zero)
-        # Central difference for d/dw_0 at w_0 = 0 using float64 NumPy reference.
         per_s = _np_fair_crps_per_sample(
             np.asarray(pred, dtype=np.float64), np.asarray(target, dtype=np.float64)
         )
         w64 = np.asarray(w_with_zero, dtype=np.float64)
         mean_val = float(np.sum(w64 * per_s) / np.sum(w64))
         expected_dw0 = float((per_s[0] - mean_val) / np.sum(w64))
+        with jax.enable_x64(True):
+            p64 = pred.astype(jnp.float64)
+            t64 = target.astype(jnp.float64)
+            wz64 = w_with_zero.astype(jnp.float64)
+            k_dw0 = mixed_condition_number(
+                lambda p, t, wt: jax.grad(lambda w_: fair_crps(p, t, weights=w_))(wt)[0],
+                p64,
+                t64,
+                wz64,
+            )
         assert_forward_error(
-            g_w[0], expected_dw0, condition=10.0, what="zero-weight fair_crps d/dw_0"
+            g_w[0], expected_dw0, condition=k_dw0, what="zero-weight fair_crps d/dw_0"
         )
 
     def test_jit_and_vmap_with_empty_bin_stay_finite(self) -> None:
@@ -352,3 +488,338 @@ class TestExcludedNanAndGradientHygiene:
             jax.vmap(jax.grad(lambda w: spread_skill_ratio(pred, target, weights=w)))
         )
         assert bool(jnp.all(jnp.isfinite(grad_ssr(bins))))
+
+
+class TestFloat64PreservationUnderX64:
+    """Ensemble and probabilistic forecast scores preserve float64 precision under x64."""
+
+    def test_univariate_ensemble_scores_preserve_float64(self) -> None:
+        rng = np.random.default_rng(3030)
+        pred_np = 0.5 * rng.standard_normal((24, 6))
+        target_np = rng.standard_normal(24)
+        w24_np = rng.uniform(0.3, 2.2, size=24)
+        m24_np = np.arange(24) % 5 != 0
+        thresh_np = np.array([-0.75, 0.0, 0.75], dtype=np.float64)
+        w24_eff = np.where(m24_np, w24_np, 0.0)
+
+        with jax.enable_x64(True):
+            pred64 = jnp.asarray(pred_np, dtype=jnp.float64)
+            target64 = jnp.asarray(target_np, dtype=jnp.float64)
+            w24_64 = jnp.asarray(w24_np, dtype=jnp.float64)
+            m24 = jnp.asarray(m24_np)
+            thresh64 = jnp.asarray(thresh_np, dtype=jnp.float64)
+
+            got_fcrps = fair_crps(pred64, target64, mask=m24, weights=w24_64)
+            got_crps = crps(pred64, target64, mask=m24, weights=w24_64)
+            got_ssr = spread_skill_ratio(pred64, target64, mask=m24, weights=w24_64)
+            got_erps = ensemble_ranked_probability_score(
+                pred64, target64, thresholds=thresh64, mask=m24, weights=w24_64
+            )
+
+            assert got_fcrps.dtype == jnp.float64
+            assert got_crps.dtype == jnp.float64
+            assert got_ssr.dtype == jnp.float64
+            assert got_erps.dtype == jnp.float64
+
+            k_fcrps = mixed_condition_number(
+                lambda p, t, w: fair_crps(p, t, mask=m24, weights=w), pred64, target64, w24_64
+            )
+            k_crps = mixed_condition_number(
+                lambda p, t, w: crps(p, t, mask=m24, weights=w), pred64, target64, w24_64
+            )
+            k_ssr = mixed_condition_number(
+                lambda p, t, w: spread_skill_ratio(p, t, mask=m24, weights=w),
+                pred64,
+                target64,
+                w24_64,
+            )
+            k_erps = mixed_condition_number(
+                lambda w: ensemble_ranked_probability_score(
+                    pred64, target64, thresholds=thresh64, mask=m24, weights=w
+                ),
+                w24_64,
+            )
+
+        chex.assert_tree_all_finite((got_fcrps, got_crps, got_ssr, got_erps))
+        assert_forward_error(
+            got_fcrps,
+            float(np.sum(w24_eff * _np_fair_crps_per_sample(pred_np, target_np)) / np.sum(w24_eff)),
+            condition=k_fcrps,
+            what="float64 weighted masked fair_crps",
+        )
+        assert_forward_error(
+            got_crps,
+            float(np.sum(w24_eff * _np_crps_per_sample(pred_np, target_np)) / np.sum(w24_eff)),
+            condition=k_crps,
+            what="float64 weighted masked crps",
+        )
+        assert_forward_error(
+            got_ssr,
+            _np_weighted_ssr(pred_np, target_np, w24_eff),
+            condition=k_ssr,
+            what="float64 weighted masked spread_skill_ratio",
+        )
+        assert_forward_error(
+            got_erps,
+            float(
+                np.sum(
+                    w24_eff * _np_ensemble_rps_per_sample(pred_np, target_np, thresh_np, fair=True)
+                )
+                / np.sum(w24_eff)
+            ),
+            condition=k_erps,
+            what="float64 weighted masked ensemble_rps",
+        )
+
+    def test_multivariate_and_categorical_scores_preserve_float64(self) -> None:
+        rng = np.random.default_rng(3031)
+        mv_pred_np = rng.standard_normal((16, 5, 3))
+        mv_target_np = rng.standard_normal((16, 3))
+        logits_np = rng.standard_normal((16, 4))
+        exp_l = np.exp(logits_np - logits_np.max(axis=-1, keepdims=True))
+        probs_np = exp_l / exp_l.sum(axis=-1, keepdims=True)
+        cat_np = rng.integers(0, 4, size=16, dtype=np.int32)
+        w16_np = rng.uniform(0.3, 2.2, size=16)
+        m16_np = np.arange(16) % 4 != 0
+        w16_eff = np.where(m16_np, w16_np, 0.0)
+
+        with jax.enable_x64(True):
+            mv_pred64 = jnp.asarray(mv_pred_np, dtype=jnp.float64)
+            mv_target64 = jnp.asarray(mv_target_np, dtype=jnp.float64)
+            w16_64 = jnp.asarray(w16_np, dtype=jnp.float64)
+            m16 = jnp.asarray(m16_np)
+            probs64 = jnp.asarray(probs_np, dtype=jnp.float64)
+            cat32 = jnp.asarray(cat_np, dtype=jnp.int32)
+
+            got_es = energy_score(mv_pred64, mv_target64, mask=m16, weights=w16_64)
+            got_rps = ranked_probability_score(probs64, cat32, mask=m16, weights=w16_64)
+            assert got_es.dtype == jnp.float64
+            assert got_rps.dtype == jnp.float64
+
+            k_es = mixed_condition_number(
+                lambda p, t, w: energy_score(p, t, mask=m16, weights=w),
+                mv_pred64,
+                mv_target64,
+                w16_64,
+            )
+            k_rps = mixed_condition_number(
+                lambda p, w: ranked_probability_score(p, cat32, mask=m16, weights=w),
+                probs64,
+                w16_64,
+            )
+
+        assert_forward_error(
+            got_es,
+            float(
+                np.sum(w16_eff * _np_energy_per_sample(mv_pred_np, mv_target_np)) / np.sum(w16_eff)
+            ),
+            condition=k_es,
+            what="float64 weighted masked energy_score",
+        )
+        assert_forward_error(
+            got_rps,
+            float(np.sum(w16_eff * _np_rps_per_sample(probs_np, cat_np)) / np.sum(w16_eff)),
+            condition=k_rps,
+            what="float64 weighted masked rps",
+        )
+
+    def test_explicit_float32_inputs_remain_float32_under_x64(self) -> None:
+        pred, target, _, mask = _ensemble_fixture()
+        mv_pred, mv_target, _, mv_mask = _multivariate_fixture()
+        probs, cat_targets, _, cat_mask = _categorical_fixture()
+        thresholds = jnp.array([-0.5, 0.5], dtype=jnp.float32)
+
+        with jax.enable_x64(True):
+            assert fair_crps(pred, target, mask=mask).dtype == jnp.float32
+            assert crps(pred, target, mask=mask).dtype == jnp.float32
+            assert energy_score(mv_pred, mv_target, mask=mv_mask).dtype == jnp.float32
+            assert spread_skill_ratio(pred, target, mask=mask).dtype == jnp.float32
+            assert ranked_probability_score(probs, cat_targets, mask=cat_mask).dtype == jnp.float32
+            assert (
+                ensemble_ranked_probability_score(
+                    pred, target, thresholds=thresholds, mask=mask
+                ).dtype
+                == jnp.float32
+            )
+
+
+class TestPrecisionPromotionUnderX64AndHalfInputs:
+    """Python lists, integers, and half-precision inputs promote cleanly and preserve x64."""
+
+    def test_python_list_inputs_work_across_all_forecast_scores_and_x64(self) -> None:
+        ens_list: Any = [[0.1, 0.4, 0.3], [0.8, 1.2, 1.0]]
+        target_list: Any = [0.2, 1.1]
+        mv_list: Any = [
+            [[0.1, 0.2], [0.4, 0.5], [0.3, 0.1]],
+            [[0.9, 1.0], [1.1, 1.2], [0.8, 0.9]],
+        ]
+        mv_target_list: Any = [[0.2, 0.3], [1.0, 1.1]]
+        probs_list: Any = [[0.2, 0.5, 0.3], [0.1, 0.2, 0.7]]
+        cat_list: Any = [1, 2]
+        thresh_list: Any = [0.0, 0.5, 1.0]
+        mask_list: Any = [True, True]
+        weight_list: Any = [1.0, 2.0]
+        single_ens: Any = [[0.1, 0.4, 0.3]]
+        single_tgt: Any = [0.2]
+
+        assert fair_crps(ens_list, target_list, mask=mask_list, weights=weight_list).dtype == (
+            jnp.float32
+        )
+        assert crps(ens_list, target_list, mask=mask_list, weights=weight_list).dtype == (
+            jnp.float32
+        )
+        assert (
+            energy_score(mv_list, mv_target_list, mask=mask_list, weights=weight_list).dtype
+            == jnp.float32
+        )
+        assert (
+            spread_skill_ratio(ens_list, target_list, mask=mask_list, weights=weight_list).dtype
+            == jnp.float32
+        )
+        assert (
+            ranked_probability_score(
+                probs_list, cat_list, mask=mask_list, weights=weight_list
+            ).dtype
+            == jnp.float32
+        )
+        assert (
+            ensemble_ranked_probability_score(
+                ens_list,
+                target_list,
+                thresholds=thresh_list,
+                mask=mask_list,
+                weights=weight_list,
+            ).dtype
+            == jnp.float32
+        )
+
+        with jax.enable_x64(True):
+            assert fair_crps(single_ens, single_tgt).dtype == jnp.float64
+            assert crps(single_ens, single_tgt).dtype == jnp.float64
+            assert energy_score(mv_list, mv_target_list).dtype == jnp.float64
+            assert spread_skill_ratio(ens_list, target_list, weights=weight_list).dtype == (
+                jnp.float64
+            )
+            assert ranked_probability_score(probs_list, cat_list).dtype == jnp.float64
+            assert (
+                ensemble_ranked_probability_score(
+                    ens_list, target_list, thresholds=thresh_list
+                ).dtype
+                == jnp.float64
+            )
+            int_ens = jnp.array([[1, 2, 4], [2, 3, 6]], dtype=jnp.int32)
+            int_tgt = jnp.array([0, 10], dtype=jnp.int32)
+            int_mv = jnp.array([[[1, 2], [3, 4]], [[5, 6], [7, 8]]], dtype=jnp.int32)
+            int_mv_t = jnp.array([[0, 0], [1, 1]], dtype=jnp.int32)
+            int_th = jnp.array([1, 3, 5], dtype=jnp.int32)
+            assert fair_crps(int_ens, int_tgt).dtype == jnp.float64
+            assert crps(int_ens, int_tgt).dtype == jnp.float64
+            assert energy_score(int_mv, int_mv_t).dtype == jnp.float64
+            assert spread_skill_ratio(int_ens, int_tgt).dtype == jnp.float64
+            assert ranked_probability_score(int_ens[:, :2], int_tgt > 0).dtype == jnp.float64
+            assert (
+                ensemble_ranked_probability_score(int_ens, int_tgt, thresholds=int_th).dtype
+                == jnp.float64
+            )
+
+    @pytest.mark.parametrize("half_dtype", [jnp.float16, jnp.bfloat16], ids=["float16", "bfloat16"])
+    def test_half_precision_inputs_promote_to_float32_without_pairwise_overflow(
+        self, half_dtype: jnp.dtype
+    ) -> None:
+        rng = np.random.default_rng(6101)
+        # 512 ensemble members produce 512^2 = 262,144 pairwise differences whose sum (~2.9e5)
+        # exceeds float16 max (65,504), overflowing to -inf unless promoted to >= float32.
+        pred_512 = jnp.asarray(rng.standard_normal((8, 512)), dtype=half_dtype)
+        target_512 = jnp.asarray(rng.standard_normal(8), dtype=half_dtype)
+        got_512 = fair_crps(pred_512, target_512)
+        assert got_512.dtype == jnp.float32
+        chex.assert_tree_all_finite(got_512)
+        expected_512 = float(
+            np.mean(
+                _np_fair_crps_per_sample(
+                    np.asarray(pred_512, dtype=np.float64),
+                    np.asarray(target_512, dtype=np.float64),
+                )
+            )
+        )
+        with jax.enable_x64(True):
+            assert fair_crps(pred_512, target_512).dtype == jnp.float32
+            k_512 = mixed_condition_number(
+                fair_crps, pred_512.astype(jnp.float64), target_512.astype(jnp.float64)
+            )
+        assert_forward_error(
+            got_512, expected_512, condition=k_512, what=f"{half_dtype} 512-member fair_crps"
+        )
+
+        mv_p = jnp.asarray(rng.standard_normal((8, 6, 3)), dtype=half_dtype)
+        mv_t = jnp.asarray(rng.standard_normal((8, 3)), dtype=half_dtype)
+        got_es = energy_score(mv_p, mv_t)
+        got_crps = crps(pred_512[:, :16], target_512)
+        got_ssr = spread_skill_ratio(pred_512[:, :16], target_512)
+        probs_h = jnp.asarray(np.full((8, 4), 0.25, dtype=np.float32), dtype=half_dtype)
+        cat_t = jnp.arange(8, dtype=jnp.int32) % 4
+        got_rps = ranked_probability_score(probs_h, cat_t)
+        thresh_h = jnp.asarray([-0.5, 0.0, 0.5], dtype=half_dtype)
+        got_erps = ensemble_ranked_probability_score(
+            pred_512[:, :16], target_512, thresholds=thresh_h
+        )
+        got_rel_ps = per_sample_relative_l2(pred_512[:, :16], pred_512[:, 16:32])
+        got_rel = relative_l2_error(pred_512[:, :16], pred_512[:, 16:32])
+        for out in (got_es, got_crps, got_ssr, got_rps, got_erps, got_rel_ps, got_rel):
+            assert out.dtype == jnp.float32
+            chex.assert_tree_all_finite(out)
+        expected_es = float(
+            np.mean(
+                _np_energy_per_sample(
+                    np.asarray(mv_p, dtype=np.float64), np.asarray(mv_t, dtype=np.float64)
+                )
+            )
+        )
+        with jax.enable_x64(True):
+            k_es = mixed_condition_number(
+                energy_score, mv_p.astype(jnp.float64), mv_t.astype(jnp.float64)
+            )
+        assert_forward_error(got_es, expected_es, condition=k_es, what=f"{half_dtype} energy_score")
+
+    @pytest.mark.parametrize("int_dtype", [jnp.uint8, jnp.int32], ids=["uint8", "int32"])
+    def test_integer_inputs_in_per_sample_and_reduced_relative_l2(
+        self, int_dtype: jnp.dtype
+    ) -> None:
+        pred_i = jnp.array([[3, 7, 11, 15], [10, 20, 30, 40], [5, 5, 5, 5]], dtype=int_dtype)
+        target_i = jnp.array([[2, 5, 9, 12], [12, 18, 27, 42], [4, 6, 4, 6]], dtype=int_dtype)
+        mask = jnp.array([True, True, False])
+        weights = jnp.array([1.0, 2.0, 0.5], dtype=jnp.float32)
+
+        got_ps = per_sample_relative_l2(pred_i, target_i)
+        got_unmasked = relative_l2_error(pred_i, target_i)
+        got_weighted = relative_l2_error(pred_i, target_i, mask=mask, weights=weights)
+        assert got_ps.dtype == jnp.float32
+        assert got_unmasked.dtype == jnp.float32
+        assert got_weighted.dtype == jnp.float32
+        chex.assert_tree_all_finite((got_ps, got_unmasked, got_weighted))
+
+        expected_ps = _np_rel_l2_per_sample(
+            np.asarray(pred_i, dtype=np.float64), np.asarray(target_i, dtype=np.float64)
+        )
+        expected_unmasked = float(np.mean(expected_ps))
+        expected_weighted = float((1.0 * expected_ps[0] + 2.0 * expected_ps[1]) / 3.0)
+        with jax.enable_x64(True):
+            assert per_sample_relative_l2(pred_i, target_i).dtype == jnp.float64
+            assert relative_l2_error(pred_i, target_i).dtype == jnp.float64
+            p64 = pred_i.astype(jnp.float64)
+            t64 = target_i.astype(jnp.float64)
+            k_ps = mixed_condition_number(per_sample_relative_l2, p64, t64)
+            k_unmasked = mixed_condition_number(relative_l2_error, p64, t64)
+            k_weighted = mixed_condition_number(
+                lambda p, t, w: relative_l2_error(p, t, mask=mask, weights=w),
+                p64,
+                t64,
+                weights.astype(jnp.float64),
+            )
+        assert_forward_error(got_ps, expected_ps, condition=k_ps, what=f"{int_dtype} per_sample")
+        assert_forward_error(
+            got_unmasked, expected_unmasked, condition=k_unmasked, what=f"{int_dtype} rel_l2"
+        )
+        assert_forward_error(
+            got_weighted, expected_weighted, condition=k_weighted, what=f"{int_dtype} weighted"
+        )

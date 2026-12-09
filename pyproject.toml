@@ -41,7 +41,7 @@ dependencies = [
   "pydantic>=2.10",
   # Significance tests and the chi-squared interval use SciPy, which JAX itself requires.
   "scipy>=1.15",
-  "substrax>=0.1.44,<0.1.45"
+  "substrax>=0.1.44,<0.1.46"
 ]
 description = "JAX benchmarking, profiling and evaluation metrics for Flax NNX: a metric registry across regression, classification, calibration, uncertainty, forecasting, generative, image, text, audio, graph and fairness domains, XLA FLOP counting, roofline analysis, GPU and energy monitoring, regression detection, publication exports, W&B and MLflow"
 keywords = [
@@ -130,7 +130,7 @@ dev = [
   # Types for scipy.stats; follows the locked scipy minor.
   "scipy-stubs>=1.17,<1.18",
   # `substrax-compute` runs the examples on a GPU; the Modal backend needs Modal
-  "substrax[modal]>=0.1.44,<0.1.45",
+  "substrax[modal]>=0.1.44,<0.1.46",
   "sybil>=10.2.0",
   "twine>=4.0.2"
 ]
@@ -178,7 +178,7 @@ test = [
   "scikit-learn>=1.4",
   # The shared example tests and the notebook tools: `substrax-notebooks` converts, checks,
   # pages and tests the examples.
-  "substrax[notebooks,testing]>=0.1.44,<0.1.45",
+  "substrax[notebooks,testing]>=0.1.44,<0.1.46",
   "sybil>=10.2.0",
   "wandb>=0.18"
 ]
