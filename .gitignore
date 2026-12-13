@@ -254,6 +254,7 @@ Thumbs.db
 
 # Internal / Private
 internal_docs/
+/memory-bank
 memory-bank/
 documents/
 sandbox/
