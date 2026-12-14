@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-14
+
 ### Added
 
 - `calibrax.statistics.f_survival` (re-exported from `calibrax.statistics`): pure-JAX,
