@@ -39,12 +39,15 @@ from calibrax.statistics.significance import (
     alpha_investing,
     AlphaInvestingResult,
     benjamini_hochberg_adjust,
+    benjamini_yekutieli_adjust,
     effect_size,
+    f_survival,
     holm_bonferroni_adjust,
     mann_whitney_u,
     minimum_detectable_effect,
     paired_significance_test,
     statistical_power,
+    target_decoy_qvalues,
     welch_t_test,
 )
 from calibrax.statistics.summary import (
@@ -79,6 +82,7 @@ __all__ = [
     "TukeyPairwiseComparison",
     "alpha_investing",
     "benjamini_hochberg_adjust",
+    "benjamini_yekutieli_adjust",
     "bootstrap_interval",
     "conformal_plus_ranks",
     "conformal_quantile_rank",
@@ -88,6 +92,7 @@ __all__ = [
     "effect_size",
     "empirical_bernstein_cs",
     "evaluate_promotion_policy",
+    "f_survival",
     "farey_floor_rational",
     "hedged_betting_cs",
     "holm_bonferroni_adjust",
@@ -102,5 +107,6 @@ __all__ = [
     "statistical_power",
     "summarize",
     "tango_paired_noninferiority",
+    "target_decoy_qvalues",
     "welch_t_test",
 ]

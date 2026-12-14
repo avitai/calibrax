@@ -18,6 +18,7 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.scipy.special import betainc
 from jax.typing import ArrayLike
 from scipy.optimize import brentq
 from scipy.stats import (
@@ -154,21 +155,8 @@ def effect_size(a: Sequence[float], b: Sequence[float]) -> float:
     return abs(mean_a - mean_b) / pooled_std if pooled_std > 0 else 0.0
 
 
-def benjamini_hochberg_adjust(p_values: ArrayLike) -> jax.Array:
-    """Step-up Benjamini-Hochberg FDR-adjusted p-values (q-values).
-
-    Computes ``q_(k) = min(1, min_{r >= k} (m / r) * p_(r))`` on sorted p-values
-    (Benjamini and Hochberg, JRSS-B 1995), matching
-    ``scipy.stats.false_discovery_control(..., method="bh")`` while remaining
-    compatible with ``jax.jit`` and ``jax.vmap``. Out-of-range entries outside
-    ``[0, 1]`` or ``NaN`` propagate ``NaN`` across the returned vector.
-
-    Args:
-        p_values: Unadjusted p-values in ``[0, 1]``.
-
-    Returns:
-        Adjusted q-values with the same shape as ``p_values``.
-    """
+def _step_up_fdr_adjust(p_values: ArrayLike, *, harmonic_correction: bool) -> jax.Array:
+    """Shared step-up FDR kernel for Benjamini-Hochberg and Benjamini-Yekutieli."""
     p_raw = jnp.asarray(p_values)
     out_dtype = jnp.result_type(p_raw.dtype, jnp.float32)
     p = p_raw.astype(out_dtype)
@@ -184,10 +172,196 @@ def benjamini_hochberg_adjust(p_values: ArrayLike) -> jax.Array:
     order = jnp.argsort(safe_flat)
     sorted_p = safe_flat[order]
     ranks = jnp.arange(1, m + 1, dtype=out_dtype)
-    scaled = sorted_p * (jnp.asarray(float(m), dtype=out_dtype) / ranks)
+    c_m = jnp.sum(one / ranks) if harmonic_correction else one
+    scaled = sorted_p * ((jnp.asarray(float(m), dtype=out_dtype) * c_m) / ranks)
     monotone = jnp.minimum(lax.cummin(scaled, axis=0, reverse=True), one)
     adjusted = jnp.zeros_like(safe_flat).at[order].set(monotone)
     return jnp.where(invalid, jnp.full_like(adjusted, jnp.nan), adjusted).reshape(p.shape)
+
+
+def benjamini_hochberg_adjust(p_values: ArrayLike) -> jax.Array:
+    """Step-up Benjamini-Hochberg FDR-adjusted p-values (q-values).
+
+    Computes ``q_(k) = min(1, min_{r >= k} (m / r) * p_(r))`` on sorted p-values
+    (Benjamini and Hochberg, JRSS-B 1995), matching
+    ``scipy.stats.false_discovery_control(..., method="bh")`` while remaining
+    compatible with ``jax.jit`` and ``jax.vmap``. Out-of-range entries outside
+    ``[0, 1]`` or ``NaN`` propagate ``NaN`` across the returned vector.
+
+    Args:
+        p_values: Unadjusted p-values in ``[0, 1]``.
+
+    Returns:
+        Adjusted q-values with the same shape as ``p_values``.
+    """
+    return _step_up_fdr_adjust(p_values, harmonic_correction=False)
+
+
+def benjamini_yekutieli_adjust(p_values: ArrayLike) -> jax.Array:
+    """Step-up Benjamini-Yekutieli FDR-adjusted p-values valid under arbitrary dependence.
+
+    Computes ``q_(k) = min(1, min_{r >= k} (m * H_m / r) * p_(r))`` with harmonic
+    factor ``H_m = sum_{j=1}^m 1/j`` (Benjamini and Yekutieli, *Ann. Stat.* 2001),
+    matching ``scipy.stats.false_discovery_control(..., method="by")`` while remaining
+    compatible with ``jax.jit`` and ``jax.vmap``. Out-of-range entries outside
+    ``[0, 1]`` or ``NaN`` propagate ``NaN`` across the returned array.
+
+    Args:
+        p_values: Unadjusted p-values in ``[0, 1]``.
+
+    Returns:
+        Adjusted q-values with the same shape as ``p_values``.
+    """
+    return _step_up_fdr_adjust(p_values, harmonic_correction=True)
+
+
+def f_survival(
+    x: ArrayLike,
+    dfn: ArrayLike,
+    dfd: ArrayLike,
+    *,
+    loc: ArrayLike = 0.0,
+    scale: ArrayLike = 1.0,
+) -> jax.Array:
+    """Pure-JAX F-distribution survival function ``P(F_{dfn, dfd} > (x - loc) / scale)``.
+
+    Evaluates the upper tail via the regularized incomplete beta function
+    ``betainc(dfd / 2, dfn / 2, dfd / (dfd + dfn * t))`` for ``t = (x - loc) / scale > 0``,
+    matching ``scipy.stats.f.sf`` while remaining compatible with ``jax.jit``,
+    ``jax.vmap``, and ``jax.grad`` in ``float32`` and ``float64``.
+
+    Args:
+        x: F-statistic value(s).
+        dfn: Positive numerator degrees of freedom.
+        dfd: Positive denominator degrees of freedom.
+        loc: Location shift (default ``0.0``).
+        scale: Positive scale factor (default ``1.0``).
+
+    Returns:
+        Upper-tail survival probabilities in ``[0, 1]`` (``NaN`` where parameters are
+        non-positive or inputs are ``NaN``).
+    """
+    x_raw = jnp.asarray(x)
+    dfn_raw = jnp.asarray(dfn)
+    dfd_raw = jnp.asarray(dfd)
+    loc_raw = jnp.asarray(loc)
+    scale_raw = jnp.asarray(scale)
+    out_dtype = jnp.result_type(
+        x_raw.dtype, dfn_raw.dtype, dfd_raw.dtype, loc_raw.dtype, scale_raw.dtype, jnp.float32
+    )
+    x_arr = x_raw.astype(out_dtype)
+    dfn_arr = dfn_raw.astype(out_dtype)
+    dfd_arr = dfd_raw.astype(out_dtype)
+    loc_arr = loc_raw.astype(out_dtype)
+    scale_arr = scale_raw.astype(out_dtype)
+
+    zero = jnp.asarray(0.0, dtype=out_dtype)
+    one = jnp.asarray(1.0, dtype=out_dtype)
+    half = jnp.asarray(0.5, dtype=out_dtype)
+
+    valid_dfn = jnp.isfinite(dfn_arr) & (dfn_arr > zero)
+    valid_dfd = jnp.isfinite(dfd_arr) & (dfd_arr > zero)
+    valid_scale = jnp.isfinite(scale_arr) & (scale_arr > zero)
+    valid_loc = jnp.isfinite(loc_arr)
+    all_valid = (~jnp.isnan(x_arr)) & valid_dfn & valid_dfd & valid_scale & valid_loc
+
+    safe_scale = jnp.where(valid_scale, scale_arr, one)
+    t = (x_arr - jnp.where(valid_loc, loc_arr, zero)) / safe_scale
+    pos_finite = (t > zero) & jnp.isfinite(t)
+    safe_t = jnp.where(pos_finite, t, one)
+    safe_dfn = jnp.where(valid_dfn, dfn_arr, one)
+    safe_dfd = jnp.where(valid_dfd, dfd_arr, one)
+
+    z = safe_dfd / (safe_dfd + safe_dfn * safe_t)
+    sf_interior = betainc(half * safe_dfd, half * safe_dfn, z)
+    sf = jnp.where(t <= zero, one, jnp.where(jnp.isposinf(t), zero, sf_interior))
+    return jnp.where(all_valid, sf, jnp.asarray(jnp.nan, dtype=out_dtype))
+
+
+def target_decoy_qvalues(  # noqa: DOC503
+    scores: ArrayLike,
+    is_decoy: ArrayLike,
+    *,
+    higher_is_better: bool = True,
+    pi0: ArrayLike = 1.0,
+    pseudo_count: ArrayLike = 0.0,
+) -> jax.Array:
+    """Empirical target-decoy step-up q-values with conservative tie handling.
+
+    Computes ``q(tau_k) = min_{r >= k} min(1, pi0 * (D(tau_r) + pseudo_count) / max(T(tau_r), 1))``
+    over combined target and decoy scores (Storey & Tibshirani 2003; Elias & Gygi 2007;
+    Barber & Candes 2015 knockoff+ when ``pseudo_count=1.0``). At tied score values,
+    both targets and decoys share the cumulative counts through the end of the tie group.
+
+    Args:
+        scores: 1D array of test scores for targets and decoys.
+        is_decoy: Boolean mask with the same shape as ``scores`` marking decoys (``True``).
+        higher_is_better: If ``True``, larger scores indicate stronger evidence against
+            the null; if ``False``, smaller scores (e.g. p-values) are ranked first.
+        pi0: Positive null-proportion / target-to-decoy scaling factor (default ``1.0``).
+        pseudo_count: Non-negative additive offset in the numerator (``0.0`` for standard
+            target-decoy FDP, ``1.0`` for conservative knockoff+ FDP).
+
+    Returns:
+        Empirical q-values in ``[0, 1]`` aligned to ``scores`` (``NaN`` if any score is
+        ``NaN`` or ``pi0 <= 0`` / ``pseudo_count < 0``).
+
+    Raises:
+        TypeError: If ``pi0`` or ``pseudo_count`` is boolean or non-numeric.
+        ValueError: If ``scores`` and ``is_decoy`` shapes mismatch, or eager ``pi0 <= 0``
+            or ``pseudo_count < 0``.
+    """
+    eager_pi0, pi0_raw = validate_scalar_numeric(pi0, name="pi0")
+    if eager_pi0 is not None and not (eager_pi0 > 0.0):
+        raise ValueError(f"pi0 must be positive, got {pi0}")
+    eager_pc, pc_raw = validate_scalar_numeric(pseudo_count, name="pseudo_count")
+    if eager_pc is not None and eager_pc < 0.0:
+        raise ValueError(f"pseudo_count must be non-negative, got {pseudo_count}")
+
+    s_raw = jnp.asarray(scores)
+    decoy_arr = jnp.asarray(is_decoy, dtype=jnp.bool_)
+    if s_raw.shape != decoy_arr.shape:
+        raise ValueError(
+            f"scores and is_decoy must have identical shapes, got {s_raw.shape} and {decoy_arr.shape}"
+        )
+
+    out_dtype = jnp.result_type(s_raw.dtype, pi0_raw, pc_raw, jnp.float32)
+    flat_s = s_raw.astype(out_dtype).ravel()
+    flat_decoy = decoy_arr.ravel()
+    n = flat_s.size
+    if n == 0:
+        return jnp.zeros(s_raw.shape, dtype=out_dtype)
+
+    zero = jnp.asarray(0.0, dtype=out_dtype)
+    one = jnp.asarray(1.0, dtype=out_dtype)
+    pi0_arr = pi0_raw.astype(out_dtype)
+    pc_arr = pc_raw.astype(out_dtype)
+
+    invalid = (
+        jnp.any(jnp.isnan(flat_s))
+        | (~jnp.isfinite(pi0_arr))
+        | (pi0_arr <= zero)
+        | (~jnp.isfinite(pc_arr))
+        | (pc_arr < zero)
+    )
+    safe_s = jnp.where(jnp.isnan(flat_s), zero, flat_s)
+    sort_keys = -safe_s if higher_is_better else safe_s
+    order = jnp.argsort(sort_keys)
+    sorted_keys = sort_keys[order]
+    sorted_decoy = flat_decoy[order]
+
+    cum_decoy = jnp.cumsum(sorted_decoy.astype(out_dtype))
+    cum_target = jnp.cumsum((~sorted_decoy).astype(out_dtype))
+    group_end = jnp.searchsorted(sorted_keys, sorted_keys, side="right") - 1
+    d_at_tau = cum_decoy[group_end]
+    t_at_tau = cum_target[group_end]
+
+    has_target = t_at_tau > zero
+    raw_fdp = pi0_arr * (d_at_tau + pc_arr) / jnp.where(has_target, t_at_tau, one)
+    fdp = jnp.where(has_target, jnp.minimum(raw_fdp, one), one)
+    monotone_q = lax.cummin(fdp, axis=0, reverse=True)
+    aligned = jnp.zeros_like(safe_s).at[order].set(monotone_q)
+    return jnp.where(invalid, jnp.full_like(aligned, jnp.nan), aligned).reshape(s_raw.shape)
 
 
 def holm_bonferroni_adjust(p_values: ArrayLike) -> jax.Array:
@@ -428,13 +602,17 @@ __all__ = [
     "TukeyPairwiseComparison",
     "alpha_investing",
     "benjamini_hochberg_adjust",
+    "benjamini_yekutieli_adjust",
     "diebold_mariano_test",
     "effect_size",
+    "f_survival",
+    "holm_bonferroni_adjust",
     "mann_whitney_u",
     "minimum_detectable_effect",
     "nadeau_bengio_t_test",
     "paired_significance_test",
     "rm_tukey_hsd",
     "statistical_power",
+    "target_decoy_qvalues",
     "welch_t_test",
 ]
