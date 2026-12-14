@@ -12,13 +12,14 @@
 
 **Validated against:** scikit-learn and SciPy references for representative regression, classification, distance, and divergence metrics.
 
-[Documentation](https://calibrax.readthedocs.io/en/latest/) - [Issues](https://github.com/avitai/calibrax/issues) - [Contributing](CONTRIBUTING.md)
+[Documentation](https://calibrax.readthedocs.io/en/latest/) - [Issues](https://github.com/avitai/calibrax/issues) - [Contributing](https://github.com/avitai/calibrax/blob/main/CONTRIBUTING.md)
 
 ---
 
 > **Research preview.** The API changes between releases until v1.0, so pin a version if you need
 > stability. Calibrax depends on one other Avitai package, substrax, for its record format, typing,
-> RNG keys and device detection, so it can be tried on its own.
+> RNG keys, device detection, safe math primitives (`substrax.math`), and solver status codes
+> (`substrax.solver`), so it can be tried on its own.
 >
 > Issues, questions and pull requests decide what gets built next.
 
@@ -52,7 +53,7 @@ package architecture but are not all registered metric entries today.
 - **MetricRegistry** with axiom-based discovery for registered Tier 0 metrics (`list_true_metrics()`, `list_by_invariance("rotation")`)
 - **Geometric distance hierarchy** - Euclidean, Riemannian (SPD, Grassmann, Stiefel), pseudo-Riemannian (ultrahyperbolic), Finsler (Randers)
 - **Graph metrics** - spectral distance, resistance distance, Floyd-Warshall shortest paths
-- **Reference checks** - representative Tier 0 metrics are tested against scikit-learn and SciPy references with `1e-6` tolerance; see [Peer Comparison](docs/user-guide/peer-comparison.md)
+- **Reference checks** - representative Tier 0 metrics are tested against scikit-learn and SciPy references with `1e-6` tolerance; see [Peer Comparison](https://github.com/avitai/calibrax/blob/main/docs/user-guide/peer-comparison.md)
 - **Losses with masks and weights** - MSE, MAE, Huber, Charbonnier, relative L2 and softmax cross-entropy take `mask`, `weights`, `reduction` and `axis`, reduced one way
 - **Statistics with masks and weights** - R-squared, adjusted R-squared, Pearson, concordance, Kendall's tau and Spearman's rho take `mask` and `weights`. Kendall's and Spearman's weights are frequency weights: integer weights give the coefficient of the sample with each element repeated. A masked or zero-weighted `NaN` reaches neither the value nor the gradient, and a selection with no members reads `NaN` for a statistic and `0.0` for a loss
 - **Composition** - `MetricCollection`, `WeightedMetric`, `MetricSuite`, `ThresholdMetric`
@@ -61,17 +62,17 @@ package architecture but are not all registered metric entries today.
 
 ### Benchmarking & Profiling
 
-- **Timing** - `time_calls`: median and percentiles of repeated calls, each waited on, with warm-up calls absorbing compilation
+- **Timing** - `time_calls` (median and percentiles of repeated synchronized calls, with warm-up absorbing compilation) and `compare_calls` (counterbalanced ABBA A/B comparisons with paired randomization p-values)
 - **Resource monitoring** - CPU, memory, GPU memory/clock/power tracking
 - **Energy & carbon** - Energy measurement with carbon footprint estimation
-- **FLOPS & roofline** - XLA-level FLOP counting, roofline performance analysis
+- **FLOPS & roofline** - `FlopsCounter` for XLA-level FLOP counting on JAX functions and Flax NNX modules, plus roofline performance analysis
 - **Compilation** - XLA compilation profiling and tracing
 - **Complexity** - Parameter counts, parameter memory and computational cost of Flax NNX modules
 - **Hardware** - Automatic hardware detection and capability reporting
 
 ### Analysis & Infrastructure
 
-- **Statistical analysis** - Bootstrap confidence intervals, hypothesis testing, effect sizes, outlier detection
+- **Statistical analysis** - Bootstrap confidence intervals, hypothesis testing, effect sizes, outlier detection, and pure-JAX multiple-testing and survival functions (`f_survival`, `benjamini_yekutieli_adjust`, `target_decoy_qvalues`)
 - **Regression detection** - Direction-aware threshold checks against a stored baseline
 - **Comparison & ranking** - Cross-configuration comparison, Pareto front analysis, aggregate scoring
 - **Validation** - Convergence analysis and accuracy assessment
@@ -110,11 +111,21 @@ rotation_inv = registry.list_by_invariance("rotation")
 # Basic installation
 uv pip install calibrax
 
-# With CUDA 12 JAX and NVML GPU monitoring
-uv pip install "calibrax[cuda12]"
+# Hardware backends
+uv pip install "calibrax[cuda12]"       # CUDA 12 JAX and NVML GPU monitoring
+uv pip install "calibrax[metal]"        # Apple Silicon Metal JAX backend
 
-# With publication export (matplotlib)
-uv pip install "calibrax[publication]"
+# Exporters, profiling, and analysis extras
+uv pip install "calibrax[publication]"  # matplotlib publication plots
+uv pip install "calibrax[wandb]"        # Weights & Biases exporter
+uv pip install "calibrax[mlflow]"       # MLflow exporter
+uv pip install "calibrax[codecarbon]"   # CodeCarbon emissions tracking
+uv pip install "calibrax[changepoint]"  # ruptures changepoint detection
+uv pip install "calibrax[performance]"  # pytest-codspeed performance benchmarks
+
+# Reserved plugin extras (pre-extracted embeddings work without extra dependencies)
+uv pip install "calibrax[image]"        # image metric plugin extra (FID, Inception Score, LPIPS)
+uv pip install "calibrax[text]"         # text metric plugin extra (BERTScore)
 ```
 
 ## Architecture
@@ -145,14 +156,14 @@ src/calibrax/
 ## Examples
 
 Eight runnable examples live in `examples/metrics/`, each a Python script with its notebook beside
-it. [docs/examples.md](docs/examples.md) lists them by tier, with what each covers and how to run
+it. [docs/examples.md](https://github.com/avitai/calibrax/blob/main/docs/examples.md) lists them by tier, with what each covers and how to run
 it.
 
 ## Contributing
 
 Development setup, the `setup.sh` flags, and the verification commands are in
-[CONTRIBUTING.md](CONTRIBUTING.md); the contributor documentation starts at
-[docs/contributing](docs/contributing/index.md).
+[CONTRIBUTING.md](https://github.com/avitai/calibrax/blob/main/CONTRIBUTING.md); the contributor documentation starts at
+[docs/contributing](https://github.com/avitai/calibrax/blob/main/docs/contributing/index.md).
 
 ## License
 
