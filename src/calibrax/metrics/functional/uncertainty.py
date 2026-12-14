@@ -350,3 +350,176 @@ def chi2_confidence_interval(dim: int, *, percentile: float = 0.99) -> tuple[jax
     tail = (1.0 - percentile) / 2.0
     distribution = stats.chi2(df=dim)
     return jnp.asarray(distribution.ppf(tail)), jnp.asarray(distribution.ppf(1.0 - tail))
+
+
+def risk_coverage_curve(
+    confidences: ArrayLike,
+    errors: ArrayLike,
+) -> tuple[jax.Array, jax.Array]:
+    """Tie-invariant risk-coverage curve at every per-sample accept threshold.
+
+    Replaces tied confidence groups by their exact group-mean error (McSherry &
+    Najork 2008; Geifman & El-Yaniv 2017) so constant or tied confidences yield
+    exact ``mean(errors)`` regardless of input permutation.
+
+    Note:
+        Returns a pair of curves ``(coverages, risks)``, so it is not registered
+        in ``MetricRegistry``.
+
+    Args:
+        confidences: 1D array of per-sample confidence scores (higher means more
+            likely to be accepted).
+        errors: 1D array of per-sample errors (higher is worse), matching shape.
+
+    Returns:
+        Tuple ``(coverages, risks)`` where ``coverages = [1/n, 2/n, ..., 1.0]``
+        and ``risks[k - 1]`` is the tie-averaged mean error on the top-``k``
+        highest-confidence samples.
+
+    Raises:
+        ValueError: If ``confidences`` and ``errors`` are not non-empty 1D arrays
+            of identical shape.
+    """
+    conf_raw = jnp.asarray(confidences)
+    err_raw = jnp.asarray(errors)
+    if conf_raw.ndim != 1 or conf_raw.shape != err_raw.shape or conf_raw.shape[0] < 1:
+        msg = (
+            "confidences and errors must be non-empty 1-D arrays of matching shape; "
+            f"got {conf_raw.shape} and {err_raw.shape}."
+        )
+        raise ValueError(msg)
+    dtype = jnp.result_type(conf_raw, err_raw, jnp.float32)
+    conf_f = conf_raw.astype(dtype)
+    err_f = err_raw.astype(dtype)
+    n = conf_f.shape[0]
+
+    order = jnp.argsort(-conf_f, stable=True)
+    sorted_conf = conf_f[order]
+    sorted_errors = err_f[order]
+
+    group_starts = jnp.concatenate(
+        [jnp.ones((1,), dtype=bool), sorted_conf[1:] != sorted_conf[:-1]],
+        axis=0,
+    )
+    group_ids = jnp.cumsum(group_starts.astype(jnp.int32)) - 1
+    group_sums = jax.ops.segment_sum(sorted_errors, group_ids, num_segments=n)
+    group_counts = jax.ops.segment_sum(jnp.ones((n,), dtype=dtype), group_ids, num_segments=n)
+    safe_counts = jnp.maximum(group_counts, jnp.asarray(1.0, dtype=dtype))
+    tie_averaged_errors = group_sums[group_ids] / safe_counts[group_ids]
+
+    cumulative_errors = jnp.cumsum(tie_averaged_errors)
+    counts = jnp.arange(1, n + 1, dtype=dtype)
+    risks = cumulative_errors / counts
+    coverages = counts / jnp.asarray(n, dtype=dtype)
+    return coverages, risks
+
+
+def area_under_risk_coverage(  # noqa: DOC502  # raised by risk_coverage_curve
+    confidences: ArrayLike,
+    errors: ArrayLike,
+) -> jax.Array:
+    """Area under the tie-invariant risk-coverage curve (AURC; Geifman & El-Yaniv 2017).
+
+    Mean of the selective-risk values across every per-sample coverage level.
+    Reduces to the unconditional mean error when confidences are uninformative.
+
+    Note:
+        Direction: LOWER.
+        Range: ``[0, inf)`` for non-negative errors.
+
+    Args:
+        confidences: 1D array of per-sample confidence scores.
+        errors: 1D array of per-sample errors, matching shape.
+
+    Returns:
+        Scalar AURC as a JAX array.
+
+    Raises:
+        ValueError: If ``confidences`` and ``errors`` are not non-empty 1D arrays
+            of identical shape.
+    """
+    _, risks = risk_coverage_curve(confidences=confidences, errors=errors)
+    return jnp.mean(risks)
+
+
+def excess_aurc(  # noqa: DOC502  # raised by risk_coverage_curve
+    confidences: ArrayLike,
+    errors: ArrayLike,
+) -> jax.Array:
+    """Excess area under the risk-coverage curve (E-AURC; Geifman et al. 2019).
+
+    Subtracts the oracle AURC (computed with ideal confidence ranking
+    ``-errors`` under the identical discrete Riemann sum) from the empirical
+    AURC, clamped below at ``0.0`` against floating-point rounding.
+
+    Note:
+        Direction: LOWER (0.0 = oracle confidence ordering).
+        Range: ``[0, inf)``.
+
+    Args:
+        confidences: 1D array of per-sample confidence scores.
+        errors: 1D array of per-sample errors, matching shape.
+
+    Returns:
+        Non-negative scalar E-AURC as a JAX array.
+
+    Raises:
+        ValueError: If ``confidences`` and ``errors`` are not non-empty 1D arrays
+            of identical shape.
+    """
+    aurc = area_under_risk_coverage(confidences=confidences, errors=errors)
+    oracle_aurc = area_under_risk_coverage(confidences=-jnp.asarray(errors), errors=errors)
+    return jnp.maximum(aurc - oracle_aurc, jnp.asarray(0.0, dtype=aurc.dtype))
+
+
+def interval_violation_rate(  # noqa: DOC502  # raised by _prepare_interval_arrays
+    predictions: ArrayLike,
+    lower: ArrayLike,
+    upper: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+) -> jax.Array:
+    """Fraction of censored observations whose point prediction violates ``[lower, upper]``.
+
+    Evaluates bound consistency strictly on censored rows (``lower < upper``,
+    covering left-, right-, and interval-censored observations) while ignoring
+    exact rows (``lower == upper``). Returns ``NaN`` when zero censored rows
+    exist, when any included row has inverted bounds (``lower > upper``), or
+    when any included entry contains ``NaN``.
+
+    Note:
+        Direction: LOWER (0.0 = no censored bound violations).
+        Range: ``[0, 1]``. ``NaN`` when undefined.
+
+    Args:
+        predictions: Point predictions, any shape.
+        lower: Lower ground-truth interval bounds (``-inf`` for left-censored).
+        upper: Upper ground-truth interval bounds (``+inf`` for right-censored).
+        mask: Optional boolean mask broadcastable to ``predictions``.
+
+    Returns:
+        Scalar violation rate in ``[0, 1]`` as a JAX array, or ``NaN`` when undefined.
+
+    Raises:
+        ValueError: If ``predictions``, ``lower``, and ``upper`` differ in shape.
+    """
+    lo_raw, hi_raw, pred_raw = _prepare_interval_arrays(lower, upper, predictions)
+    dtype = jnp.result_type(lo_raw.dtype, hi_raw.dtype, pred_raw.dtype, jnp.float32)
+    lo = lo_raw.astype(dtype)
+    hi = hi_raw.astype(dtype)
+    pred = pred_raw.astype(dtype)
+    keep = (
+        jnp.ones(pred.shape, dtype=bool)
+        if mask is None
+        else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), pred.shape)
+    )
+    has_nan = jnp.any(keep & (jnp.isnan(pred) | jnp.isnan(lo) | jnp.isnan(hi)))
+    inverted = jnp.any(keep & (lo > hi))
+    censored = keep & (lo < hi)
+    n_cens = jnp.sum(censored.astype(dtype))
+    valid = (~has_nan) & (~inverted) & (n_cens > 0.0)
+    violated = censored & ((pred < lo) | (pred > hi))
+    safe_n = jnp.where(valid, n_cens, jnp.asarray(1.0, dtype=dtype))
+    return jnp.where(
+        valid, jnp.sum(violated.astype(dtype)) / safe_n, jnp.asarray(jnp.nan, dtype=dtype)
+    )

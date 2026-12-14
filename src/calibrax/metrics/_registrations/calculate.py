@@ -45,6 +45,7 @@ _FUSED_REGRESSION_NAMES = frozenset(
         "quantile_loss",
         "log_cosh_loss",
         "smape",
+        "relative_absolute_error",
         "relative_l2_error",
         "charbonnier_loss",
     }
@@ -55,7 +56,7 @@ def _calculate_regression_fused(
     predictions: ArrayLike,
     targets: ArrayLike,
 ) -> MetricValues:
-    """Compute all 15 same-shape regression metrics with shared subexpressions.
+    """Compute all 16 same-shape regression metrics with shared subexpressions.
 
     Avoids redundant computation by reusing intermediate values (diff, abs_diff,
     sq_diff) across metrics instead of recomputing them independently. R-squared is the
@@ -69,7 +70,7 @@ def _calculate_regression_fused(
         targets: Ground truth values.
 
     Returns:
-        Dictionary mapping the 15 same-shape regression metric names to computed values.
+        Dictionary mapping the 16 same-shape regression metric names to computed values.
     """
     p, t = _prepare_arrays(predictions, targets)
     diff = p - t
@@ -79,6 +80,13 @@ def _calculate_regression_fused(
     # Core statistics (computed once)
     mse_val = jnp.mean(sq_diff)
     mae_val = jnp.mean(abs_diff)
+    rae_denom = jnp.sum(jnp.abs(t - jnp.mean(t)))
+    rae_valid = jnp.all(jnp.isfinite(p) & jnp.isfinite(t)) & (rae_denom > 0.0)
+    rae_val = jnp.where(
+        rae_valid,
+        jnp.sum(abs_diff) / jnp.where(rae_valid, rae_denom, jnp.asarray(1.0, dtype=p.dtype)),
+        jnp.asarray(jnp.nan, dtype=p.dtype),
+    )
 
     # Derived metrics using shared subexpressions
     return {
@@ -100,6 +108,7 @@ def _calculate_regression_fused(
         "quantile_loss": jnp.mean(_quantile_elementwise(diff, QUANTILE_LEVEL)),
         "log_cosh_loss": jnp.mean(jnp.logaddexp(diff, -diff) - jnp.log(2.0)),
         "smape": jnp.mean(safe_divide(abs_diff, (jnp.abs(p) + jnp.abs(t)) / 2.0)),
+        "relative_absolute_error": rae_val,
         "relative_l2_error": relative_l2_error(p, t),
         # Reuses sq_diff, so this adds one sqrt and one mean rather than a second pass over
         # the inputs. Evaluated at the registered defaults, which is how calculate_all

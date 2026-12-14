@@ -8,8 +8,11 @@ from calibrax.metrics._registry import MetricRegistry
 from calibrax.metrics._types import MetricProperties, MetricSignature
 from calibrax.metrics.functional.uncertainty import (
     anees,
+    area_under_risk_coverage,
+    excess_aurc,
     gaussian_nll,
     interval_score,
+    interval_violation_rate,
     mpiw,
     non_credibility_index,
     picp,
@@ -22,7 +25,7 @@ def register() -> None:
 
     Note: predictive_entropy and ensemble_mutual_information are per-sample,
     winkler_score is interval_score under its older name, and
-    chi2_confidence_interval returns a pair; none is registered.
+    chi2_confidence_interval and risk_coverage_curve return pairs; none is registered.
     """
     registry = MetricRegistry()
     differentiable = MetricProperties(is_differentiable=True, is_jit_compatible=True)
@@ -88,6 +91,33 @@ def register() -> None:
             "Non-credibility index in decibels",
             MetricDirection.INFO,
             differentiable,
+            signature=MetricSignature.CUSTOM,
+            domain="uncertainty",
+        ),
+        _BuiltinMetricSpec(
+            "area_under_risk_coverage",
+            area_under_risk_coverage,
+            "Area under the tie-invariant risk-coverage curve (AURC)",
+            MetricDirection.LOWER,
+            counting,
+            signature=MetricSignature.CUSTOM,
+            domain="uncertainty",
+        ),
+        _BuiltinMetricSpec(
+            "excess_aurc",
+            excess_aurc,
+            "Excess area under the risk-coverage curve above oracle (E-AURC)",
+            MetricDirection.LOWER,
+            counting,
+            signature=MetricSignature.CUSTOM,
+            domain="uncertainty",
+        ),
+        _BuiltinMetricSpec(
+            "interval_violation_rate",
+            interval_violation_rate,
+            "Fraction of censored observations whose point prediction violates [lower, upper]",
+            MetricDirection.LOWER,
+            counting,
             signature=MetricSignature.CUSTOM,
             domain="uncertainty",
         ),

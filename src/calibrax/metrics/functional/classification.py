@@ -644,3 +644,53 @@ def sensitivity(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
     p, t = _prepare_class_arrays(p, targets)
     tp, _fp, fn, _tn = _binary_confusion_counts(p, t)
     return safe_divide(tp, tp + fn)
+
+
+def delta_auprc(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
+    """Prevalence-adjusted area under the precision-recall curve (``AP - base_rate``).
+
+    Composes :func:`average_precision` and subtracts the empirical positive
+    class prevalence ``mean(targets)``, so a random or constant ranker achieves
+    ``0.0`` regardless of class imbalance (Stanley et al., *NeurIPS* 2021).
+    Returns ``NaN`` on empty inputs, single-class labels (all-0 or all-1),
+    non-binary labels, or non-finite entries.
+
+    Note:
+        Direction: HIGHER (``1 - base_rate`` = perfect, ``0.0`` = constant ranker).
+        Range: ``[-1, 1]``. ``NaN`` when degenerate.
+
+    Args:
+        predictions: 1D continuous scores for the positive class.
+        targets: 1D binary ground-truth labels in ``{0, 1}``.
+
+    Returns:
+        Scalar ``Delta AUPRC`` as a JAX array, or ``NaN`` when undefined.
+
+    Raises:
+        ValueError: If inputs are not 1D or differ in length.
+    """
+    s_raw = jnp.asarray(predictions)
+    y_raw = jnp.asarray(targets)
+    if s_raw.ndim != 1 or y_raw.ndim != 1 or s_raw.shape != y_raw.shape:
+        msg = f"predictions and targets must share 1D shape; got {s_raw.shape} and {y_raw.shape}."
+        raise ValueError(msg)
+    dtype = jnp.result_type(s_raw.dtype, y_raw.dtype, jnp.float32)
+    nan_val = jnp.asarray(jnp.nan, dtype=dtype)
+    if s_raw.shape[0] == 0:
+        return nan_val
+
+    scores = s_raw.astype(dtype)
+    labels = y_raw.astype(dtype)
+    n_pos = jnp.sum(labels)
+    n_tot = jnp.asarray(float(labels.shape[0]), dtype=dtype)
+    valid = (
+        jnp.all(jnp.isfinite(scores))
+        & jnp.all((labels == 0.0) | (labels == 1.0))
+        & (n_pos > 0.0)
+        & (n_pos < n_tot)
+    )
+    safe_scores = jnp.where(jnp.isfinite(scores), scores, jnp.zeros_like(scores))
+    safe_labels = jnp.where(valid, labels, jnp.zeros_like(labels))
+    ap = average_precision(safe_scores, safe_labels).astype(dtype)
+    base_rate = n_pos / n_tot
+    return jnp.where(valid, ap - base_rate, nan_val)

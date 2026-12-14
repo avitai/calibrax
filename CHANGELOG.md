@@ -9,6 +9,20 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `calibrax.metrics.functional.regression`: `relative_absolute_error` (also added to the
+  fused single-pass regression suite), `macro_relative_absolute_error`, `average_fold_error`,
+  `geometric_mean_fold_error` (GMFE / AAFE), and `within_fold_fraction` (all registered under
+  the `general` domain).
+- `calibrax.metrics.functional.classification`: `delta_auprc` (prevalence-adjusted
+  `average_precision - base_rate`, registered under `classification`).
+- `calibrax.metrics.functional.uncertainty`: tie-invariant `risk_coverage_curve`,
+  `area_under_risk_coverage` (AURC), `excess_aurc` (E-AURC), and censored
+  `interval_violation_rate` (scalar metrics registered under `uncertainty`).
+- `calibrax.metrics.functional.calibration`: `exceedance_calibration` (censored exceedance
+  probability ECE over resolvable interval bounds, registered under `calibration`).
+- `calibrax.statistics.repeatability` (`MIN_EVALUATION_SAMPLES`, `RepeatabilitySummary`,
+  `estimate_repeatability_floor`) and `calibrax.statistics.ladder` (`LadderComparisonReport`,
+  `evaluate_baseline_ladder`), re-exported from `calibrax.statistics`.
 - `calibrax.analysis.pareto_nondominated_indices` (re-exported from `calibrax.analysis`):
   general ``M``-objective non-dominated index selection supporting arbitrary mixed
   optimization directions (``higher_is_better``), exact-tie preservation, and fail-fast
@@ -19,6 +33,13 @@ and uses semantic versioning while the public API stabilizes.
 - Exclude points with non-finite (``NaN``/``Inf``) metric values in
   `calibrax.analysis.pareto_front` instead of letting them leak onto the Pareto front as
   undominated points, and delegate 2-metric dominance to `pareto_nondominated_indices`.
+
+### Breaking
+
+- Removed `conformal_fdr_selection` from `calibrax.metrics.functional.calibration` and
+  `calibrax.metrics.functional` (non-scalar selective-conformal procedure relocated to
+  `opifex.uncertainty.conformal.selection`; scalar `false_discovery_proportion`,
+  `empirical_power`, and `calibrax.statistics.ranks` primitives remain in `calibrax`).
 
 ## [0.1.31] - 2026-12-14
 

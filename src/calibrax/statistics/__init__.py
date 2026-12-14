@@ -9,6 +9,10 @@ from calibrax.statistics.diebold_mariano import (
     diebold_mariano_test,
     DieboldMarianoResult,
 )
+from calibrax.statistics.ladder import (
+    evaluate_baseline_ladder,
+    LadderComparisonReport,
+)
 from calibrax.statistics.nadeau_bengio import (
     nadeau_bengio_t_test,
     NadeauBengioResult,
@@ -29,6 +33,11 @@ from calibrax.statistics.ranks import (
     farey_floor_rational,
     minimum_conformal_calibration_size,
     screening_cutoff_count,
+)
+from calibrax.statistics.repeatability import (
+    estimate_repeatability_floor,
+    MIN_EVALUATION_SAMPLES,
+    RepeatabilitySummary,
 )
 from calibrax.statistics.sequential import (
     ConfidenceSequenceResult,
@@ -70,11 +79,14 @@ __all__ = [
     "ConfidenceSequenceResult",
     "DEFAULT_RESAMPLES",
     "DieboldMarianoResult",
+    "LadderComparisonReport",
+    "MIN_EVALUATION_SAMPLES",
     "NadeauBengioResult",
     "OUTLIER_Z_THRESHOLD",
     "PopulationMetricOutcome",
     "PromotionDecision",
     "PromotionPolicyResult",
+    "RepeatabilitySummary",
     "RepeatedMeasuresTukeyResult",
     "STABILITY_CV_THRESHOLD",
     "SampleSummary",
@@ -91,6 +103,8 @@ __all__ = [
     "discrete_bh_count_thresholds",
     "effect_size",
     "empirical_bernstein_cs",
+    "estimate_repeatability_floor",
+    "evaluate_baseline_ladder",
     "evaluate_promotion_policy",
     "f_survival",
     "farey_floor_rational",
