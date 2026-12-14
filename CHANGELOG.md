@@ -7,6 +7,20 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.statistics.f_survival` (re-exported from `calibrax.statistics`): pure-JAX,
+  differentiable F-distribution survival function via `jax.scipy.special.betainc` supporting
+  optional `loc` and `scale`, `float32`/`float64` precision preservation, `jax.jit`/`jax.vmap`,
+  and double-`where` boundary gradient hygiene.
+- `calibrax.statistics.benjamini_yekutieli_adjust` (re-exported from `calibrax.statistics`):
+  step-up Benjamini-Yekutieli (2001) FDR adjustment under arbitrary dependence, sharing the
+  step-up kernel with `benjamini_hochberg_adjust`.
+- `calibrax.statistics.target_decoy_qvalues` (re-exported from `calibrax.statistics`):
+  pure-JAX empirical target-decoy step-up q-values with conservative full-group tie handling,
+  optional `pi0` scaling, and `pseudo_count` support (including Barber-Candes knockoff+
+  with `pseudo_count=1.0`).
+
 ## [0.1.30] - 2026-12-09
 
 ### Added
