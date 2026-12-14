@@ -8,13 +8,10 @@ metrics: classification asks "which class?" while calibration asks
 Includes 10 functions: brier_score, expected_calibration_error,
 maximum_calibration_error, reliability_diagram_bins,
 brier_decomposition, adaptive_calibration_error, classwise_ece,
-conformal_fdr_selection, false_discovery_proportion, empirical_power.
+exceedance_calibration, false_discovery_proportion, empirical_power.
 """
 
 from __future__ import annotations
-
-from fractions import Fraction
-from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -29,7 +26,6 @@ from calibrax.metrics._utils import (
     reduce_values,
     safe_divide,
 )
-from calibrax.statistics.ranks import decimal_fraction, discrete_bh_count_thresholds
 
 
 def _bin_predictions(
@@ -350,136 +346,86 @@ def classwise_ece(
     return jnp.mean(per_class_ece)
 
 
-def _conformal_null_counts(
-    cal_sorted: jax.Array,
-    order: jax.Array,
-    test_flat: jax.Array,
-    null_mask: jax.Array | None,
+def exceedance_calibration(  # noqa: DOC502  # raised by _prepare_arrays
+    exceedance_probs: ArrayLike,
+    lower: ArrayLike,
+    upper: ArrayLike,
     *,
-    regime: Literal["marginal_null", "joint_iid"],
-) -> tuple[jax.Array, int | jax.Array, jax.Array]:
-    """Compute ``(ge_count, denominator, has_nulls)`` for conformal p-values."""
-    pos = jnp.searchsorted(cal_sorted, test_flat, side="left")
-    full_denom = 1 + cal_sorted.size
-    if null_mask is None:
-        return cal_sorted.size - pos, full_denom, jnp.array(True)
-
-    null_sorted = null_mask[order].astype(jnp.int32)
-    suffix_null = jnp.concatenate(
-        [jnp.cumsum(null_sorted[::-1])[::-1], jnp.zeros(1, dtype=jnp.int32)]
-    )
-    ge_count = suffix_null[pos]
-    if regime == "joint_iid":
-        return ge_count, full_denom, jnp.array(True)
-
-    n_cal_null = suffix_null[0]
-    return ge_count, 1 + n_cal_null, n_cal_null > 0
-
-
-def conformal_fdr_selection(  # noqa: DOC503
-    cal_scores: ArrayLike,
-    test_scores: ArrayLike,
-    *,
-    q: ArrayLike = 0.1,
-    cal_null_mask: ArrayLike | None = None,
-    null_proportion_regime: Literal["marginal_null", "joint_iid"] = "marginal_null",
+    threshold: float,
+    num_bins: int = 10,
 ) -> jax.Array:
-    """Selective-conformal test-set discovery mask with finite-sample FDR control.
+    """Expected calibration error of exceedance probabilities ``P(Y > threshold)`` under censoring.
 
-    Computes conformal p-values via ``O((n + m) log n)`` binary search and applies
-    exact Benjamini-Hochberg step-up selection at static level ``q`` (Bates et al.,
-    *Ann. Stat.* 2023; Jin and Candes, *Biometrika* 2023). Larger scores indicate
-    stronger evidence against the null hypothesis.
+    Evaluates equal-width binned ECE strictly over rows whose exceedance truth
+    is determined by ``[lower, upper]``:
 
-    ``q`` is a static hyperparameter evaluated via :func:`calibrax.statistics.decimal_fraction`
-    and :func:`calibrax.statistics.discrete_bh_count_thresholds`, so ``q=0.3``,
-    ``np.float32(0.3)``, and ``jnp.asarray(0.3)`` produce identical step-up boundaries
-    without IEEE-754 binary-float drift. When wrapping a function that accepts ``q``
-    with ``jax.jit``, mark ``static_argnames=("q",)``.
+    * exact (``lower == upper``): truth is ``lower > threshold``;
+    * known above (``lower > threshold`` or ``lower == threshold < upper``): truth is ``1``;
+    * known below (``upper <= threshold``): truth is ``0``;
+    * ambiguous censored rows straddling ``threshold`` are excluded.
 
-    Under ``null_proportion_regime="marginal_null"`` (default), p-values normalize by
-    ``1 + n_cal_null`` (Bates et al., *Ann. Stat.* 2023), remaining valid under arbitrary
-    test-set null prevalence (for example when screening a prospective library with higher
-    inactive prevalence than an enriched calibration set) and returning all-``False`` when
-    zero calibration nulls are present. Under ``null_proportion_regime="joint_iid"``,
-    p-values normalize by ``1 + n_cal`` assuming calibration and test pairs are jointly
-    exchangeable from the same mixture distribution (Jin and Candes, *Biometrika* 2023).
+    Returns ``NaN`` when zero rows are resolvable, any bound is inverted
+    (``lower > upper``), or any resolvable entry contains ``NaN``.
 
     Note:
-        Returns a boolean selection array rather than a scalar; not registered in
-        ``MetricRegistry``.
+        Direction: LOWER (0.0 = perfectly calibrated).
+        Range: ``[0, 1]``. ``NaN`` when undefined.
 
     Args:
-        cal_scores: Calibration scores of shape ``(n_cal,)``.
-        test_scores: Candidate test scores of arbitrary shape.
-        q: Static target false discovery rate level in ``(0, 1)`` (defaults to ``0.1``).
-            Pass ``static_argnames=("q",)`` when forwarding ``q`` into ``jax.jit``.
-        cal_null_mask: Optional boolean mask of shape ``(n_cal,)`` marking calibration
-            observations that satisfy the null hypothesis. When ``None``, all entries
-            of ``cal_scores`` are treated as null calibration scores.
-        null_proportion_regime: Conformal p-value normalization when ``cal_null_mask``
-            is supplied: ``"marginal_null"`` (default, ``1 + n_cal_null``) or
-            ``"joint_iid"`` (``1 + n_cal``).
+        exceedance_probs: Predicted exceedance probabilities ``P(Y > threshold)`` in ``[0, 1]``.
+        lower: Lower ground-truth interval bounds (``-inf`` for left-censored).
+        upper: Upper ground-truth interval bounds (``+inf`` for right-censored).
+        threshold: Decision threshold ``t`` for the exceedance event ``Y > t``.
+        num_bins: Number of equal-width probability bins (default ``10``).
 
     Returns:
-        Boolean JAX array with the same shape as ``test_scores`` marking selected discoveries.
+        Scalar exceedance ECE as a JAX array, or ``NaN`` when undefined.
 
     Raises:
-        TypeError: If ``q`` is boolean, non-numeric, or a JAX tracer.
-        ValueError: If ``q`` lies outside ``(0, 1)``, ``cal_null_mask`` differs
-            in length from ``cal_scores``, or ``null_proportion_regime`` is unrecognized.
+        ValueError: If input shapes differ or ``num_bins < 1``.
     """
-    q_frac = decimal_fraction(q, name="q")
-    if not (Fraction(0, 1) < q_frac < Fraction(1, 1)):
-        raise ValueError(f"q must be in (0, 1), got {q}")
-    if null_proportion_regime not in ("marginal_null", "joint_iid"):
-        raise ValueError(
-            "null_proportion_regime must be 'marginal_null' or 'joint_iid', "
-            f"got {null_proportion_regime!r}"
-        )
+    if num_bins < 1:
+        msg = f"num_bins must be >= 1; got {num_bins}"
+        raise ValueError(msg)
+    lo_raw, hi_raw = _prepare_arrays(lower, upper)
+    p_raw, _ = _prepare_arrays(exceedance_probs, lo_raw)
+    dtype = jnp.result_type(p_raw.dtype, lo_raw.dtype, hi_raw.dtype, jnp.float32)
+    p = p_raw.ravel().astype(dtype)
+    lo = lo_raw.ravel().astype(dtype)
+    hi = hi_raw.ravel().astype(dtype)
+    t = jnp.asarray(threshold, dtype=dtype)
 
-    cal_raw = jnp.asarray(cal_scores)
-    test_raw = jnp.asarray(test_scores)
-    score_dtype = jnp.result_type(cal_raw.dtype, test_raw.dtype, jnp.float32)
-    cal = cal_raw.astype(score_dtype).ravel()
-    test = test_raw.astype(score_dtype)
-    test_flat = test.ravel()
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    nan_val = jnp.asarray(jnp.nan, dtype=dtype)
 
-    if cal_null_mask is not None:
-        null_mask = jnp.asarray(cal_null_mask).ravel().astype(bool)
-        if null_mask.size != cal.size:
-            raise ValueError(
-                f"Shape mismatch: cal_scores has {cal.size} elements, "
-                f"cal_null_mask has {null_mask.size}"
-            )
-    else:
-        null_mask = None
+    known_above = (lo > t) | ((lo == t) & (hi > t))
+    known_below = hi <= t
+    resolvable = known_above | known_below
+    has_nan = jnp.any(jnp.isnan(lo) | jnp.isnan(hi)) | jnp.any(resolvable & jnp.isnan(p))
+    inverted = jnp.any(lo > hi)
+    n_res = jnp.sum(resolvable.astype(dtype))
+    valid = (~has_nan) & (~inverted) & (n_res > zero)
 
-    if cal.size == 0 or test_flat.size == 0:
-        return jnp.zeros(test.shape, dtype=bool)
+    safe_p = jnp.where(resolvable & (~jnp.isnan(p)), p, zero)
+    truth = known_above.astype(dtype)
+    res_f = resolvable.astype(dtype)
 
-    order = jnp.argsort(cal)
-    cal_sorted = cal[order]
-    ge_count, denom, has_nulls = _conformal_null_counts(
-        cal_sorted,
-        order,
-        test_flat,
-        null_mask,
-        regime=null_proportion_regime,
+    bin_edges = jnp.linspace(0.0, 1.0, num_bins + 1, dtype=dtype)
+    bin_indices = jnp.clip(jnp.digitize(safe_p, bin_edges[1:-1]), 0, num_bins - 1)
+    one_hot = jnp.eye(num_bins, dtype=dtype)[bin_indices] * res_f[:, None]
+
+    bin_counts = jnp.sum(one_hot, axis=0)
+    safe_bin_counts = jnp.where(bin_counts > zero, bin_counts, one)
+    bin_acc = jnp.where(
+        bin_counts > zero, jnp.sum(one_hot * truth[:, None], axis=0) / safe_bin_counts, zero
     )
-
-    one_plus_c = 1 + ge_count
-    sorted_opc = jnp.sort(one_plus_c)
-    thresholds = discrete_bh_count_thresholds(
-        test_flat.size,
-        denom,
-        q=q,
-        max_denominator=1 + cal_sorted.size,
+    bin_conf = jnp.where(
+        bin_counts > zero, jnp.sum(one_hot * safe_p[:, None], axis=0) / safe_bin_counts, zero
     )
-    max_opc = jnp.max(jnp.where(sorted_opc <= thresholds, sorted_opc, 0))
-    has_nan = jnp.any(jnp.isnan(test_flat)) | jnp.any(jnp.isnan(cal))
-    valid = has_nulls & (~has_nan)
-    return (valid & (one_plus_c <= max_opc)).reshape(test.shape)
+    safe_n = jnp.where(valid, n_res, one)
+    ece = jnp.sum((bin_counts / safe_n) * jnp.abs(bin_acc - bin_conf))
+    return jnp.where(valid, ece, nan_val)
 
 
 def false_discovery_proportion(selected: ArrayLike, is_null: ArrayLike) -> jax.Array:

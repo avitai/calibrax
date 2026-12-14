@@ -16,6 +16,7 @@ from calibrax.metrics.functional.calibration import (
     brier_score,
     classwise_ece,
     empirical_power,
+    exceedance_calibration,
     expected_calibration_error,
     false_discovery_proportion,
     maximum_calibration_error,
@@ -23,11 +24,10 @@ from calibrax.metrics.functional.calibration import (
 
 
 def register() -> None:
-    """Register 7 calibration and selective-inference metrics at import time.
+    """Register 8 calibration and selective-inference metrics at import time.
 
-    Note: reliability_diagram_bins, brier_decomposition, and
-    conformal_fdr_selection are NOT registered (they return dicts or masks,
-    not scalar floats).
+    Note: reliability_diagram_bins and brier_decomposition are NOT registered
+    (they return dicts, not scalar floats).
     """
     registry = MetricRegistry()
     # (name, fn, description, direction, is_proper, is_differentiable)
@@ -104,3 +104,21 @@ def register() -> None:
             ),
         )
         registry.register(name, entry)
+
+    registry.register(
+        "exceedance_calibration",
+        MetricEntry(
+            name="exceedance_calibration",
+            fn=exceedance_calibration,
+            tier=MetricTier.PURE_FUNCTION,
+            domain="calibration",
+            direction=MetricDirection.LOWER,
+            description="Expected calibration error of exceedance probabilities under censoring",
+            signature=MetricSignature.CUSTOM,
+            properties=MetricProperties(
+                is_proper=False,
+                is_differentiable=True,
+                is_jit_compatible=True,
+            ),
+        ),
+    )

@@ -7,12 +7,15 @@ from calibrax.metrics._registrations._spec import _BuiltinMetricSpec
 from calibrax.metrics._registry import MetricRegistry
 from calibrax.metrics._types import MetricEntry, MetricProperties, MetricSignature, MetricTier
 from calibrax.metrics.functional.regression import (
+    average_fold_error,
     charbonnier_loss,
     crps,
     explained_variance,
+    geometric_mean_fold_error,
     h1_error,
     huber_loss,
     log_cosh_loss,
+    macro_relative_absolute_error,
     mae,
     mape,
     max_error,
@@ -21,16 +24,18 @@ from calibrax.metrics.functional.regression import (
     quantile_loss,
     r_squared,
     r_squared_adjusted,
+    relative_absolute_error,
     relative_error,
     relative_h1_error,
     relative_l2_error,
     rmse,
     smape,
+    within_fold_fraction,
 )
 
 
 def register() -> None:
-    """Register all 19 regression metrics at import time."""
+    """Register all 24 regression metrics at import time."""
     registry = MetricRegistry()
     builtins = [
         _BuiltinMetricSpec(
@@ -169,6 +174,45 @@ def register() -> None:
             "Symmetric mean absolute percentage error",
             MetricDirection.LOWER,
             MetricProperties(is_symmetric=True, is_differentiable=True),
+        ),
+        _BuiltinMetricSpec(
+            "relative_absolute_error",
+            relative_absolute_error,
+            "Relative absolute error against a constant mean predictor",
+            MetricDirection.LOWER,
+            MetricProperties(is_differentiable=True, is_jit_compatible=True),
+        ),
+        _BuiltinMetricSpec(
+            "macro_relative_absolute_error",
+            macro_relative_absolute_error,
+            "Macro-averaged relative absolute error across multi-task columns",
+            MetricDirection.LOWER,
+            MetricProperties(is_differentiable=True, is_jit_compatible=True),
+            signature=MetricSignature.CUSTOM,
+        ),
+        _BuiltinMetricSpec(
+            "average_fold_error",
+            average_fold_error,
+            "Average fold error (signed geometric ratio) for positive values",
+            MetricDirection.INFO,
+            MetricProperties(is_differentiable=True, is_jit_compatible=True),
+            signature=MetricSignature.CUSTOM,
+        ),
+        _BuiltinMetricSpec(
+            "geometric_mean_fold_error",
+            geometric_mean_fold_error,
+            "Geometric mean fold error (GMFE / AAFE) for positive values",
+            MetricDirection.LOWER,
+            MetricProperties(is_symmetric=True, is_differentiable=True, is_jit_compatible=True),
+            signature=MetricSignature.CUSTOM,
+        ),
+        _BuiltinMetricSpec(
+            "within_fold_fraction",
+            within_fold_fraction,
+            "Fraction of positive predictions within a multiplicative fold factor",
+            MetricDirection.HIGHER,
+            MetricProperties(is_symmetric=True, is_differentiable=False, is_jit_compatible=True),
+            signature=MetricSignature.CUSTOM,
         ),
         _BuiltinMetricSpec(
             "crps",

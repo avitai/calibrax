@@ -307,6 +307,46 @@ FIXTURES: dict[str, Callable[[], Call]] = {
     ),
     "false_discovery_proportion": lambda: ((_binary(_N), _binary(_N)), {}),
     "empirical_power": lambda: ((_binary(_N), _binary(_N)), {}),
+    "macro_relative_absolute_error": lambda: (
+        (_f32(_Stream.rng.normal(size=(_N, 3))), _f32(_Stream.rng.normal(size=(_N, 3)))),
+        {},
+    ),
+    "average_fold_error": lambda: (
+        (_f32(_Stream.rng.uniform(0.5, 5.0, _N)), _f32(_Stream.rng.uniform(0.5, 5.0, _N))),
+        {},
+    ),
+    "geometric_mean_fold_error": lambda: (
+        (_f32(_Stream.rng.uniform(0.5, 5.0, _N)), _f32(_Stream.rng.uniform(0.5, 5.0, _N))),
+        {},
+    ),
+    "within_fold_fraction": lambda: (
+        (_f32(_Stream.rng.uniform(0.5, 5.0, _N)), _f32(_Stream.rng.uniform(0.5, 5.0, _N))),
+        {"fold": 2.0},
+    ),
+    "area_under_risk_coverage": lambda: (
+        (_probabilities(), _f32(_Stream.rng.uniform(0.0, 2.0, _N))),
+        {},
+    ),
+    "excess_aurc": lambda: (
+        (_probabilities(), _f32(_Stream.rng.uniform(0.0, 2.0, _N))),
+        {},
+    ),
+    "interval_violation_rate": lambda: (
+        (
+            _f32(_Stream.rng.normal(size=_N)),
+            lo := _f32(_Stream.rng.normal(size=_N)),
+            lo + _f32(_Stream.rng.uniform(0.5, 2.5, _N)),
+        ),
+        {},
+    ),
+    "exceedance_calibration": lambda: (
+        (
+            _probabilities(),
+            lo := _f32(_Stream.rng.normal(size=_N)),
+            lo + _f32(_Stream.rng.uniform(0.0, 1.5, _N)),
+        ),
+        {"threshold": 0.0, "num_bins": 5},
+    ),
 }
 
 
@@ -364,7 +404,7 @@ def _close(a: object, b: object) -> bool:
 
 
 def test_every_registered_metric_is_covered() -> None:
-    assert len(ENTRIES) == 159
+    assert len(ENTRIES) == 169
     stale = sorted(set(FIXTURES) - set(IDS))
     assert stale == [], f"fixtures for unregistered metrics: {stale}"
 

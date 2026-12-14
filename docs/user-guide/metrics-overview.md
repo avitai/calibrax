@@ -2,7 +2,7 @@
 
 Calibrax provides a 4-tier metric system that covers everything from stateless
 pure functions to trainable embedding losses. The current `MetricRegistry`
-contains 159 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
+contains 169 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
 optional plugin metrics, and metric-learning losses are part of the package
 architecture, but they are not all registry entries today.
 
@@ -205,9 +205,9 @@ metrics with a shared evaluation context.
 
 | Domain | Count | Examples |
 |--------|-------|---------|
-| `general` | 19 | MSE, MAE, RMSE, mean error, R-squared, adjusted R-squared, Huber, Charbonnier, SMAPE, relative L2, H1 (Sobolev) |
-| `classification` | 13 | Accuracy, F1, ROC-AUC, Matthews correlation, softmax cross-entropy |
-| `calibration` | 7 | Brier score, ECE, MCE, adaptive ECE, false discovery proportion, empirical power |
+| `general` | 24 | MSE, MAE, RMSE, mean error, R-squared, adjusted R-squared, Huber, Charbonnier, SMAPE, RAE, MA-RAE, AFE, GMFE, within-fold, relative L2, H1 (Sobolev) |
+| `classification` | 14 | Accuracy, F1, ROC-AUC, average precision, Delta AUPRC, Matthews correlation, softmax cross-entropy |
+| `calibration` | 8 | Brier score, ECE, MCE, adaptive ECE, exceedance calibration, false discovery proportion, empirical power |
 | `segmentation` | 3 | IoU, Dice coefficient, pixel accuracy |
 | `distance` | 11 | Euclidean, cosine, Poincare, Lorentz, Mahalanobis |
 | `divergence` | 15 | KL, JS, Wasserstein, KS, MMD, unbiased MMD², Sinkhorn, Bregman |
@@ -224,7 +224,7 @@ metrics with a shared evaluation context.
 | `graph` | 4 | Spectral distance, resistance, shortest path, GED |
 | `manifold` | 5 | SPD affine-invariant, log-Euclidean, Grassmann, Stiefel |
 | `forecasting` | 7 | Fair CRPS, energy score, variogram score, spread-skill, RPS, reliability |
-| `uncertainty` | 7 | PICP, MPIW, interval score, Gaussian NLL, ANEES, NCI |
+| `uncertainty` | 10 | PICP, MPIW, interval score, Gaussian NLL, ANEES, NCI, AURC, E-AURC, interval violation rate |
 | `generative` | 9 | Fréchet distance, inception score, manifold precision/recall, memorization |
 | `seismic` | 7 | L2 data misfit, relative model misfit, cross-correlation, velocity SSIM, Wasserstein-2, soft-DTW |
 

@@ -1064,3 +1064,251 @@ def relative_h1_error(  # noqa: DOC502  # raised by _h1_squares
         ),
         reduction=reduction,
     )
+
+
+def _broadcast_bool_mask(mask: ArrayLike | None, shape: tuple[int, ...]) -> jax.Array:
+    """Broadcast an optional boolean mask to ``shape`` (all-``True`` when ``None``)."""
+    if mask is None:
+        return jnp.ones(shape, dtype=bool)
+    return jnp.broadcast_to(jnp.asarray(mask, dtype=bool), shape)
+
+
+def _masked_rae(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:
+    """Compute masked RAE on already-validated working-float arrays of identical shape."""
+    dtype = p.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    nan_val = jnp.asarray(jnp.nan, dtype=dtype)
+
+    safe_p = jnp.where(keep, p, zero)
+    safe_t = jnp.where(keep, t, zero)
+    count = jnp.sum(keep.astype(dtype))
+    has_data = count > zero
+    safe_count = jnp.where(has_data, count, one)
+
+    mean_t = jnp.sum(safe_t) / safe_count
+    numer = jnp.sum(jnp.where(keep, jnp.abs(safe_p - safe_t), zero))
+    denom = jnp.sum(jnp.where(keep, jnp.abs(safe_t - mean_t), zero))
+    all_finite = jnp.all(jnp.where(keep, jnp.isfinite(p) & jnp.isfinite(t), True))
+    valid = has_data & all_finite & (denom > zero)
+    safe_denom = jnp.where(valid, denom, one)
+    return jnp.where(valid, numer / safe_denom, nan_val)
+
+
+def relative_absolute_error(  # noqa: DOC502  # raised by _prepare_arrays
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+) -> jax.Array:
+    """Relative absolute error (RAE): ``sum(|p - t|) / sum(|t - mean(t)|)``.
+
+    Values below ``1.0`` beat a constant mean predictor. Returns ``NaN`` when
+    the targets have zero dispersion, the mask is empty, or any unmasked input
+    is non-finite.
+
+    Note:
+        Direction: LOWER (0.0 = perfect, 1.0 = mean predictor).
+        Range: [0, inf).
+
+    Args:
+        predictions: Predicted values, any shape.
+        targets: Target values, matching ``predictions``'s shape.
+        mask: Optional boolean mask broadcastable to ``targets`` marking entries
+            to include. Masked-out ``NaN`` values do not poison the result.
+
+    Returns:
+        Scalar RAE as a JAX array, or ``NaN`` when undefined.
+
+    Raises:
+        ValueError: If ``predictions`` and ``targets`` differ in shape.
+    """
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
+    keep = _broadcast_bool_mask(mask, t.shape)
+    return _masked_rae(p, t, keep)
+
+
+def macro_relative_absolute_error(  # noqa: DOC502  # raised by _prepare_arrays
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+) -> jax.Array:
+    """Macro-averaged RAE (MA-RAE) across columns of a 2D multi-task panel.
+
+    Computes :func:`relative_absolute_error` independently for each task column
+    (axis ``1``) and averages across tasks with finite RAE. Tasks with zero
+    unmasked variance or zero unmasked observations are skipped; returns ``NaN``
+    when no task has a finite RAE.
+
+    Note:
+        Direction: LOWER (0.0 = perfect, 1.0 = per-task mean predictor).
+        Range: [0, inf).
+
+    Args:
+        predictions: 2D predicted matrix of shape ``(n_samples, n_tasks)``.
+        targets: 2D target matrix of shape ``(n_samples, n_tasks)``.
+        mask: Optional boolean mask broadcastable to ``(n_samples, n_tasks)``.
+
+    Returns:
+        Scalar MA-RAE as a JAX array, or ``NaN`` when no task is defined.
+
+    Raises:
+        ValueError: If inputs are not 2D or differ in shape.
+    """
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
+    if p.ndim != 2:  # noqa: PLR2004
+        msg = (
+            f"macro_relative_absolute_error requires 2D (n_samples, n_tasks) inputs; got {p.shape}."
+        )
+        raise ValueError(msg)
+    keep = _broadcast_bool_mask(mask, t.shape)
+    per_task = jax.vmap(_masked_rae, in_axes=(1, 1, 1))(p, t, keep)
+    valid_tasks = jnp.isfinite(per_task)
+    n_valid = jnp.sum(valid_tasks.astype(p.dtype))
+    zero = jnp.asarray(0.0, dtype=p.dtype)
+    one = jnp.asarray(1.0, dtype=p.dtype)
+    has_valid = n_valid > zero
+    safe_vals = jnp.where(valid_tasks, per_task, zero)
+    safe_n = jnp.where(has_valid, n_valid, one)
+    return jnp.where(has_valid, jnp.sum(safe_vals) / safe_n, jnp.asarray(jnp.nan, dtype=p.dtype))
+
+
+def _masked_positive_log_ratios(
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    mask: ArrayLike | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Return ``(log_ratios, keep, count, all_valid)`` with gradient-safe positive guards."""
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
+    keep = _broadcast_bool_mask(mask, t.shape)
+    dtype = p.dtype
+    one = jnp.asarray(1.0, dtype=dtype)
+    pos_and_finite = jnp.isfinite(p) & jnp.isfinite(t) & (p > 0.0) & (t > 0.0)
+    all_valid = jnp.all(jnp.where(keep, pos_and_finite, True))
+    safe_lane = keep & pos_and_finite
+    safe_p = jnp.where(safe_lane, p, one)
+    safe_t = jnp.where(safe_lane, t, one)
+    log_ratios = jnp.where(
+        safe_lane, jnp.log(safe_p) - jnp.log(safe_t), jnp.asarray(0.0, dtype=dtype)
+    )
+    count = jnp.sum(keep.astype(dtype))
+    return log_ratios, keep, count, all_valid & (count > 0.0)
+
+
+def average_fold_error(  # noqa: DOC502  # raised by _prepare_arrays
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+) -> jax.Array:
+    """Average fold error (AFE): ``exp(mean(log(predictions / targets)))``.
+
+    Signed multiplicative bias ratio for strictly positive quantities
+    (``1.0`` = unbiased, ``> 1.0`` = over-prediction, ``< 1.0`` = under-prediction).
+    Mathematically identical to ``10 ** mean(log10(predictions / targets))``.
+    Returns ``NaN`` when any unmasked entry is non-positive or non-finite, or
+    when the mask is empty.
+
+    Note:
+        Direction: INFO (1.0 = unbiased).
+        Range: (0, inf).
+
+    Args:
+        predictions: Strictly positive predicted values, any shape.
+        targets: Strictly positive observed values, matching ``predictions``'s shape.
+        mask: Optional boolean mask broadcastable to ``targets``.
+
+    Returns:
+        Scalar AFE as a JAX array, or ``NaN`` when undefined.
+
+    Raises:
+        ValueError: If ``predictions`` and ``targets`` differ in shape.
+    """
+    log_ratios, _keep, count, valid = _masked_positive_log_ratios(predictions, targets, mask)
+    dtype = log_ratios.dtype
+    safe_count = jnp.where(valid, count, jnp.asarray(1.0, dtype=dtype))
+    mean_log_ratio = jnp.where(
+        valid, jnp.sum(log_ratios) / safe_count, jnp.asarray(0.0, dtype=dtype)
+    )
+    return jnp.where(valid, jnp.exp(mean_log_ratio), jnp.asarray(jnp.nan, dtype=dtype))
+
+
+def geometric_mean_fold_error(  # noqa: DOC502  # raised by _prepare_arrays
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+) -> jax.Array:
+    """Geometric mean fold error (GMFE / AAFE): ``exp(mean(|log(predictions / targets)|))``.
+
+    Unsigned multiplicative accuracy ratio for strictly positive quantities
+    (``1.0`` = exact agreement; symmetric in ``predictions`` and ``targets``).
+    Mathematically identical to absolute average fold error (AAFE),
+    ``10 ** mean(|log10(predictions / targets)|)``. Returns ``NaN`` when any
+    unmasked entry is non-positive or non-finite, or when the mask is empty.
+
+    Note:
+        Direction: LOWER (1.0 = perfect).
+        Range: [1, inf).
+
+    Args:
+        predictions: Strictly positive predicted values, any shape.
+        targets: Strictly positive observed values, matching ``predictions``'s shape.
+        mask: Optional boolean mask broadcastable to ``targets``.
+
+    Returns:
+        Scalar GMFE / AAFE as a JAX array, or ``NaN`` when undefined.
+
+    Raises:
+        ValueError: If ``predictions`` and ``targets`` differ in shape.
+    """
+    log_ratios, _keep, count, valid = _masked_positive_log_ratios(predictions, targets, mask)
+    dtype = log_ratios.dtype
+    safe_count = jnp.where(valid, count, jnp.asarray(1.0, dtype=dtype))
+    mean_abs_log = jnp.where(
+        valid, jnp.sum(jnp.abs(log_ratios)) / safe_count, jnp.asarray(0.0, dtype=dtype)
+    )
+    return jnp.where(valid, jnp.exp(mean_abs_log), jnp.asarray(jnp.nan, dtype=dtype))
+
+
+def within_fold_fraction(  # noqa: DOC502  # raised by _prepare_arrays
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    fold: float = 2.0,
+    mask: ArrayLike | None = None,
+) -> jax.Array:
+    """Fraction of positive pairs within a multiplicative ``fold`` factor.
+
+    Evaluates ``mean(|log(predictions / targets)| <= log(fold))`` over unmasked
+    entries, avoiding ratio overflow/underflow. Returns ``NaN`` when any
+    unmasked entry is non-positive or non-finite, or when the mask is empty.
+
+    Note:
+        Direction: HIGHER (1.0 = all predictions within ``fold``).
+        Range: [0, 1].
+
+    Args:
+        predictions: Strictly positive predicted values, any shape.
+        targets: Strictly positive observed values, matching ``predictions``'s shape.
+        fold: Multiplicative tolerance factor ``>= 1.0`` (default ``2.0``).
+        mask: Optional boolean mask broadcastable to ``targets``.
+
+    Returns:
+        Scalar fraction in ``[0, 1]`` as a JAX array, or ``NaN`` when undefined.
+
+    Raises:
+        ValueError: If ``fold`` is not finite or ``< 1.0``, or if input shapes differ.
+    """
+    if not math.isfinite(fold) or fold < 1.0:
+        msg = f"fold must be finite and >= 1.0; got {fold!r}"
+        raise ValueError(msg)
+    log_ratios, keep, count, valid = _masked_positive_log_ratios(predictions, targets, mask)
+    dtype = log_ratios.dtype
+    log_fold = jnp.asarray(math.log(fold), dtype=dtype)
+    within = keep & (jnp.abs(log_ratios) <= log_fold)
+    safe_count = jnp.where(valid, count, jnp.asarray(1.0, dtype=dtype))
+    return jnp.where(
+        valid, jnp.sum(within.astype(dtype)) / safe_count, jnp.asarray(jnp.nan, dtype=dtype)
+    )
