@@ -7,6 +7,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.analysis.pareto_nondominated_indices` (re-exported from `calibrax.analysis`):
+  general ``M``-objective non-dominated index selection supporting arbitrary mixed
+  optimization directions (``higher_is_better``), exact-tie preservation, and fail-fast
+  validation rejecting non-finite (``NaN``/``Inf``) objective values.
+
+### Fixed
+
+- Exclude points with non-finite (``NaN``/``Inf``) metric values in
+  `calibrax.analysis.pareto_front` instead of letting them leak onto the Pareto front as
+  undominated points, and delegate 2-metric dominance to `pareto_nondominated_indices`.
+
 ## [0.1.31] - 2026-12-14
 
 ### Added

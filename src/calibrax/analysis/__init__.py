@@ -1,7 +1,7 @@
 """Analysis: regression detection, comparison, ranking, scaling, Pareto fronts."""
 
 from calibrax.analysis.comparison import compare_configurations, ComparisonReport, MetricComparison
-from calibrax.analysis.pareto import pareto_front
+from calibrax.analysis.pareto import pareto_front, pareto_nondominated_indices
 from calibrax.analysis.ranking import aggregate_score, rank_table
 from calibrax.analysis.regression import detect_regressions
 from calibrax.analysis.scaling import scaling_fit
@@ -14,6 +14,7 @@ __all__ = [
     "compare_configurations",
     "detect_regressions",
     "pareto_front",
+    "pareto_nondominated_indices",
     "rank_table",
     "scaling_fit",
 ]
