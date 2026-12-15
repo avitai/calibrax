@@ -213,6 +213,7 @@ from calibrax.metrics.functional.statistical import (
 from calibrax.metrics.functional.survival import (
     censored_coverage_bounds,
     harrell_c_index,
+    interval_censored_coverage_bounds,
     reverse_kaplan_meier,
     uno_c_index,
 )
@@ -322,6 +323,7 @@ __all__ = [
     "huber_loss",
     "inception_score",
     "inception_score_per_split",
+    "interval_censored_coverage_bounds",
     "interval_score",
     "interval_violation_rate",
     "iou",
