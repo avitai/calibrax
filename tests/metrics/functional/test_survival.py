@@ -10,7 +10,11 @@ from substrax.testing import TraceCounter
 
 from calibrax.core.models import MetricDirection
 from calibrax.metrics import MetricRegistry
-from calibrax.metrics.functional import reverse_kaplan_meier
+from calibrax.metrics.functional import (
+    interval_censored_coverage_bounds,
+    picp,
+    reverse_kaplan_meier,
+)
 from calibrax.metrics.functional.survival import (
     censored_coverage_bounds,
     harrell_c_index,
@@ -415,6 +419,148 @@ class TestCensoredCoverageBounds:
             compiled_bounds(lower_pred, obs_time, ev_bool)
         with counter.expect(new_traces=0):
             compiled_bounds(lower_pred + 1.0, obs_time, ev_bool)
+
+
+class TestIntervalCensoredCoverageBounds:
+    """Two-sided sharp Manski coverage bounds under exact, left-, right-, and interval-censoring."""
+
+    def test_exact_left_right_and_interval_censored_cases(self) -> None:
+        # Row 0: exact y=10.0 vs [0.0, 1.0] -> guaranteed=False, possible=False (known miss)
+        # Row 1: left-censored (-inf, 0.5] vs [0.2, 0.3] -> guaranteed=False, possible=True
+        # Row 2: exact y=0.5 vs [0.0, 1.0] -> guaranteed=True, possible=True
+        # Row 3: right-censored [5.0, +inf) vs [0.0, 2.0] -> guaranteed=False, possible=False
+        # Row 4: interval [1.0, 2.0] vs [0.5, 2.5] -> guaranteed=True, possible=True
+        # Row 5: interval [1.0, 3.0] vs [2.0, 4.0] -> guaranteed=False, possible=True
+        with jax.enable_x64(True):
+            pred_lo = jnp.array([0.0, 0.2, 0.0, 0.0, 0.5, 2.0], dtype=jnp.float64)
+            pred_hi = jnp.array([1.0, 0.3, 1.0, 2.0, 2.5, 4.0], dtype=jnp.float64)
+            obs_lo = jnp.array([10.0, -jnp.inf, 0.5, 5.0, 1.0, 1.0], dtype=jnp.float64)
+            obs_hi = jnp.array([10.0, 0.5, 0.5, jnp.inf, 2.0, 3.0], dtype=jnp.float64)
+            lb, ub = interval_censored_coverage_bounds(pred_lo, pred_hi, obs_lo, obs_hi)
+            assert lb.dtype == jnp.float64
+            assert ub.dtype == jnp.float64
+            assert float(lb) == pytest.approx(2.0 / 6.0, abs=1e-12)
+            assert float(ub) == pytest.approx(4.0 / 6.0, abs=1e-12)
+
+        # Regression check on the exact + left-censored two-row case.
+        lb2, ub2 = interval_censored_coverage_bounds(
+            jnp.array([0.0, 0.2], dtype=jnp.float32),
+            jnp.array([1.0, 0.3], dtype=jnp.float32),
+            jnp.array([10.0, -jnp.inf], dtype=jnp.float32),
+            jnp.array([10.0, 0.5], dtype=jnp.float32),
+        )
+        assert float(lb2) == pytest.approx(0.0, abs=1e-7)
+        assert float(ub2) == pytest.approx(0.5, abs=1e-7)
+
+    def test_reduces_to_picp_on_exact_and_to_right_censored_bounds_on_one_sided(self) -> None:
+        pred_lo = jnp.array([2.0, 5.0, 5.0, 1.0], dtype=jnp.float32)
+        pred_hi = jnp.array([6.0, 8.0, 9.0, 3.0], dtype=jnp.float32)
+        obs_exact = jnp.array([3.0, 4.0, 7.0, 2.0], dtype=jnp.float32)
+        lb_e, ub_e = interval_censored_coverage_bounds(pred_lo, pred_hi, obs_exact, obs_exact)
+        expected_picp = picp(pred_lo, pred_hi, obs_exact)
+        assert bool(lb_e == ub_e)
+        assert float(lb_e) == pytest.approx(float(expected_picp), abs=1e-7)
+
+        # One-sided [L, +inf) with right-censored [T_obs, +inf) when delta==0 matches
+        # censored_coverage_bounds identically.
+        obs_time = jnp.array([3.0, 4.0, 3.0, 2.0], dtype=jnp.float32)
+        events = jnp.array([0, 1, 0, 1], dtype=jnp.int32)
+        obs_hi = jnp.where(events == 1, obs_time, jnp.inf)
+        lb_rc, ub_rc = censored_coverage_bounds(pred_lo, obs_time, events)
+        lb_gen, ub_gen = interval_censored_coverage_bounds(
+            pred_lo, jnp.full_like(pred_lo, jnp.inf), obs_time, obs_hi
+        )
+        assert float(lb_gen) == pytest.approx(float(lb_rc), abs=1e-7)
+        assert float(ub_gen) == pytest.approx(float(ub_rc), abs=1e-7)
+
+    def test_monte_carlo_containment_and_mask_and_invalid_inputs(self) -> None:
+        rng = np.random.default_rng(13)
+        for _ in range(40):
+            y_true = rng.normal(loc=0.0, scale=2.0, size=64).astype(np.float32)
+            pred_lo = y_true + rng.normal(loc=-1.0, scale=0.8, size=64).astype(np.float32)
+            pred_hi = pred_lo + rng.uniform(0.5, 3.0, size=64).astype(np.float32)
+            mode = rng.integers(0, 4, size=64)  # 0=exact, 1=left, 2=right, 3=interval
+            obs_lo = np.where(
+                mode == 1,
+                -np.inf,
+                np.where(mode == 3, y_true - rng.uniform(0.1, 1.0, size=64), y_true),
+            ).astype(np.float32)
+            obs_hi = np.where(
+                mode == 2,
+                np.inf,
+                np.where(mode == 3, y_true + rng.uniform(0.1, 1.0, size=64), y_true),
+            ).astype(np.float32)
+            # For left-censored rows, upper bound is >= y_true; for right-censored, lower <= y_true.
+            obs_hi = np.where(mode == 1, y_true + rng.uniform(0.0, 1.0, size=64), obs_hi).astype(
+                np.float32
+            )
+            obs_lo = np.where(mode == 2, y_true - rng.uniform(0.0, 1.0, size=64), obs_lo).astype(
+                np.float32
+            )
+            true_cov = float(np.mean((pred_lo <= y_true) & (y_true <= pred_hi)))
+            lb, ub = interval_censored_coverage_bounds(pred_lo, pred_hi, obs_lo, obs_hi)
+            assert bool(lb <= ub)
+            assert float(lb) <= true_cov + 1e-7
+            assert true_cov <= float(ub) + 1e-7
+
+        # Mask ignores masked-out rows (even if they hold NaN or inverted bounds).
+        pred_lo = jnp.array([0.0, 5.0, jnp.nan], dtype=jnp.float32)
+        pred_hi = jnp.array([2.0, 1.0, jnp.nan], dtype=jnp.float32)
+        obs_lo = jnp.array([1.0, 0.0, jnp.nan], dtype=jnp.float32)
+        obs_hi = jnp.array([1.0, 0.0, jnp.nan], dtype=jnp.float32)
+        mask = jnp.array([True, False, False])
+        lb_m, ub_m = interval_censored_coverage_bounds(pred_lo, pred_hi, obs_lo, obs_hi, mask=mask)
+        assert float(lb_m) == pytest.approx(1.0, abs=1e-7)
+        assert float(ub_m) == pytest.approx(1.0, abs=1e-7)
+
+        # Invalid cases return (NaN, NaN): empty, all-masked, NaN, inverted pred/obs bounds.
+        empty = jnp.zeros(0, dtype=jnp.float32)
+        for call in (
+            lambda: interval_censored_coverage_bounds(empty, empty, empty, empty),
+            lambda: interval_censored_coverage_bounds(
+                jnp.ones(2), jnp.ones(2), jnp.ones(2), jnp.ones(2), mask=jnp.zeros(2, dtype=bool)
+            ),
+            lambda: interval_censored_coverage_bounds(
+                jnp.array([jnp.nan]), jnp.array([1.0]), jnp.array([0.0]), jnp.array([0.0])
+            ),
+            lambda: interval_censored_coverage_bounds(
+                jnp.array([2.0]), jnp.array([1.0]), jnp.array([0.0]), jnp.array([1.0])
+            ),
+            lambda: interval_censored_coverage_bounds(
+                jnp.array([0.0]), jnp.array([2.0]), jnp.array([3.0]), jnp.array([1.0])
+            ),
+        ):
+            lb_i, ub_i = call()
+            assert np.isnan(float(lb_i))
+            assert np.isnan(float(ub_i))
+
+        with pytest.raises(ValueError, match="Shape mismatch"):
+            interval_censored_coverage_bounds(jnp.ones(2), jnp.ones(3), jnp.ones(2), jnp.ones(2))
+        with pytest.raises(ValueError, match="Shape mismatch"):
+            interval_censored_coverage_bounds(
+                jnp.ones(2), jnp.ones(2), jnp.ones(2), jnp.ones(2), mask=jnp.ones(3, dtype=bool)
+            )
+
+        # JIT TraceCounter and vmap compatibility.
+        p_lo = jnp.array([0.0, 0.2, 0.5], dtype=jnp.float32)
+        p_hi = jnp.array([1.0, 0.8, 1.5], dtype=jnp.float32)
+        o_lo = jnp.array([0.5, -jnp.inf, 0.6], dtype=jnp.float32)
+        o_hi = jnp.array([0.5, 0.5, jnp.inf], dtype=jnp.float32)
+        counter = TraceCounter()
+        compiled = jax.jit(counter.wrap(interval_censored_coverage_bounds))
+        with counter.expect(new_traces=1):
+            compiled(p_lo, p_hi, o_lo, o_hi)
+        with counter.expect(new_traces=0):
+            compiled(p_lo + 0.1, p_hi + 0.1, o_lo, o_hi)
+
+        v_lo, v_hi = jax.vmap(interval_censored_coverage_bounds)(
+            jnp.stack([p_lo, p_lo]),
+            jnp.stack([p_hi, p_hi]),
+            jnp.stack([o_lo, o_lo]),
+            jnp.stack([o_hi, o_hi]),
+        )
+        assert v_lo.shape == (2,)
+        assert v_hi.shape == (2,)
 
 
 class TestReverseKaplanMeier:

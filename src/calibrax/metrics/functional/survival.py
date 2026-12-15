@@ -4,8 +4,8 @@ Pure functions for evaluating predictive rankings and one-sided lower prediction
 bounds when outcomes are right-, left-, or interval-censored (for example clinical
 time-to-event endpoints or assay detection-limit bounds such as ``IC50 > 10 uM``).
 
-Includes 4 functions: harrell_c_index, uno_c_index, reverse_kaplan_meier,
-censored_coverage_bounds.
+Includes 5 functions: harrell_c_index, uno_c_index, reverse_kaplan_meier,
+censored_coverage_bounds, interval_censored_coverage_bounds.
 """
 
 from __future__ import annotations
@@ -374,4 +374,92 @@ def censored_coverage_bounds(
     valid = valid_ev & (~jnp.any(jnp.isnan(lo) | jnp.isnan(obs)))
     lower_bound = jnp.mean((lo <= obs).astype(out_dtype))
     upper_bound = jnp.mean(((lo <= obs) | (~ev)).astype(out_dtype))
+    return jnp.where(valid, lower_bound, nan_val), jnp.where(valid, upper_bound, nan_val)
+
+
+def interval_censored_coverage_bounds(
+    pred_lower: ArrayLike,
+    pred_upper: ArrayLike,
+    obs_lower: ArrayLike,
+    obs_upper: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Sharp observable coverage bounds for two-sided predictions under general censoring.
+
+    For prediction intervals ``[pred_lower, pred_upper]`` (allowing ``-inf`` or ``+inf``
+    for one-sided intervals) and latent targets ``Y`` known only to satisfy
+    ``obs_lower <= Y <= obs_upper`` (exact when ``obs_lower == obs_upper``, left-censored
+    when ``obs_lower == -inf``, right-censored when ``obs_upper == +inf``, or
+    interval-censored when finite ``obs_lower < obs_upper``), latent coverage
+    ``P(pred_lower <= Y <= pred_upper)`` is sharply bracketed by the partial-identification
+    bounds (Manski 1990):
+
+    - ``lower_bound = P_hat(pred_lower <= obs_lower and obs_upper <= pred_upper)``
+      (guaranteed covered for every ``Y`` in ``[obs_lower, obs_upper]``).
+    - ``upper_bound = P_hat(pred_lower <= obs_upper and obs_lower <= pred_upper)``
+      (non-empty intersection ``[pred_lower, pred_upper] cap [obs_lower, obs_upper]``).
+
+    When all unmasked observations are exact (``obs_lower == obs_upper``), both bounds
+    reduce identically to :func:`picp`. When predictions are one-sided ``[L, +inf)`` and
+    observations are right-censored ``[T_obs, +inf)`` vs. exact ``[T_obs, T_obs]``, both
+    bounds reduce identically to :func:`censored_coverage_bounds`.
+
+    Args:
+        pred_lower: Lower prediction bounds (may contain ``-inf``).
+        pred_upper: Upper prediction bounds (may contain ``+inf``).
+        obs_lower: Observed lower bounds (``-inf`` for left-censored observations).
+        obs_upper: Observed upper bounds (``+inf`` for right-censored observations).
+        mask: Optional boolean inclusion mask matching input shape.
+
+    Returns:
+        Tuple ``(lower_bound, upper_bound)`` of scalar JAX arrays in ``[0, 1]`` satisfying
+        ``lower_bound <= upper_bound``, or ``(NaN, NaN)`` when empty, all-masked, containing
+        ``NaN`` in any included entry, or containing inverted bounds (``pred_lower > pred_upper``
+        or ``obs_lower > obs_upper``).
+
+    Raises:
+        ValueError: If input shapes do not match.
+    """
+    p_lo_raw = jnp.asarray(pred_lower)
+    p_hi_raw = jnp.asarray(pred_upper)
+    o_lo_raw = jnp.asarray(obs_lower)
+    o_hi_raw = jnp.asarray(obs_upper)
+    if not (p_lo_raw.shape == p_hi_raw.shape == o_lo_raw.shape == o_hi_raw.shape):
+        raise ValueError(
+            f"Shape mismatch: pred_lower={p_lo_raw.shape}, pred_upper={p_hi_raw.shape}, "
+            f"obs_lower={o_lo_raw.shape}, obs_upper={o_hi_raw.shape}"
+        )
+    out_dtype = jnp.result_type(
+        p_lo_raw.dtype, p_hi_raw.dtype, o_lo_raw.dtype, o_hi_raw.dtype, jnp.float32
+    )
+    p_lo = p_lo_raw.astype(out_dtype).ravel()
+    p_hi = p_hi_raw.astype(out_dtype).ravel()
+    o_lo = o_lo_raw.astype(out_dtype).ravel()
+    o_hi = o_hi_raw.astype(out_dtype).ravel()
+
+    nan_val = jnp.array(jnp.nan, dtype=out_dtype)
+    if p_lo.size == 0:
+        return nan_val, nan_val
+
+    if mask is None:
+        keep = jnp.ones(p_lo.shape, dtype=bool)
+    else:
+        mask_arr = jnp.asarray(mask, dtype=bool)
+        if mask_arr.shape != p_lo_raw.shape:
+            raise ValueError(f"Shape mismatch: mask={mask_arr.shape}, pred_lower={p_lo_raw.shape}")
+        keep = mask_arr.ravel()
+
+    has_nan = jnp.any(
+        keep & (jnp.isnan(p_lo) | jnp.isnan(p_hi) | jnp.isnan(o_lo) | jnp.isnan(o_hi))
+    )
+    inverted = jnp.any(keep & ((p_lo > p_hi) | (o_lo > o_hi)))
+    count = jnp.sum(keep.astype(out_dtype))
+    valid = (~has_nan) & (~inverted) & (count > 0.0)
+    safe_count = jnp.where(valid, count, jnp.asarray(1.0, dtype=out_dtype))
+
+    guaranteed = keep & (p_lo <= o_lo) & (o_hi <= p_hi)
+    possible = keep & (p_lo <= o_hi) & (o_lo <= p_hi)
+    lower_bound = jnp.sum(guaranteed.astype(out_dtype)) / safe_count
+    upper_bound = jnp.sum(possible.astype(out_dtype)) / safe_count
     return jnp.where(valid, lower_bound, nan_val), jnp.where(valid, upper_bound, nan_val)

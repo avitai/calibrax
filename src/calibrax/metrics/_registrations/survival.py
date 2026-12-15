@@ -12,8 +12,9 @@ from calibrax.metrics.functional.survival import harrell_c_index, uno_c_index
 def register() -> None:
     """Register censored concordance metrics at import time.
 
-    Note: ``censored_coverage_bounds`` returns a ``(lower_bound, upper_bound)``
-    pair rather than a single scalar, so it is not registered in ``MetricRegistry``.
+    Note: ``censored_coverage_bounds`` and ``interval_censored_coverage_bounds``
+    return a ``(lower_bound, upper_bound)`` pair rather than a single scalar, so
+    they are not registered in ``MetricRegistry``.
     """
     registry = MetricRegistry()
     rank_concordance = MetricProperties(is_differentiable=False, is_jit_compatible=True)

@@ -7,6 +7,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.metrics.functional.survival`: `interval_censored_coverage_bounds` (re-exported
+  from `calibrax.metrics.functional`) computing sharp two-sided partial-identification
+  coverage bounds under exact, left-, right-, and interval-censored observations with
+  optional inclusion masks.
+
 ## [0.1.32] - 2026-12-14
 
 ### Added
