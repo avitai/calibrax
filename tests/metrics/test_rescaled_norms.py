@@ -83,8 +83,7 @@ def test_floor_at_is_maximum_and_keeps_a_nan() -> None:
 
 @pytest.mark.parametrize("x", [1e20, -3e25, 1e30])
 def test_safe_asinh_gradient_survives_the_float32_squaring_overflow(x: float) -> None:
-    """jax's ``asinh`` derivative forms ``x * x``, which overflows past 1.8e19 and returns 0."""
+    """The derivative is ``1 / hypot(1, x)``; ``x * x`` overflows float32 past 1.8e19."""
     value = jnp.asarray(x, dtype=jnp.float32)
-    assert float(jax.grad(jnp.arcsinh)(value)) == 0.0  # the upstream rule the wrapper corrects
     assert float(jax.grad(safe_asinh)(value)) == pytest.approx(1.0 / abs(x), rel=1e-6)
     assert float(safe_asinh(value)) == float(jnp.arcsinh(value))

@@ -28,6 +28,7 @@ from calibrax.core.models import (
     TrendPoint,
     TrendSeries,
 )
+from tests.factories import jax_scalar_as_float
 
 
 class TestMetricDirection:
@@ -688,10 +689,14 @@ class TestJAXScalarSerialization:
     def test_metric_with_jax_scalars(self) -> None:
         """Metric fields from JAX operations must serialize to JSON."""
         m = Metric(
-            value=jnp.float32(42.0),
-            lower=jnp.float32(40.0),
-            upper=jnp.float32(44.0),
-            samples=(jnp.float32(40.0), jnp.float32(42.0), jnp.float32(44.0)),
+            value=jax_scalar_as_float(42.0),
+            lower=jax_scalar_as_float(40.0),
+            upper=jax_scalar_as_float(44.0),
+            samples=(
+                jax_scalar_as_float(40.0),
+                jax_scalar_as_float(42.0),
+                jax_scalar_as_float(44.0),
+            ),
         )
         data = m.to_dict()
         json_str = json.dumps(data)
@@ -702,7 +707,7 @@ class TestJAXScalarSerialization:
 
     def test_metric_value_is_python_float_in_dict(self) -> None:
         """to_dict() must return Python float, not JAX scalar."""
-        m = Metric(value=jnp.float32(3.14))
+        m = Metric(value=jax_scalar_as_float(3.14))
         data = m.to_dict()
         assert type(data["value"]) is float
 
@@ -711,9 +716,9 @@ class TestJAXScalarSerialization:
         r = Regression(
             metric="throughput",
             point_name="CV-1",
-            baseline_value=jnp.float32(5000.0),
-            current_value=jnp.float32(4500.0),
-            delta_pct=jnp.float32(-10.0),
+            baseline_value=jax_scalar_as_float(5000.0),
+            current_value=jax_scalar_as_float(4500.0),
+            delta_pct=jax_scalar_as_float(-10.0),
             direction=MetricDirection.HIGHER,
         )
         data = r.to_dict()
@@ -724,10 +729,10 @@ class TestJAXScalarSerialization:
         """RankEntry with JAX value and rank must serialize."""
         entry = RankEntry(
             label="Model-A",
-            value=jnp.float32(95.0),
+            value=jax_scalar_as_float(95.0),
             rank=int(jnp.int32(1)),
             is_best=True,
-            delta_from_best=jnp.float32(0.0),
+            delta_from_best=jax_scalar_as_float(0.0),
         )
         data = entry.to_dict()
         json_str = json.dumps(data)
@@ -736,9 +741,9 @@ class TestJAXScalarSerialization:
     def test_significance_result_with_jax_scalars(self) -> None:
         """SignificanceResult with JAX p_value, statistic, effect_size."""
         sr = SignificanceResult(
-            p_value=jnp.float32(0.03),
-            statistic=jnp.float32(2.5),
-            effect_size=jnp.float32(0.8),
+            p_value=jax_scalar_as_float(0.03),
+            statistic=jax_scalar_as_float(2.5),
+            effect_size=jax_scalar_as_float(0.8),
             significant=True,
             method="wilcoxon",
         )
@@ -751,9 +756,9 @@ class TestJAXScalarSerialization:
     def test_scaling_law_with_jax_scalars(self) -> None:
         """ScalingLaw with JAX coefficient, exponent, r_squared."""
         sl = ScalingLaw(
-            coefficient=jnp.float32(1.5),
-            exponent=jnp.float32(0.9),
-            r_squared=jnp.float32(0.98),
+            coefficient=jax_scalar_as_float(1.5),
+            exponent=jax_scalar_as_float(0.9),
+            r_squared=jax_scalar_as_float(0.98),
             complexity="O(n)",
         )
         data = sl.to_dict()
@@ -765,9 +770,9 @@ class TestJAXScalarSerialization:
         tp = TrendPoint(
             run_id="abc",
             timestamp=datetime(2026, 2, 10),
-            value=jnp.float32(5000.0),
-            lower=jnp.float32(4800.0),
-            upper=jnp.float32(5200.0),
+            value=jax_scalar_as_float(5000.0),
+            lower=jax_scalar_as_float(4800.0),
+            upper=jax_scalar_as_float(5200.0),
         )
         data = tp.to_dict()
         json_str = json.dumps(data)
@@ -778,7 +783,7 @@ class TestJAXScalarSerialization:
         p = Point(
             name="test",
             scenario="s1",
-            metrics={"acc": Metric(value=jnp.float32(0.95))},
+            metrics={"acc": Metric(value=jax_scalar_as_float(0.95))},
         )
         data = p.to_dict()
         json_str = json.dumps(data)
@@ -787,10 +792,14 @@ class TestJAXScalarSerialization:
     def test_full_round_trip_with_jax_scalars(self) -> None:
         """Full serde round-trip with JAX scalars throughout."""
         m = Metric(
-            value=jnp.float32(42.0),
-            lower=jnp.float32(40.0),
-            upper=jnp.float32(44.0),
-            samples=(jnp.float32(40.0), jnp.float32(42.0), jnp.float32(44.0)),
+            value=jax_scalar_as_float(42.0),
+            lower=jax_scalar_as_float(40.0),
+            upper=jax_scalar_as_float(44.0),
+            samples=(
+                jax_scalar_as_float(40.0),
+                jax_scalar_as_float(42.0),
+                jax_scalar_as_float(44.0),
+            ),
         )
         data = m.to_dict()
         json_str = json.dumps(data)
