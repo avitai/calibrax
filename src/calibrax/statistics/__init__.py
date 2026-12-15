@@ -31,6 +31,7 @@ from calibrax.statistics.ranks import (
     decimal_fraction,
     discrete_bh_count_thresholds,
     farey_floor_rational,
+    midranks,
     minimum_conformal_calibration_size,
     screening_cutoff_count,
 )
@@ -111,6 +112,7 @@ __all__ = [
     "hedged_betting_cs",
     "holm_bonferroni_adjust",
     "mann_whitney_u",
+    "midranks",
     "minimum_conformal_calibration_size",
     "minimum_detectable_effect",
     "nadeau_bengio_t_test",

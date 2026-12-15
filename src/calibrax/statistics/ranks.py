@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
+from functools import partial
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 from jax.typing import ArrayLike
 
 from calibrax.core._validation import validate_scalar_numeric
@@ -361,3 +364,130 @@ def discrete_bh_count_thresholds(  # noqa: DOC503
     k_u32 = jnp.arange(1, m_int + 1, dtype=jnp.uint32) * safe_denom
     out = _u32_mul_floor_div(k_u32, beta.numerator, beta.denominator, max_k=max_k)
     return jnp.where(denom_arr > 0, out, 0)
+
+
+type NanPolicy = Literal["propagate", "omit"]
+_VALID_NAN_POLICIES: frozenset[str] = frozenset({"propagate", "omit"})
+
+
+@partial(jax.jit, static_argnames=("nan_policy", "has_mask"))
+def _midranks_kernel(
+    values: jax.Array,
+    weights: jax.Array,
+    included: jax.Array | None,
+    *,
+    nan_policy: NanPolicy,
+    has_mask: bool,
+) -> jax.Array:
+    """Weighted average mid-ranks (R Hmisc ``wtd.rank`` / ``scipy.stats.rankdata``)."""
+    size = values.size
+    out_dtype = jnp.result_type(values.dtype, weights.dtype, jnp.float32)
+    if size == 0:
+        return jnp.empty((0,), dtype=out_dtype)
+
+    zero = jnp.zeros((), dtype=out_dtype)
+    if not has_mask and nan_policy == "propagate":
+        safe_values = values.astype(out_dtype)
+        effective_weights = weights.astype(out_dtype)
+        effective_included = None
+    else:
+        base_included = (
+            jnp.ones((size,), dtype=bool) if included is None else jnp.asarray(included, dtype=bool)
+        )
+        effective_included = (
+            base_included & ~jnp.isnan(values) if nan_policy == "omit" else base_included
+        )
+        effective_weights = jnp.where(effective_included, weights.astype(out_dtype), zero)
+        # Substitute excluded/omitted slots with 0.0 before sorting so excluded NaNs
+        # never enter lax.sort_key_val. Because their weight is 0.0, they contribute
+        # zero cumulative weight and leave every included value's rank unchanged
+        # (including genuine 0.0, -inf, and +inf entries).
+        safe_values = jnp.where(effective_included, values.astype(out_dtype), zero)
+
+    ordered, sorter = lax.sort_key_val(safe_values, jnp.arange(size))
+    inverse = jnp.empty_like(sorter).at[sorter].set(jnp.arange(size, dtype=sorter.dtype))
+    obs = jnp.concatenate([jnp.array([True]), ordered[1:] != ordered[:-1]])
+    dense = obs.cumsum()[inverse]
+    boundaries = jnp.nonzero(obs, size=size + 1, fill_value=size)[0]
+    cumulative = jnp.concatenate(
+        [jnp.zeros(1, dtype=out_dtype), jnp.cumsum(effective_weights[sorter])]
+    )
+    count = cumulative[boundaries]
+    ranks = 0.5 * (count[dense] + count[dense - 1] + 1.0)
+
+    if nan_policy == "propagate":
+        has_nan = (
+            jnp.any(jnp.isnan(values))
+            if effective_included is None
+            else jnp.any(effective_included & jnp.isnan(values))
+        )
+        ranks = lax.cond(has_nan, lambda r: jnp.full_like(r, jnp.nan), lambda r: r, ranks)
+    if effective_included is None:
+        return ranks
+    return jnp.where(effective_included, ranks, jnp.nan)
+
+
+def midranks(
+    values: ArrayLike,
+    *,
+    mask: ArrayLike | None = None,
+    weights: ArrayLike | None = None,
+    nan_policy: NanPolicy = "propagate",
+) -> jax.Array:
+    """Compute 1-based tie-invariant average mid-ranks (unweighted or frequency-weighted).
+
+    Implements the weighted mid-rank estimator of R's ``Hmisc::wtd.rank``
+    (``cumsum(w) - 0.5 * (w - 1)`` per distinct value), which reduces exactly to
+    ``scipy.stats.rankdata(..., method="average")`` for unit weights while remaining
+    static-shape and compatible with ``jax.jit``, ``jax.vmap``, and reverse-mode
+    differentiation with respect to ``weights``.
+
+    Following IEEE-754 order statistics and SciPy's ``nan_policy`` contract,
+    ``-inf`` and ``+inf`` are ordered extended-real values (ranked at the extremes)
+    and are never treated as ``NaN``; callers wishing to exclude non-finite entries
+    explicitly can pass ``mask=jnp.isfinite(values)``.
+
+    Args:
+        values: Input array of any shape; ranked over all elements and returned
+            with the original shape.
+        mask: Optional boolean inclusion mask broadcastable to ``values``. Excluded
+            elements contribute zero weight and receive ``NaN`` in the output.
+        weights: Optional non-negative frequency weights broadcastable to ``values``.
+            Defaults to unit weight ``1.0`` per element.
+        nan_policy: Handling of ``NaN`` values among included elements:
+            ``"propagate"`` (default) returns all ``NaN`` if any included element is
+            ``NaN``; ``"omit"`` excludes ``NaN`` elements from ranking and places
+            ``NaN`` at their positions without perturbing non-``NaN`` ranks.
+
+    Returns:
+        Floating-point JAX array of the same shape as ``values`` holding 1-based
+        average mid-ranks (and ``NaN`` at excluded or omitted positions).
+
+    Raises:
+        ValueError: If ``nan_policy`` is not ``"propagate"`` or ``"omit"``.
+    """
+    if nan_policy not in _VALID_NAN_POLICIES:
+        raise ValueError(f"nan_policy must be 'propagate' or 'omit', got {nan_policy!r}")
+    arr = jnp.asarray(values)
+    flat_values = arr.ravel()
+    w_dtype = jnp.result_type(
+        arr.dtype,
+        jnp.float32 if weights is None else jnp.asarray(weights).dtype,
+        jnp.float32,
+    )
+    flat_weights = (
+        jnp.ones(flat_values.shape, dtype=w_dtype)
+        if weights is None
+        else jnp.broadcast_to(jnp.asarray(weights, dtype=w_dtype), arr.shape).ravel()
+    )
+    flat_mask = (
+        None if mask is None else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), arr.shape).ravel()
+    )
+    ranks = _midranks_kernel(
+        flat_values,
+        flat_weights,
+        flat_mask,
+        nan_policy=nan_policy,
+        has_mask=flat_mask is not None,
+    )
+    return ranks.reshape(arr.shape)
