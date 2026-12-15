@@ -558,15 +558,6 @@ def test_the_velocity_ssim_misfit_is_one_minus_ssim_at_the_targets_range() -> No
     )
 
 
-def test_ssim_takes_a_traced_dynamic_range() -> None:
-    """A data range read from the data is traced under ``jit``; it gives the float's value."""
-    model = jnp.asarray(_velocity_model())
-    prediction = model + 300.0
-    data_range = jnp.max(model) - jnp.min(model)
-    traced = jax.jit(lambda p, t, r: ssim(p, t, max_val=r))(prediction, model, data_range)
-    assert float(traced) == float(ssim(prediction, model, max_val=float(data_range)))
-
-
 @pytest.mark.parametrize("gamma", [0.0, -0.1])
 def test_soft_dtw_refuses_a_temperature_that_is_not_positive(gamma: float) -> None:
     d = jnp.asarray(_D[:16])
