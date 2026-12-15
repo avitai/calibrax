@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from jax import lax
 from jax.scipy.stats import rankdata
 from jax.typing import ArrayLike
 
@@ -33,6 +32,7 @@ from calibrax.metrics._utils import (
     substitute_excluded,
     weighted_mean,
 )
+from calibrax.statistics.ranks import midranks
 
 
 def pearson_correlation(
@@ -138,49 +138,6 @@ def _weighted_pearson(a: jax.Array, b: jax.Array, w: jax.Array) -> jax.Array:
     return nan_when_empty(cov / (std_a * std_b + _EPSILON), w)
 
 
-@jax.jit
-def _frequency_ranks(values: jax.Array, weights: jax.Array) -> jax.Array:
-    """Weighted midranks: ``jax.scipy.stats.rankdata``'s average ranks, weights for counts.
-
-    ``rankdata`` sorts, marks where each run of equal values starts, finds the runs'
-    boundaries with ``nonzero`` and averages each run's first and last position,
-    ``.5 * (count[dense] + count[dense - 1] + 1)``, where ``count`` holds positions -- the
-    number of elements before each boundary. With frequency weights the number of elements
-    becomes the weight of elements, so ``count`` holds cumulative weights and the average is
-    R Hmisc's ``wtd.rank``, ``cumsum(freqs) - .5*(freqs-1)`` per distinct value. For integer
-    weights a rank is the midrank of the sample with each element repeated that many times,
-    and with unit weights it is ``rankdata``'s. Each step below is ``rankdata``'s own, and so
-    is the ``jax.jit`` around them; its private ``invert_permutation`` helper is the one
-    ``.at[].set`` expression written inline.
-
-    The ``jit`` is what makes the ``lax.cond`` cheap: an eager ``cond`` traces its branches on
-    every call. Measured at 10,000 elements, without it a masked eager call took 49.4 ms on an
-    RTX 4090 and 35.4 ms on CPU; with it, 1.5 ms and 4.1 ms. It also made the compiled
-    weighted path at 1,000,000 elements 1.8x faster on CPU, 209.7 against 374.9 ms, with the
-    same fusion count either way.
-
-    Args:
-        values: Values to rank, flat.
-        weights: Their non-negative weights, flat.
-
-    Returns:
-        Each element's weighted midrank, or ``NaN`` everywhere if a value is ``NaN``, as
-        ``rankdata`` returns.
-    """
-    size = values.size
-    ordered, sorter = lax.sort_key_val(values, jnp.arange(size))
-    inverse = jnp.empty_like(sorter).at[sorter].set(jnp.arange(size, dtype=sorter.dtype))
-    obs = jnp.concatenate([jnp.array([True]), ordered[1:] != ordered[:-1]])
-    dense = obs.cumsum()[inverse]
-    boundaries = jnp.nonzero(obs, size=size + 1, fill_value=size)[0]
-    cumulative = jnp.concatenate([jnp.zeros(1, dtype=weights.dtype), jnp.cumsum(weights[sorter])])
-    count = cumulative[boundaries]
-    ranks = 0.5 * (count[dense] + count[dense - 1] + 1.0)
-    return lax.cond(
-        jnp.any(jnp.isnan(values)), lambda r: jnp.full_like(r, jnp.nan), lambda r: r, ranks
-    )
-
-
 def spearman_rank_correlation(
     a: ArrayLike,
     b: ArrayLike,
@@ -255,7 +212,7 @@ def spearman_rank_correlation(
     given = None if weights is None else w
     a_arr = substitute_excluded(a_arr, flat_mask, given)
     b_arr = substitute_excluded(b_arr, flat_mask, given)
-    return _weighted_pearson(_frequency_ranks(a_arr, w), _frequency_ranks(b_arr, w), w)
+    return _weighted_pearson(midranks(a_arr, weights=w), midranks(b_arr, weights=w), w)
 
 
 def kendall_tau(

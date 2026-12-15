@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.statistics.ranks`: `midranks` (re-exported from `calibrax.statistics`) providing
+  a single JAX-native, `jit`/`vmap`-compatible implementation of 1-based tie-invariant
+  average mid-ranks (matching `scipy.stats.rankdata(..., method="average")` for unit weights
+  and R's `Hmisc::wtd.rank` for frequency weights) with explicit `mask`, `weights`, and
+  `nan_policy` (`"propagate"` or `"omit"`), shared directly by
+  `calibrax.metrics.functional.statistical.spearman_rank_correlation`.
+
 ## [0.1.33] - 2026-12-14
 
 ### Added

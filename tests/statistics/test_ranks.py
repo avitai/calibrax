@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.stats import rankdata as scipy_rankdata
 
 from calibrax.statistics import (
     conformal_plus_ranks,
@@ -16,6 +17,7 @@ from calibrax.statistics import (
     decimal_fraction,
     discrete_bh_count_thresholds,
     farey_floor_rational,
+    midranks,
     minimum_conformal_calibration_size,
     screening_cutoff_count,
 )
@@ -218,3 +220,87 @@ class TestDecimalRankAndCutoffHelpers:
         )
         np.testing.assert_array_equal(np.asarray(fallback_out), fallback_ref)
         assert discrete_bh_count_thresholds(10, 10, q=1e-20).tolist() == [0] * 10
+
+
+class TestMidranks:
+    """Tests for calibrax.statistics.ranks.midranks against SciPy and R Hmisc::wtd.rank."""
+
+    def test_matches_scipy_rankdata_across_ties_infinities_and_nan_policies(self) -> None:
+        cases = [
+            np.array([3.0, 1.0, 2.0, 2.0], dtype=np.float32),
+            np.array([5.0, 5.0, 5.0, 5.0], dtype=np.float32),
+            np.array([np.inf, 2.0, -np.inf, 2.0, 5.0], dtype=np.float32),
+            np.array([np.inf, np.inf, -np.inf, -np.inf, 0.0], dtype=np.float32),
+            np.array([0.0, np.nan, 2.0, 0.0, np.inf], dtype=np.float32),
+            np.array([np.nan, 42.0, np.nan], dtype=np.float32),
+            np.array([np.nan, np.nan, np.nan], dtype=np.float32),
+            np.array([7.0], dtype=np.float32),
+            np.array([], dtype=np.float32),
+        ]
+        for policy in ("propagate", "omit"):
+            for arr in cases:
+                expected = scipy_rankdata(arr, method="average", nan_policy=policy)
+                actual = np.asarray(midranks(jnp.asarray(arr), nan_policy=policy))
+                np.testing.assert_allclose(actual, expected, rtol=0.0, atol=0.0, equal_nan=True)
+
+    def test_mask_and_weights_match_subset_and_physical_replication(self) -> None:
+        vals = jnp.array([0.0, jnp.inf, jnp.nan, 2.0, 0.0, -jnp.inf], dtype=jnp.float32)
+        finite_mask = jnp.isfinite(vals)
+        ranked = np.asarray(midranks(vals, mask=finite_mask))
+        # Only finite values [0.0, 2.0, 0.0] are ranked: 0.0 ties at 1.5, 2.0 at 3.0.
+        np.testing.assert_allclose(
+            ranked,
+            np.array([1.5, np.nan, np.nan, 3.0, 1.5, np.nan], dtype=np.float32),
+            rtol=0.0,
+            atol=0.0,
+            equal_nan=True,
+        )
+
+        # Frequency weights match physical replication (R Hmisc::wtd.rank).
+        w_vals = np.array([10.0, 20.0, 20.0, 30.0], dtype=np.float32)
+        counts = np.array([2, 3, 1, 2], dtype=np.int32)
+        replicated = np.repeat(w_vals, counts)
+        rep_ranks = scipy_rankdata(replicated, method="average")
+        offsets = np.concatenate([[0], np.cumsum(counts)[:-1]])
+        expected_w = rep_ranks[offsets]
+        actual_w = np.asarray(midranks(jnp.asarray(w_vals), weights=jnp.asarray(counts)))
+        np.testing.assert_allclose(actual_w, expected_w, rtol=0.0, atol=0.0)
+
+    def test_jit_vmap_shape_preservation_weight_grad_and_validation(self) -> None:
+        batch = jnp.array(
+            [
+                [1.0, jnp.nan, 3.0, 1.0],
+                [jnp.nan, jnp.nan, 5.0, jnp.nan],
+                [jnp.inf, 2.0, -jnp.inf, 2.0],
+            ],
+            dtype=jnp.float32,
+        )
+        vmapped = jax.jit(jax.vmap(lambda row: midranks(row, nan_policy="omit")))(batch)
+        expected = np.array(
+            [
+                [1.5, np.nan, 3.0, 1.5],
+                [np.nan, np.nan, 1.0, np.nan],
+                [4.0, 2.5, 1.0, 2.5],
+            ],
+            dtype=np.float32,
+        )
+        np.testing.assert_allclose(
+            np.asarray(vmapped), expected, rtol=0.0, atol=0.0, equal_nan=True
+        )
+
+        # 2-D input shape is preserved.
+        mat = jnp.array([[3.0, 1.0], [2.0, 1.0]], dtype=jnp.float32)
+        mat_ranks = midranks(mat)
+        assert mat_ranks.shape == (2, 2)
+        np.testing.assert_allclose(
+            np.asarray(mat_ranks), np.array([[4.0, 1.5], [3.0, 1.5]], dtype=np.float32)
+        )
+
+        # Reverse-mode differentiation with respect to weights stays finite (including zero weight).
+        vals = jnp.array([1.0, 2.0, 2.0, 3.0], dtype=jnp.float32)
+        w = jnp.array([1.0, 0.0, 2.0, 1.0], dtype=jnp.float32)
+        grad_w = jax.grad(lambda weights: jnp.sum(midranks(vals, weights=weights)))(w)
+        assert bool(jnp.all(jnp.isfinite(grad_w)))
+
+        with pytest.raises(ValueError, match="nan_policy"):
+            midranks(vals, nan_policy="invalid")  # type: ignore[arg-type]
