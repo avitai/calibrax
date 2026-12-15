@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-14
+
 ### Added
 
 - `calibrax.metrics.functional.survival`: `interval_censored_coverage_bounds` (re-exported
