@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 from substrax.math import (
     floor_at,
     pow2_divisor,
@@ -57,7 +57,7 @@ def _shape_mismatch_message(predictions: jax.Array, targets: jax.Array) -> str:
 
 
 def _prepare_arrays(
-    predictions: ArrayLike, targets: ArrayLike, *, dtype: jnp.dtype | None = None
+    predictions: ArrayLike, targets: ArrayLike, *, dtype: DTypeLike | None = None
 ) -> tuple[jax.Array, jax.Array]:
     """Convert predictions and targets to JAX arrays, then refuse different shapes.
 
@@ -335,7 +335,7 @@ def sample_weights(
     weights: ArrayLike | None,
     shape: tuple[int, ...],
     *,
-    dtype: jnp.dtype | None = None,
+    dtype: DTypeLike | None = None,
 ) -> jax.Array:
     """Fold a mask and per-element weights into the single weight vector both mean.
 
