@@ -107,22 +107,31 @@ def _ssim_single_channel(
 
     kernel = _gaussian_kernel_2d(filter_size, filter_sigma)
 
-    mu_a = _conv2d(a, kernel)
-    mu_b = _conv2d(b, kernel)
+    # ``E[x^2] - E[x]^2`` cancels when the mean is large compared with the spread. A variance does
+    # not depend on the origin, so each image is measured from its own mean first: the shifted data
+    # of Chan, Golub and LeVeque (The American Statistician 37(3), 1983). What is left is a rounding
+    # error of order ``eps * (range / max_val)^2 / k2^2`` in the contrast-structure term, small when
+    # ``max_val`` covers the image's range.
+    origin_a = lax.stop_gradient(jnp.mean(a))
+    origin_b = lax.stop_gradient(jnp.mean(b))
+    a = a - origin_a
+    b = b - origin_b
 
-    mu_a_sq = mu_a**2
-    mu_b_sq = mu_b**2
-    mu_ab = mu_a * mu_b
+    shifted_mu_a = _conv2d(a, kernel)
+    shifted_mu_b = _conv2d(b, kernel)
+    sigma_a_sq = _conv2d(a**2, kernel) - shifted_mu_a**2
+    sigma_b_sq = _conv2d(b**2, kernel) - shifted_mu_b**2
+    sigma_ab = _conv2d(a * b, kernel) - shifted_mu_a * shifted_mu_b
 
-    sigma_a_sq = _conv2d(a**2, kernel) - mu_a_sq
-    sigma_b_sq = _conv2d(b**2, kernel) - mu_b_sq
-    sigma_ab = _conv2d(a * b, kernel) - mu_ab
+    # The luminance term compares the means themselves.
+    mu_a = origin_a + shifted_mu_a
+    mu_b = origin_b + shifted_mu_b
 
     # Clamp variances to avoid negative values from numerical errors
     sigma_a_sq = jnp.maximum(sigma_a_sq, 0.0)
     sigma_b_sq = jnp.maximum(sigma_b_sq, 0.0)
 
-    luminance = (2 * mu_ab + c1) / (mu_a_sq + mu_b_sq + c1)
+    luminance = (2 * mu_a * mu_b + c1) / (mu_a**2 + mu_b**2 + c1)
     contrast_structure = (2 * sigma_ab + c2) / (sigma_a_sq + sigma_b_sq + c2)
 
     ssim_map = luminance * contrast_structure
@@ -191,7 +200,7 @@ def ssim(
         k2: Contrast stability constant.
 
     Returns:
-        SSIM value in [0, 1]. 1.0 = identical images.
+        SSIM value in [-1, 1]. 1.0 = identical images.
 
     Examples:
         >>> import jax.numpy as jnp

@@ -1,6 +1,6 @@
 # Image Quality and Text Evaluation Metrics
 
-> Ran in 4.5 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.27, calibrax 0.1.17), from [`examples/metrics/image_quality.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/image_quality.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/image_quality.ipynb)). Run it from the repository root:
+> Ran in 6.4 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.45, calibrax 0.1.33), from [`examples/metrics/image_quality.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/image_quality.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/image_quality.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -330,10 +330,10 @@ if __name__ == "__main__":
 
     === Image Quality Metrics (32x32, range [0, 1]) ===
       Original vs itself       PSNR   80.00 dB  SSIM 1.000000
-      Original vs sigma 0.02   PSNR   33.99 dB  SSIM 0.884452
+      Original vs sigma 0.02   PSNR   33.99 dB  SSIM 0.884451
       Original vs sigma 0.15   PSNR   17.76 dB  SSIM 0.167855
     === Multi-Scale and RGB SSIM ===
-      MS-SSIM (sigma=0.05)           0.536963
+      MS-SSIM (sigma=0.05)           0.536964
       SSIM (RGB)                     0.985285
       PSNR (RGB), dB                 26.297428
     === Vendi Score (Diversity) ===
@@ -378,4 +378,4 @@ if __name__ == "__main__":
 - [Image API reference](../../api-reference/metrics/image.md): every image metric's signature
 - [Text API reference](../../api-reference/metrics/text.md): every text metric's signature
 
-<!-- substrax-notebooks: {"page": {"body": "9a1d43fda022e44e16abc94574e3a1d643c8d5ca6d741277af9a5ade678b30af", "figures": {}, "record": "b561e7b4ab43c434d74c13a800ea0c71b3ae4dc230418b7d5696349f7f3e5410"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], ["text"]], "seconds": 4.5, "sha256": "009eb3d7eeda5e01eb6e6a03e1778fd335a80c9f15084574ebdf7b521496f891", "source": "examples/metrics/image_quality.py", "versions": {"calibrax": "0.1.17", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.27"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "87bf2734059372731bca9fa896335927c4569feb44b9fa40ffafae76f0699fbe", "figures": {}, "record": "8602a6932a7b3393cd5fd5937f7feefa52a51172073cc159dc9f96779a551d6e"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], ["text"]], "seconds": 6.4, "sha256": "009eb3d7eeda5e01eb6e6a03e1778fd335a80c9f15084574ebdf7b521496f891", "source": "examples/metrics/image_quality.py", "versions": {"calibrax": "0.1.33", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.45"}}} -->

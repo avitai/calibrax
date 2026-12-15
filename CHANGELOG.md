@@ -20,6 +20,11 @@ and uses semantic versioning while the public API stabilizes.
 
 - The shared metric helpers annotate `dtype` as `jax.typing.DTypeLike`, the type that covers
   `jnp.float32`, so calibrax type-checks against jax 0.12 as well as 0.11.
+- `ssim`, `ms_ssim` and `seismic_velocity_ssim_misfit` compute the local variances and the
+  covariance from each image shifted by its mean (Chan, Golub and LeVeque, 1983). The float32
+  values and gradients were wrong when an image's mean was large compared with its spread: noise
+  on an offset of 1000 scored -12 where SSIM is 0.02. Scores of `[0, 1]` images move by about
+  1e-6 or less.
 
 ## [0.1.33] - 2026-12-14
 
