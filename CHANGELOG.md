@@ -16,6 +16,11 @@ and uses semantic versioning while the public API stabilizes.
   `nan_policy` (`"propagate"` or `"omit"`), shared directly by
   `calibrax.metrics.functional.statistical.spearman_rank_correlation`.
 
+### Fixed
+
+- The shared metric helpers annotate `dtype` as `jax.typing.DTypeLike`, the type that covers
+  `jnp.float32`, so calibrax type-checks against jax 0.12 as well as 0.11.
+
 ## [0.1.33] - 2026-12-14
 
 ### Added
