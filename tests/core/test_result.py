@@ -14,7 +14,11 @@ from pydantic import ValidationError
 
 from calibrax.core.models import Metric
 from calibrax.core.result import BenchmarkResult
-from tests.factories import make_default_resource_summary, make_default_timing_sample
+from tests.factories import (
+    jax_scalar_as_float,
+    make_default_resource_summary,
+    make_default_timing_sample,
+)
 
 
 class TestBenchmarkResult:
@@ -191,7 +195,7 @@ class TestBenchmarkResult:
         """BenchmarkResult with JAX scalar metrics must serialize to JSON."""
         result = BenchmarkResult(
             name="jax_test",
-            metrics={"accuracy": Metric(value=jnp.float32(0.95))},
+            metrics={"accuracy": Metric(value=jax_scalar_as_float(0.95))},
             timestamp=1000.0,
         )
         data = result.to_dict()
@@ -237,9 +241,9 @@ class TestBenchmarkResult:
             name="jax_save_test",
             metrics={
                 "loss": Metric(
-                    value=jnp.float32(0.01),
-                    lower=jnp.float32(0.005),
-                    upper=jnp.float32(0.015),
+                    value=jax_scalar_as_float(0.01),
+                    lower=jax_scalar_as_float(0.005),
+                    upper=jax_scalar_as_float(0.015),
                 ),
             },
             metadata={"final_lr": jnp.float32(0.0001)},

@@ -7,7 +7,7 @@ import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Protocol
+from typing import cast, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +18,14 @@ from calibrax.profiling._sampling import SamplingThread
 from calibrax.profiling.energy import EnergySummary
 from calibrax.profiling.resources import GpuClocks, GpuMemory, GpuPower, ResourceSummary
 from calibrax.profiling.timing_records import TimingSample
+
+
+def jax_scalar_as_float(value: float) -> float:
+    """A float32 JAX scalar declared ``float``, as a caller passes one it has not converted.
+
+    Record fields are declared ``float``; saving a record converts whatever number it holds.
+    """
+    return cast("float", jnp.float32(value))
 
 
 def _run(
