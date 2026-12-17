@@ -20,6 +20,12 @@ and uses semantic versioning while the public API stabilizes.
   compiled function serves every bandwidth, a vmap can run over bandwidths, and a module may hold
   a kernel; the polynomial degree is static. `PolynomialKernel` defaults to scikit-learn's and
   KID's degree 3, `gamma = 1 / d`, `coef = 1`; degree 1, gamma 1 and coef 0 is the linear kernel.
+- `calibrax.metrics.functional.geometric.earth_movers_distance`: the exact `W_p` between
+  equal-size point sets, registered in the `geometric` domain. scipy's `linear_sum_assignment`
+  solves the matching on the host from float64 costs through one `jax.pure_callback` per call,
+  batched under `vmap`; its inputs pass through `stop_gradient`, so the device recomputes the
+  matched cost and differentiates it in forward and reverse mode (Danskin's theorem). A
+  non-finite point gives `NaN`. The callback needs a CPU device in `JAX_PLATFORMS`.
 
 ### Changed
 

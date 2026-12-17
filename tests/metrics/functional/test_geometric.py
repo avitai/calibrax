@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import itertools
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from flax import nnx
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
+from substrax.testing import TraceCounter
+from substrax.testing.accuracy import assert_forward_error
 
 from calibrax.metrics import MetricRegistry
 from calibrax.metrics.functional.divergence import wasserstein_1d
 from calibrax.metrics.functional.geometric import (
     chamfer_distance,
     directed_hausdorff,
+    earth_movers_distance,
     earth_movers_distance_1d,
     hausdorff_distance,
     pairwise_rmsd,
@@ -61,6 +70,214 @@ class TestEarthMoversDistance1D:
         a = jnp.array([1.0, 3.0, 5.0])
         b = jnp.array([2.0, 4.0, 6.0])
         assert earth_movers_distance_1d(a, b) == pytest.approx(wasserstein_1d(a, b), abs=1e-6)
+
+
+def _optimal_mean_cost(x: np.ndarray, y: np.ndarray, p: float) -> tuple[float, np.ndarray]:
+    """``min_sigma mean_i |x_i - y_sigma(i)|^p`` in float64 by scipy, and the optimal ``sigma``."""
+    cost = cdist(x, y) ** p
+    rows, columns = linear_sum_assignment(cost)
+    return float(cost[rows, columns].mean()), columns
+
+
+def _emd_condition(n: int, d: int, p: float) -> float:
+    """The matched cost is a mean of ``n`` non-negative terms, each a norm of ``d`` coordinates.
+
+    Positive terms do not cancel, so the sum carries ``(n + d + 4) u`` (Higham 2002, eq. 4.4,
+    with a few roundings per term); the ``p``-th power multiplies a norm's error by ``p`` and the
+    ``1/p`` root divides the mean's by ``p``.
+    """
+    return n + p * (d + 4)
+
+
+class TestEarthMoversDistance:
+    """``earth_movers_distance``: the exact ``W_p`` between equal-size uniform point sets."""
+
+    _X = np.random.default_rng(4).normal(size=(24, 3))
+    _Y = np.random.default_rng(5).normal(size=(24, 3)) + np.array([0.5, -0.2, 0.1])
+
+    @pytest.mark.parametrize("p", [1.0, 2.0, 3.0])
+    def test_is_the_optimal_matching_cost(self, p: float) -> None:
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        # The reference sees the float32 points, so both solve the same assignment problem.
+        mean_cost, _ = _optimal_mean_cost(np.asarray(x, np.float64), np.asarray(y, np.float64), p)
+
+        value = earth_movers_distance(x, y, p=p)
+
+        assert_forward_error(
+            value, mean_cost ** (1.0 / p), condition=_emd_condition(24, 3, p), what=f"W_{p}"
+        )
+
+    def test_equals_the_minimum_over_every_permutation(self) -> None:
+        """An oracle independent of scipy: brute force over the ``6!`` matchings, in float64."""
+        x, y = self._X[:6], self._Y[:6]
+        best = min(
+            float(np.mean(np.sum((x - y[list(order)]) ** 2, axis=-1)))
+            for order in itertools.permutations(range(6))
+        )
+        with jax.enable_x64(True):
+            value = earth_movers_distance(jnp.asarray(x), jnp.asarray(y), p=2.0)
+            assert_forward_error(
+                value, np.sqrt(best), condition=_emd_condition(6, 3, 2.0), what="W_2"
+            )
+
+    def test_a_permuted_copy_is_at_distance_zero(self) -> None:
+        x = jnp.asarray(self._X, jnp.float32)
+        shuffled = x[np.random.default_rng(6).permutation(24)]
+        assert float(earth_movers_distance(x, shuffled, p=2.0)) == 0.0
+
+    def test_a_translation_moves_every_point_by_the_shift(self) -> None:
+        """For the squared cost the optimal plan of ``y = x + t`` is the translation: ``W_2 = |t|``."""
+        shift = np.array([0.3, -1.1, 0.7])
+        x = jnp.asarray(self._X, jnp.float32)
+        value = earth_movers_distance(x, x + jnp.asarray(shift, jnp.float32), p=2.0)
+        assert_forward_error(
+            value,
+            np.linalg.norm(shift),
+            condition=_emd_condition(24, 3, 2.0),
+            what="W_2 of a shift",
+        )
+
+    def test_one_dimension_is_wasserstein_1d(self) -> None:
+        """On the line the sorted matching is optimal, which is what ``wasserstein_1d`` computes."""
+        a, b = self._X[:, 0], self._Y[:, 0]
+        value = earth_movers_distance(
+            jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32), p=1.0
+        )
+        expected = float(
+            np.mean(np.abs(np.sort(a.astype(np.float32)) - np.sort(b.astype(np.float32))))
+        )
+        assert_forward_error(value, expected, condition=_emd_condition(24, 1, 1.0), what="W_1 on R")
+        assert_forward_error(
+            wasserstein_1d(jnp.asarray(a, jnp.float32), jnp.asarray(b, jnp.float32)),
+            expected,
+            condition=_emd_condition(24, 1, 1.0),
+            what="wasserstein_1d",
+        )
+
+    def test_symmetric_and_blind_to_row_order(self) -> None:
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        mean_cost, _ = _optimal_mean_cost(np.asarray(x, np.float64), np.asarray(y, np.float64), 2.0)
+        order = np.random.default_rng(7).permutation(24)
+        for value in (
+            earth_movers_distance(y, x, p=2.0),
+            earth_movers_distance(x[order], y, p=2.0),
+        ):
+            assert_forward_error(
+                value,
+                np.sqrt(mean_cost),
+                condition=_emd_condition(24, 3, 2.0),
+                what="reordered W_2",
+            )
+
+    def test_the_gradient_is_the_matched_displacement(self) -> None:
+        """Danskin: with the matching fixed at its optimum, ``d W_2 / d x_i = (x_i - y_s(i)) / (n W_2)``
+        and ``d W_2 / d y_s(i)`` is its negative."""
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        x64, y64 = np.asarray(x, np.float64), np.asarray(y, np.float64)
+        mean_cost, columns = _optimal_mean_cost(x64, y64, 2.0)
+        displacement = (x64 - y64[columns]) / (24 * np.sqrt(mean_cost))
+        expected_y = np.zeros_like(y64)
+        expected_y[columns] = -displacement
+
+        grad_x, grad_y = jax.jit(jax.grad(lambda u, v: earth_movers_distance(u, v, p=2.0), (0, 1)))(
+            x, y
+        )
+
+        condition = _emd_condition(24, 3, 2.0) + 2.0
+        assert_forward_error(grad_x, displacement, condition=condition, what="d W_2 / d x")
+        assert_forward_error(grad_y, expected_y, condition=condition, what="d W_2 / d y")
+
+    def test_forward_mode_agrees_with_reverse_mode(self) -> None:
+        """The matching is held fixed by ``stop_gradient``, not a custom rule, so ``jvp`` works."""
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        tangent = jnp.asarray(np.random.default_rng(8).normal(size=(24, 3)), jnp.float32)
+        gradient = np.asarray(jax.grad(lambda u: earth_movers_distance(u, y, p=2.0))(x), np.float64)
+
+        _, derivative = jax.jvp(lambda u: earth_movers_distance(u, y, p=2.0), (x,), (tangent,))
+
+        terms = gradient * np.asarray(tangent, np.float64)
+        condition = (_emd_condition(24, 3, 2.0) + 2.0) * float(
+            np.abs(terms).sum() / abs(terms.sum())
+        )
+        assert_forward_error(derivative, terms.sum(), condition=condition, what="jvp")
+        hessian = jax.hessian(lambda u: earth_movers_distance(u, y, p=2.0))(x)
+        assert bool(jnp.all(jnp.isfinite(hessian)))
+
+    def test_vmap_gives_each_pairs_distance_with_one_host_call(self) -> None:
+        xs = np.random.default_rng(9).normal(size=(4, 16, 2))
+        ys = np.random.default_rng(10).normal(size=(4, 16, 2))
+        x32, y32 = jnp.asarray(xs, jnp.float32), jnp.asarray(ys, jnp.float32)
+
+        def batched(u: jax.Array, v: jax.Array) -> jax.Array:
+            return jax.vmap(lambda a, b: earth_movers_distance(a, b, p=2.0))(u, v)
+
+        assert str(jax.make_jaxpr(batched)(x32, y32)).count("pure_callback") == 1
+        paired = jax.jit(batched)(x32, y32)
+        shared = jax.jit(jax.vmap(lambda a: earth_movers_distance(a, y32[0], p=2.0)))(x32)
+        nested = jax.jit(jax.vmap(jax.vmap(lambda a, b: earth_movers_distance(a, b, p=2.0))))(
+            x32.reshape(2, 2, 16, 2), y32.reshape(2, 2, 16, 2)
+        ).reshape(4)
+        for k in range(4):
+            x64, y64 = np.asarray(x32[k], np.float64), np.asarray(y32[k], np.float64)
+            pair = np.sqrt(_optimal_mean_cost(x64, y64, 2.0)[0])
+            with_first = np.sqrt(_optimal_mean_cost(x64, np.asarray(y32[0], np.float64), 2.0)[0])
+            condition = _emd_condition(16, 2, 2.0)
+            assert_forward_error(paired[k], pair, condition=condition, what=f"vmapped pair {k}")
+            assert_forward_error(nested[k], pair, condition=condition, what=f"nested pair {k}")
+            assert_forward_error(shared[k], with_first, condition=condition, what=f"shared y {k}")
+
+    def test_one_trace_per_shape(self) -> None:
+        counter = TraceCounter()
+        distance = jax.jit(counter.wrap(lambda u, v: earth_movers_distance(u, v, p=2.0)))
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        with counter.expect(new_traces=1):
+            distance(x, y)
+        with counter.expect(new_traces=0):
+            distance(y, x)
+
+    def test_trains_an_nnx_module_through_nnx_transforms(self) -> None:
+        """A point set held as ``nnx.Param`` moves toward its target under ``nnx.jit(nnx.grad)``."""
+
+        class Cloud(nnx.Module):
+            def __init__(self, points: jax.Array) -> None:
+                self.points = nnx.Param(points)
+
+        cloud = Cloud(jnp.asarray(self._X, jnp.float32))
+        target = jnp.asarray(self._Y, jnp.float32)
+
+        @nnx.jit
+        def step(model: Cloud) -> jax.Array:
+            loss, grads = nnx.value_and_grad(
+                lambda m: earth_movers_distance(m.points[...], target, p=2.0)
+            )(model)
+            model.points[...] = model.points[...] - 0.5 * grads.points[...]
+            return loss
+
+        losses = [float(step(cloud)) for _ in range(5)]
+        assert all(later < earlier for earlier, later in itertools.pairwise(losses))
+
+    def test_float64_points_stay_float64(self) -> None:
+        with jax.enable_x64(True):
+            value = earth_movers_distance(jnp.asarray(self._X), jnp.asarray(self._Y), p=2.0)
+            assert value.dtype == jnp.float64
+
+    def test_a_non_finite_point_gives_nan_not_an_error(self) -> None:
+        x = jnp.asarray(self._X, jnp.float32).at[3, 1].set(jnp.nan)
+        assert bool(jnp.isnan(earth_movers_distance(x, jnp.asarray(self._Y, jnp.float32), p=2.0)))
+
+    @pytest.mark.parametrize(
+        ("x_shape", "y_shape"), [((24, 3), (23, 3)), ((24, 3), (24, 2)), ((2, 24, 3), (2, 24, 3))]
+    )
+    def test_point_sets_of_different_shapes_are_refused(
+        self, x_shape: tuple[int, ...], y_shape: tuple[int, ...]
+    ) -> None:
+        with pytest.raises(ValueError, match="point"):
+            earth_movers_distance(jnp.zeros(x_shape), jnp.zeros(y_shape), p=2.0)
+
+    @pytest.mark.parametrize("p", [0.5, 0.0, float("inf"), float("nan")])
+    def test_an_order_below_one_or_not_finite_is_refused(self, p: float) -> None:
+        with pytest.raises(ValueError, match="p must"):
+            earth_movers_distance(jnp.zeros((3, 2)), jnp.ones((3, 2)), p=p)
 
 
 class TestDirectedHausdorff:
@@ -133,6 +350,7 @@ class TestGeometricMetricRegistration:
         registry = MetricRegistry()
         expected = [
             "chamfer_distance",
+            "earth_movers_distance",
             "earth_movers_distance_1d",
             "directed_hausdorff",
             "hausdorff_distance",
@@ -144,7 +362,7 @@ class TestGeometricMetricRegistration:
     def test_geometric_domain(self) -> None:
         registry = MetricRegistry()
         geo_metrics = registry.list_by_domain("geometric")
-        assert len(geo_metrics) == 5
+        assert len(geo_metrics) == 6
 
     def test_hausdorff_is_true_metric(self) -> None:
         registry = MetricRegistry()

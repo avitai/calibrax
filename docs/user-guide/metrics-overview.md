@@ -2,7 +2,7 @@
 
 Calibrax provides a 4-tier metric system that covers everything from stateless
 pure functions to trainable embedding losses. The current `MetricRegistry`
-contains 169 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
+contains 170 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
 optional plugin metrics, and metric-learning losses are part of the package
 architecture, but they are not all registry entries today.
 
@@ -220,7 +220,7 @@ metrics with a shared evaluation context.
 | `image` | 4 | PSNR, SSIM, MS-SSIM, Vendi score |
 | `text` | 5 | BLEU, ROUGE-N, ROUGE-L, perplexity, distinct-N |
 | `audio` | 3 | Spectral convergence, MCD, SNR |
-| `geometric` | 5 | Chamfer, Hausdorff, Earth Mover's distance, RMSD |
+| `geometric` | 6 | Chamfer, Hausdorff, exact and 1D Earth Mover's distance, RMSD |
 | `graph` | 4 | Spectral distance, resistance, shortest path, GED |
 | `manifold` | 5 | SPD affine-invariant, log-Euclidean, Grassmann, Stiefel |
 | `forecasting` | 7 | Fair CRPS, energy score, variogram score, spread-skill, RPS, reliability |
@@ -242,7 +242,7 @@ Metrics expect different input shapes depending on their `MetricSignature`:
 | Signature | Inputs | Used by |
 |-----------|--------|---------|
 | `PREDICTIONS_TARGETS` | Two matching arrays | Regression, classification, distance |
-| `SAMPLES` | Two sample sets (different sizes OK) | Wasserstein, MMD, Hausdorff |
+| `SAMPLES` | Two sample sets (different sizes OK, except for the exact EMD) | Wasserstein, MMD, Hausdorff, EMD |
 | `FEATURES_LABELS` | Feature matrix + label vector | Silhouette, Calinski-Harabasz, Davies-Bouldin |
 | `SINGLE_INPUT` | One array or matrix | Entropy, resistance distance, Vendi score |
 | `CUSTOM` | Varies per metric, or a required keyword | BLEU (token lists), fairness (group arrays), precision@k (`k`) |
