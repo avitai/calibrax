@@ -2,7 +2,8 @@
 
 Geometric and point cloud metrics for comparing unordered point sets.
 Includes Chamfer distance, directed and symmetric Hausdorff distance,
-and 1D Earth Mover's Distance (Wasserstein-1).
+the exact Earth Mover's Distance ``W_p`` between equal-size point sets (an optimal matching solved
+on the host, differentiable on the device), and 1D Earth Mover's Distance (Wasserstein-1).
 
 ::: calibrax.metrics.functional.geometric
     options:

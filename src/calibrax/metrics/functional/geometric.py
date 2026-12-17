@@ -3,19 +3,36 @@
 Distance metrics for comparing point sets and shapes. All operations
 are pure mathematical -- no pretrained models or external libraries.
 
-Includes: chamfer_distance, earth_movers_distance_1d, directed_hausdorff,
-hausdorff_distance, rmsd, pairwise_rmsd.
+Includes: chamfer_distance, earth_movers_distance, earth_movers_distance_1d,
+directed_hausdorff, hausdorff_distance, rmsd, pairwise_rmsd.
 Registered with ``domain="geometric"``.
 """
 
 from __future__ import annotations
 
+import functools
+import math
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.typing import ArrayLike
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
+from substrax.math import safe_norm
 
-from calibrax.metrics._utils import _EPSILON, safe_root, substitute_excluded
+from calibrax.metrics._utils import (
+    _EPSILON,
+    _promote_working_float,
+    safe_root,
+    substitute_excluded,
+)
 from calibrax.metrics.functional.divergence import wasserstein_1d
+
+
+_POINT_SET_NDIM = 2
+# Order 2 is the squared Euclidean cost, computed without a square root.
+_SQUARED_ORDER = 2.0
 
 
 def chamfer_distance(set_a: ArrayLike, set_b: ArrayLike) -> jax.Array:
@@ -69,6 +86,87 @@ def earth_movers_distance_1d(a: ArrayLike, b: ArrayLike) -> jax.Array:
         0.0
     """
     return wasserstein_1d(a, b)
+
+
+def _optimal_matching(x: np.ndarray, y: np.ndarray, *, p: float) -> np.ndarray:
+    """On the host: for each pair of point sets, the column matched to each row at minimum cost.
+
+    The cost ``|x_i - y_j|^p`` is built in float64 and solved exactly by scipy's
+    ``linear_sum_assignment`` (Crouse 2016). Leading dimensions are batch dimensions, broadcast
+    between ``x`` and ``y`` as ``vmap_method="broadcast_all"`` may leave them. A pair with a
+    non-finite cost gets the identity matching, so the device-side cost is non-finite too; the
+    host never raises, as a ``pure_callback`` must not.
+    """
+    batch = np.broadcast_shapes(x.shape[:-2], y.shape[:-2])
+    xs = np.broadcast_to(x, batch + x.shape[-2:]).reshape((-1, *x.shape[-2:]))
+    ys = np.broadcast_to(y, batch + y.shape[-2:]).reshape((-1, *y.shape[-2:]))
+    count = x.shape[-2]
+    columns = np.empty((xs.shape[0], count), dtype=np.int32)
+    for index, (x_set, y_set) in enumerate(zip(xs, ys, strict=True)):
+        cost = cdist(x_set.astype(np.float64), y_set.astype(np.float64), "sqeuclidean")
+        if p != _SQUARED_ORDER:
+            cost = np.sqrt(cost) ** p
+        if np.all(np.isfinite(cost)):
+            columns[index] = linear_sum_assignment(cost)[1]
+        else:
+            columns[index] = np.arange(count)
+    return columns.reshape((*batch, count))
+
+
+def earth_movers_distance(x: ArrayLike, y: ArrayLike, *, p: float = 2.0) -> jax.Array:
+    """Exact Earth Mover's Distance ``W_p`` between two equal-size, equally weighted point sets.
+
+    ``W_p = (min_sigma mean_i |x_i - y_sigma(i)|^p)^(1/p)`` over permutations ``sigma``: for
+    equal sizes and uniform weights an optimal transport plan is a permutation (Birkhoff), so the
+    exact distance is a minimum-cost perfect matching. The matching is solved on the host by
+    ``scipy.optimize.linear_sum_assignment`` through ``jax.pure_callback``, as scenic's Hungarian
+    matcher does, from float64 costs. Its inputs pass through ``stop_gradient``, so the device
+    gathers the matched points and recomputes the cost, and the gradient is that of the cost at
+    the optimal matching (Danskin's theorem; OTT-JAX's ``ott.tools.unreg`` takes it the same
+    way); forward and reverse mode both work. PointFlow (Yang et al. 2019) reports ``p = 1``.
+
+    The callback needs a CPU device, so ``JAX_PLATFORMS`` must list ``cpu``. Under ``vmap`` the
+    host receives the whole batch in one call. A non-finite point gives ``NaN``.
+
+    Note:
+        Direction: LOWER (0.0 = the sets are equal as multisets).
+        Range: [0, inf).
+        True metric between point sets of a fixed size. Symmetric.
+
+    Args:
+        x: First point set (n_points, n_features); a vector is one feature per point.
+        y: Second point set with the same shape.
+        p: The order, at least 1; static.
+
+    Returns:
+        ``W_p`` as a scalar, in the promoted floating dtype of ``x`` and ``y``.
+
+    Raises:
+        ValueError: If ``p`` is below 1 or not finite, or the two point sets differ in shape or
+            are not one or two dimensional.
+    """
+    if not (math.isfinite(p) and p >= 1.0):
+        msg = f"p must be finite and at least 1, got {p}"
+        raise ValueError(msg)
+    x_arr, y_arr = _promote_working_float(jnp.asarray(x), jnp.asarray(y))
+    x_arr = x_arr[:, None] if x_arr.ndim == 1 else x_arr
+    y_arr = y_arr[:, None] if y_arr.ndim == 1 else y_arr
+    if x_arr.ndim != _POINT_SET_NDIM or x_arr.shape != y_arr.shape:
+        msg = f"point sets must share one (n_points, n_features) shape, got {x_arr.shape} and {y_arr.shape}"
+        raise ValueError(msg)
+    columns = jax.pure_callback(
+        functools.partial(_optimal_matching, p=p),
+        jax.ShapeDtypeStruct(x_arr.shape[:1], jnp.int32),
+        jax.lax.stop_gradient(x_arr),
+        jax.lax.stop_gradient(y_arr),
+        vmap_method="broadcast_all",
+    )
+    difference = x_arr - y_arr[columns]
+    if p == _SQUARED_ORDER:
+        cost = jnp.sum(jnp.square(difference), axis=-1)
+    else:
+        cost = safe_norm(difference, axis=-1) ** p
+    return safe_root(jnp.mean(cost), order=p)
 
 
 def directed_hausdorff(set_a: ArrayLike, set_b: ArrayLike) -> jax.Array:

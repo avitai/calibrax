@@ -29,7 +29,14 @@ from substrax.rng import key_from
 from substrax.solver import guard_unconverged_tangents, is_successful, Status
 
 from calibrax.core._validation import validate_scalar_numeric
-from calibrax.metrics._utils import _EPSILON, safe_divide, safe_log, safe_root
+from calibrax.metrics._utils import (
+    _EPSILON,
+    _promote_working_float,
+    safe_divide,
+    safe_log,
+    safe_root,
+)
+from calibrax.metrics.kernels import GaussianKernel, Kernel
 
 
 # Renyi divergence is undefined at alpha = 1; treat values this close as 1.
@@ -281,111 +288,158 @@ def wasserstein_1d(p: ArrayLike, q: ArrayLike) -> jax.Array:
 # The unbiased estimator averages over pairs of distinct samples.
 _MIN_UNBIASED_SAMPLES = 2
 
-
-def _rbf_kernel(x: jax.Array, y: jax.Array, bandwidth: float) -> jax.Array:
-    """RBF (Gaussian) kernel matrix."""
-    sq_dist = jnp.sum((x[:, None, :] - y[None, :, :]) ** 2, axis=-1)
-    return jnp.exp(-sq_dist / (2.0 * bandwidth**2))
+# The registry calls metrics as ``fn(predictions, targets)``, so its MMD entries fix the kernel.
+MMD_REGISTRY_KERNEL = GaussianKernel(bandwidth=1.0)
 
 
-def _laplace_kernel(x: jax.Array, y: jax.Array, bandwidth: float) -> jax.Array:
-    """Laplace kernel matrix."""
-    dist = jnp.sum(jnp.abs(x[:, None, :] - y[None, :, :]), axis=-1)
-    return jnp.exp(-dist / bandwidth)
+def _as_samples(values: jax.Array) -> jax.Array:
+    """A sample matrix; a vector is one feature per sample."""
+    return values[:, None] if values.ndim == 1 else values
 
 
-_KERNELS: dict[str, Callable[[jax.Array, jax.Array, float], jax.Array]] = {
-    "rbf": _rbf_kernel,
-    "laplace": _laplace_kernel,
-}
+def _normalised_weights(
+    weights: ArrayLike | None, count: int, dtype: jnp.dtype, side: str
+) -> jax.Array:
+    """Sample weights scaled to sum 1; ``None`` weighs every sample equally.
+
+    Args:
+        weights: One weight per sample, or ``None``.
+        count: The number of samples.
+        dtype: The working floating dtype.
+        side: ``"x"`` or ``"y"``, for the error message.
+
+    Returns:
+        The weights, shape ``(count,)``, summing to 1.
+
+    Raises:
+        ValueError: If ``weights`` is not a vector with one entry per sample.
+    """
+    values = jnp.ones((count,), dtype) if weights is None else jnp.asarray(weights).astype(dtype)
+    if values.shape != (count,):
+        msg = f"{side} weights must have shape ({count},), got {values.shape}"
+        raise ValueError(msg)
+    return values / jnp.sum(values)
 
 
-def _kernel_matrices(
-    x: ArrayLike, y: ArrayLike, kernel: str, bandwidth: float
+def _quadratic_form(left: jax.Array, matrix: jax.Array, right: jax.Array) -> jax.Array:
+    """``left^T matrix right``, its products at full working precision on every backend."""
+    highest = jax.lax.Precision.HIGHEST
+    return jnp.dot(left, jnp.dot(matrix, right, precision=highest), precision=highest)
+
+
+def _off_diagonal(matrix: jax.Array) -> jax.Array:
+    """``matrix`` with its diagonal set to 0."""
+    return jnp.where(jnp.eye(matrix.shape[0], dtype=bool), 0.0, matrix)
+
+
+def _mmd_terms(  # noqa: DOC502  # raised by _normalised_weights
+    x: ArrayLike,
+    y: ArrayLike,
+    kernel: Kernel,
+    a: ArrayLike | None,
+    b: ArrayLike | None,
+    *,
+    unbiased: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The kernel matrices ``K(x, x)``, ``K(y, y)`` and ``K(x, y)`` of two sample matrices.
+    """The weighted kernel means ``A = a^T K_xx a``, ``B = b^T K_yy b`` and ``C = a^T K_xy b``.
+
+    With ``unbiased``, ``A`` and ``B`` leave out the diagonal and divide by
+    ``sum_{i != j} a_i a_j = 1 - sum a_i^2``: for weights fixed before sampling, each is then an
+    unbiased estimate of its kernel's expectation over two independent draws.
 
     Args:
         x: First sample matrix; a vector is one feature per sample.
         y: Second sample matrix.
-        kernel: ``"rbf"`` or ``"laplace"``.
-        bandwidth: Kernel bandwidth parameter.
+        kernel: The kernel.
+        a: Weights of ``x``'s samples, or ``None`` for equal weights.
+        b: Weights of ``y``'s samples, or ``None`` for equal weights.
+        unbiased: Whether to leave out the within-sample diagonals.
 
     Returns:
-        The three kernel matrices.
+        ``(A, B, C)``.
 
     Raises:
-        ValueError: If ``kernel`` is not one of ``"rbf"`` or ``"laplace"``.
+        ValueError: If ``unbiased`` and a side holds fewer than two samples, or a weight vector
+            does not have one entry per sample.
     """
-    if kernel not in _KERNELS:
-        msg = f"kernel must be one of {sorted(_KERNELS)}, got {kernel!r}"
+    x_arr, y_arr = _promote_working_float(jnp.asarray(x), jnp.asarray(y))
+    x_arr, y_arr = _as_samples(x_arr), _as_samples(y_arr)
+    n, m = x_arr.shape[0], y_arr.shape[0]
+    if unbiased and (n < _MIN_UNBIASED_SAMPLES or m < _MIN_UNBIASED_SAMPLES):
+        msg = f"the unbiased estimate needs two samples on each side, got {n} and {m}"
         raise ValueError(msg)
-    kernel_fn = _KERNELS[kernel]
-    x_arr = jnp.asarray(x, dtype=jnp.float32)
-    y_arr = jnp.asarray(y, dtype=jnp.float32)
-    if x_arr.ndim == 1:
-        x_arr = x_arr[:, None]
-    if y_arr.ndim == 1:
-        y_arr = y_arr[:, None]
-    return (
-        kernel_fn(x_arr, x_arr, bandwidth),
-        kernel_fn(y_arr, y_arr, bandwidth),
-        kernel_fn(x_arr, y_arr, bandwidth),
-    )
+    a_arr = _normalised_weights(a, n, x_arr.dtype, "x")
+    b_arr = _normalised_weights(b, m, x_arr.dtype, "y")
+    kxx, kyy = kernel(x_arr, x_arr), kernel(y_arr, y_arr)
+    between = _quadratic_form(a_arr, kernel(x_arr, y_arr), b_arr)
+    if not unbiased:
+        return _quadratic_form(a_arr, kxx, a_arr), _quadratic_form(b_arr, kyy, b_arr), between
+    within_x = _quadratic_form(a_arr, _off_diagonal(kxx), a_arr) / (1.0 - jnp.dot(a_arr, a_arr))
+    within_y = _quadratic_form(b_arr, _off_diagonal(kyy), b_arr) / (1.0 - jnp.dot(b_arr, b_arr))
+    return within_x, within_y, between
 
 
-def mmd(  # noqa: DOC502  # raised by _kernel_matrices
+def mmd(  # noqa: DOC502  # raised by _mmd_terms
     x: ArrayLike,
     y: ArrayLike,
     *,
-    kernel: str = "rbf",
-    bandwidth: float = 1.0,
+    kernel: Kernel,
+    a: ArrayLike | None = None,
+    b: ArrayLike | None = None,
 ) -> jax.Array:
     """Maximum Mean Discrepancy: the kernel distance between the samples' mean embeddings.
 
     ``MMD_b = ||mu_x - mu_y||_H``, Gretton et al. (2012, JMLR 13, eq. 5): the biased
-    V-statistic, the root of ``mean K(x, x) + mean K(y, y) - 2 mean K(x, y)``. It is a norm,
-    so it is non-negative by construction, zero exactly when the empirical distributions have
-    the same embedding, and for a characteristic kernel (RBF, Laplace) a metric between
-    empirical distributions. For the unbiased estimate of ``MMD^2`` a two-sample test uses, see
-    ``mmd_squared_unbiased``.
+    V-statistic, the root of ``A + B - 2C`` with ``A = a^T K(x, x) a``, ``B = b^T K(y, y) b``
+    and ``C = a^T K(x, y) b``. It is a norm, so it is non-negative by construction, zero
+    exactly when the weighted empirical distributions have the same embedding, and for a
+    characteristic kernel (Gaussian, Laplace) a metric between them. For the unbiased estimate
+    of ``MMD^2`` a two-sample test uses, see ``mmd_squared_unbiased``.
+
+    Weights make a fixed-shape subset a 0/1 mask, so one compiled program serves every subset:
+    zero-weight samples drop out exactly.
 
     Note:
         Direction: LOWER (0.0 = identical distributions).
         Range: [0, inf).
-        True metric. Symmetric.
+        True metric for a characteristic kernel. Symmetric.
 
     Args:
-        x: First sample matrix (n_samples, n_features).
+        x: First sample matrix (n_samples, n_features); a vector is one feature per sample.
         y: Second sample matrix (m_samples, n_features).
-        kernel: Kernel type: ``"rbf"`` or ``"laplace"``.
-        bandwidth: Kernel bandwidth parameter.
+        kernel: The kernel, for example ``GaussianKernel(bandwidth=...)`` from
+            ``calibrax.metrics.kernels``.
+        a: Non-negative weights of ``x``'s samples, shape ``(n_samples,)``, with a positive sum;
+            scaled to sum 1. ``None`` weighs every sample equally.
+        b: The same for ``y``.
 
     Returns:
-        MMD as a scalar value.
+        MMD as a scalar value, in the promoted floating dtype of ``x`` and ``y``.
 
     Raises:
-        ValueError: If ``kernel`` is not one of ``"rbf"`` or ``"laplace"``.
+        ValueError: If ``a`` or ``b`` does not have one entry per sample.
     """
-    kxx, kyy, kxy = _kernel_matrices(x, y, kernel, bandwidth)
-    squared = jnp.mean(kxx) + jnp.mean(kyy) - 2.0 * jnp.mean(kxy)
+    within_x, within_y, between = _mmd_terms(x, y, kernel, a, b, unbiased=False)
     # A norm's square: below 0 only by rounding.
-    return safe_root(jnp.maximum(squared, 0.0))
+    return safe_root(jnp.maximum(within_x + within_y - 2.0 * between, 0.0))
 
 
-def mmd_squared_unbiased(  # noqa: DOC502  # raised by _kernel_matrices
+def mmd_squared_unbiased(  # noqa: DOC502  # raised by _mmd_terms
     x: ArrayLike,
     y: ArrayLike,
     *,
-    kernel: str = "rbf",
-    bandwidth: float = 1.0,
+    kernel: Kernel,
+    a: ArrayLike | None = None,
+    b: ArrayLike | None = None,
 ) -> jax.Array:
     """The unbiased estimate of ``MMD^2``, the U-statistic ``MMD^2_u``.
 
     Gretton et al. (2012, JMLR 13, Lemma 6): the within-sample kernel means exclude the
-    diagonal, so the expectation is ``MMD^2`` exactly. Between samples of one distribution it
-    is negative about half the time; that is information a two-sample test and KID (Binkowski
-    et al. 2018) use, so it is not clamped. For a distance, see ``mmd``.
+    diagonal, so the expectation is ``MMD^2`` exactly. With weights, each within-sample mean is
+    ``sum_{i != j} a_i a_j k(x_i, x_j) / sum_{i != j} a_i a_j``, unbiased for weights fixed
+    before sampling; a 0/1 mask gives the U-statistic of the kept samples. Between samples of
+    one distribution it is negative about half the time; that is information a two-sample test
+    and KID (Binkowski et al. 2018) use, so it is not clamped. For a distance, see ``mmd``.
 
     Note:
         Direction: LOWER (0.0 in expectation for identical distributions).
@@ -395,23 +449,47 @@ def mmd_squared_unbiased(  # noqa: DOC502  # raised by _kernel_matrices
     Args:
         x: First sample matrix (n_samples, n_features), at least two samples.
         y: Second sample matrix (m_samples, n_features), at least two samples.
-        kernel: Kernel type: ``"rbf"`` or ``"laplace"``.
-        bandwidth: Kernel bandwidth parameter.
+        kernel: The kernel, for example ``GaussianKernel(bandwidth=...)`` from
+            ``calibrax.metrics.kernels``.
+        a: Non-negative weights of ``x``'s samples, shape ``(n_samples,)``, with at least two
+            positive entries; scaled to sum 1. ``None`` weighs every sample equally.
+        b: The same for ``y``.
 
     Returns:
         The unbiased ``MMD^2`` estimate as a scalar value.
 
     Raises:
-        ValueError: If a sample matrix holds fewer than two samples, or ``kernel`` is unknown.
+        ValueError: If a sample matrix holds fewer than two samples, or ``a`` or ``b`` does not
+            have one entry per sample.
     """
-    kxx, kyy, kxy = _kernel_matrices(x, y, kernel, bandwidth)
-    n, m = kxx.shape[0], kyy.shape[0]
-    if n < _MIN_UNBIASED_SAMPLES or m < _MIN_UNBIASED_SAMPLES:
-        msg = f"the unbiased estimate needs two samples on each side, got {n} and {m}"
-        raise ValueError(msg)
-    within_x = (jnp.sum(kxx) - jnp.trace(kxx)) / (n * (n - 1))
-    within_y = (jnp.sum(kyy) - jnp.trace(kyy)) / (m * (m - 1))
-    return within_x + within_y - 2.0 * jnp.mean(kxy)
+    within_x, within_y, between = _mmd_terms(x, y, kernel, a, b, unbiased=True)
+    return within_x + within_y - 2.0 * between
+
+
+def registry_mmd(x: ArrayLike, y: ArrayLike) -> jax.Array:
+    """``mmd`` with ``MMD_REGISTRY_KERNEL``, the registry's fixed kernel.
+
+    Args:
+        x: First sample matrix (n_samples, n_features).
+        y: Second sample matrix (m_samples, n_features).
+
+    Returns:
+        MMD as a scalar value.
+    """
+    return mmd(x, y, kernel=MMD_REGISTRY_KERNEL)
+
+
+def registry_mmd_squared_unbiased(x: ArrayLike, y: ArrayLike) -> jax.Array:
+    """``mmd_squared_unbiased`` with ``MMD_REGISTRY_KERNEL``, the registry's fixed kernel.
+
+    Args:
+        x: First sample matrix (n_samples, n_features), at least two samples.
+        y: Second sample matrix (m_samples, n_features), at least two samples.
+
+    Returns:
+        The unbiased ``MMD^2`` estimate as a scalar value.
+    """
+    return mmd_squared_unbiased(x, y, kernel=MMD_REGISTRY_KERNEL)
 
 
 _COST_MATRIX_NDIM = 2
