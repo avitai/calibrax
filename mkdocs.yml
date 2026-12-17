@@ -189,6 +189,7 @@ nav:
           - Segmentation: api-reference/metrics/segmentation.md
           - Distance: api-reference/metrics/distance.md
           - Divergence: api-reference/metrics/divergence.md
+          - Kernels: api-reference/metrics/kernels.md
           - Information: api-reference/metrics/information.md
           - Ranking: api-reference/metrics/ranking.md
           - Statistical: api-reference/metrics/statistical.md

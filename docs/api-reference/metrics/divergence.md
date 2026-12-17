@@ -4,7 +4,8 @@ Divergence functions for comparing probability distributions. Covers
 KL and reverse-KL divergence, Jensen-Shannon, total variation, Hellinger,
 chi-squared, Renyi, and the unified f-divergence framework. Also includes
 sample-based divergences: Wasserstein-1D, sliced Wasserstein, Sinkhorn,
-MMD, and Bregman divergence.
+MMD, and Bregman divergence. MMD takes a kernel object from
+[`calibrax.metrics.kernels`](kernels.md) and optional per-sample weights.
 
 ::: calibrax.metrics.functional.divergence
     options:
