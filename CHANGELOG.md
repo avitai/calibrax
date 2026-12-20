@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-19
+
 ### Added
 
 - `calibrax.statistics.ranks`: `midranks` (re-exported from `calibrax.statistics`) providing
@@ -15,6 +17,11 @@ and uses semantic versioning while the public API stabilizes.
   and R's `Hmisc::wtd.rank` for frequency weights) with explicit `mask`, `weights`, and
   `nan_policy` (`"propagate"` or `"omit"`), shared directly by
   `calibrax.metrics.functional.statistical.spearman_rank_correlation`.
+
+### Changed
+
+- Updated sibling dependency pin to `substrax>=0.1.46,<0.1.47` and moved the locked
+  `jax`/`jaxlib` pair from `0.11.1` to `0.12.1` (with `flax` `0.12.12`).
 
 ### Fixed
 
