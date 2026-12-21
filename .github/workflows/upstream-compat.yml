@@ -1,0 +1,88 @@
+# Non-blocking weekly canary against the newest unpinned PyPI releases of JAX, Flax,
+# and Optax (bypassing pyproject.toml's 7-day external cooldown). Failures here give
+# advance notice before the next scheduled stack promotion, never a gate on unrelated PRs.
+name: Upstream Compatibility
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"  # Mondays, 06:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fresh-pypi-install:
+    name: Fresh PyPI wheel install (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.2.0
+        with:
+          prune-cache: true
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Build wheel
+        run: uv build --wheel
+
+      - name: Install wheel unpinned from PyPI and verify import
+        run: |
+          uv venv "$RUNNER_TEMP/fresh"
+          # Explicitly bypass [tool.uv] exclude-newer so this canary measures what an
+          # external user installing from PyPI today receives.
+          VIRTUAL_ENV="$RUNNER_TEMP/fresh" uv pip install --refresh --exclude-newer false dist/*.whl
+          "$RUNNER_TEMP/fresh/bin/python" -c "import calibrax, calibrax.core.adapters; print(calibrax.__version__)"
+
+  latest-jax-stack:
+    name: Latest jax, flax and optax (shard ${{ matrix.group }}/4)
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+      JAX_PLATFORMS: cpu
+      WANDB_DIR: /tmp/calibrax-test-wandb
+      WANDB_MODE: offline
+      XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+      TF_CPP_MIN_LOG_LEVEL: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.2.0
+        with:
+          prune-cache: true
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Sync locked environment and upgrade JAX stack
+        run: |
+          uv sync --locked --extra dev --extra test --extra changepoint --extra mlflow
+          uv pip install --upgrade --refresh --exclude-newer false jax jaxlib flax optax
+
+      - name: Run unit test suite
+        run: |
+          mkdir -p temp
+          uv run --no-sync pytest tests/ \
+            --splits 4 --group ${{ matrix.group }} --splitting-algorithm least_duration \
+            --randomly-seed=${{ github.run_id }} \
+            --timeout=300 \
+            --no-cov

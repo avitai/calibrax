@@ -456,7 +456,15 @@ source_url = "https://github.com/avitai/calibrax/blob/main"
 # flax raises AttributeError and takes out collection for the whole suite. Constrained
 # rather than declared, because this is a transitive requirement, not a direct one.
 constraint-dependencies = ["optax>=0.2.8"]
+# 7-day cooldown on external PyPI dependencies so new upstream releases settle before
+# lockfile promotions; internal Avitai packages remain at zero cooldown below.
+exclude-newer = "7 days"
 python-preference = "only-managed"
+required-version = ">=0.13.4"
+
+[tool.uv.exclude-newer-package]
+calibrax = false
+substrax = false
 
 [tool.uv.pip]
 find-links = [

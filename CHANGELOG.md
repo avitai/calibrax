@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- `.github/workflows/build-verification.yml`, `.github/workflows/upstream-compat.yml`,
+  `pyproject.toml`: constrain PR wheel verification to exported `uv.lock` constraints (`-c`),
+  move unpinned fresh-PyPI and latest-JAX-stack checks to a weekly non-blocking
+  `upstream-compat.yml` (`--exclude-newer false`), and configure a 7-day external
+  `[tool.uv] exclude-newer` cooldown (exempting `calibrax` and `substrax`) with
+  `required-version = ">=0.13.4"`.
+
 ## [0.1.35] - 2026-12-20
 
 ### Added
