@@ -7,20 +7,27 @@ a shot). Velocity models are ``(H, W)`` images, or ``(H, W, C)``.
 
 Registered with ``domain="seismic"``.
 
-Includes 7 functions: seismic_l2_misfit, seismic_l2_misfit_normalized,
+Includes 10 functions: seismic_l2_misfit, seismic_l2_misfit_normalized,
 seismic_relative_model_misfit, seismic_cross_correlation_misfit,
-seismic_velocity_ssim_misfit, seismic_wasserstein2_misfit, seismic_soft_dtw_misfit.
+seismic_velocity_ssim_misfit, seismic_wasserstein2_misfit, seismic_soft_dtw_misfit,
+seismic_envelope_misfit, seismic_awi_misfit, seismic_unbalanced_ot_misfit.
 """
 
 from __future__ import annotations
+
+import math
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.math import safe_sqrt
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_divide, safe_norm
+from calibrax.metrics.functional._unbalanced_sinkhorn import (
+    _unbalanced_sinkhorn_cost_divergence,
+)
 from calibrax.metrics.functional.image import ssim
 
 
@@ -560,3 +567,290 @@ def seismic_soft_dtw_misfit(  # noqa: DOC502  # the shape refusal is raised by _
         return jnp.maximum(_soft_dtw(p, t, gamma) - own, 0.0)
 
     return jnp.mean(jax.vmap(divergence)(pred, target))
+
+
+def _inexact_traces(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
+    """Prepare ``(n_traces, n_time)`` gathers preserving float64 when provided."""
+    p_arr = jnp.asarray(predictions)
+    t_arr = jnp.asarray(targets)
+    with jax.numpy_dtype_promotion("standard"):
+        work_dtype = jnp.result_type(p_arr, t_arr, jnp.float32)
+    pred, target = _prepare_arrays(p_arr, t_arr, dtype=work_dtype)
+    if pred.ndim < 1 or pred.shape[-1] < 1:
+        msg = f"Seismic gathers require at least 1 time sample, got shape {pred.shape}"
+        raise ValueError(msg)
+    return pred.reshape(-1, pred.shape[-1]), target.reshape(-1, target.shape[-1])
+
+
+def _hilbert_analytic_signal(traces: jax.Array) -> jax.Array:
+    """Compute the discrete-time analytic signal via Marple (1999) FFT Hilbert multiplier."""
+    n_time = traces.shape[-1]
+    dtype = traces.dtype
+    spectrum = jnp.fft.fft(traces, axis=-1)
+    h = jnp.zeros((n_time,), dtype=dtype)
+    if n_time % 2 == 0:
+        h = h.at[0].set(jnp.ones((), dtype=dtype))
+        h = h.at[n_time // 2].set(jnp.ones((), dtype=dtype))
+        h = h.at[1 : n_time // 2].set(jnp.asarray(2.0, dtype=dtype))
+    else:
+        h = h.at[0].set(jnp.ones((), dtype=dtype))
+        h = h.at[1 : (n_time + 1) // 2].set(jnp.asarray(2.0, dtype=dtype))
+    return jnp.fft.ifft(spectrum * h.astype(spectrum.dtype), axis=-1)
+
+
+_ENVELOPE_ENERGY_POWER = 2.0
+
+
+def _trace_envelope_power(traces: jax.Array, power: float) -> jax.Array:
+    """Compute smooth instantaneous envelope ``|z|^power`` with zero-safe reverse AD."""
+    analytic = _hilbert_analytic_signal(traces)
+    re = jnp.real(analytic)
+    im = jnp.imag(analytic)
+    mag_sq = re * re + im * im
+    if power == _ENVELOPE_ENERGY_POWER:
+        return mag_sq
+    env = safe_sqrt(mag_sq)
+    if power == 1.0:
+        return env
+    zero = jnp.zeros((), dtype=traces.dtype)
+    one = jnp.ones((), dtype=traces.dtype)
+    is_zero = env == zero
+    safe_env = jnp.where(is_zero, one, env)
+    return jnp.where(is_zero, zero, safe_env ** jnp.asarray(power, dtype=traces.dtype))
+
+
+def seismic_envelope_misfit(  # noqa: DOC502  # shape mismatch raised by _prepare_arrays
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    power: float = 1.0,
+) -> jax.Array:
+    """Instantaneous Hilbert-envelope L2 misfit for cycle-skip-resistant FWI.
+
+    Computes the discrete analytic signal (Marple 1999) via FFT along the time axis and
+    measures ``mean((E(predictions)^power - E(targets)^power)^2)`` (Bozdag, Trampert &
+    Tromp 2011; Wu, Luo & Wu 2014). Comparing low-frequency envelopes widens the basin of
+    attraction before switching to raw waveform L2 inversion.
+
+    Note:
+        Direction: LOWER (0.0 = perfect).
+        Range: [0, inf).
+        Symmetric. Differentiable everywhere (uses ``substrax.math.safe_sqrt`` at zero).
+
+    Args:
+        predictions: Predicted traces, shape ``(..., n_time)``.
+        targets: Observed traces, the same shape.
+        power: Positive envelope exponent (``1.0`` for amplitude envelope, ``2.0`` for
+            instantaneous energy envelope).
+
+    Returns:
+        Mean squared envelope difference across all traces and time samples.
+
+    Raises:
+        ValueError: If shapes differ or ``power`` is not finite and positive.
+    """
+    if not (math.isfinite(power) and power > 0.0):
+        msg = f"seismic_envelope_misfit requires finite power > 0, got {power!r}"
+        raise ValueError(msg)
+    pred, target = _inexact_traces(predictions, targets)
+    env_p = _trace_envelope_power(pred, power)
+    env_t = _trace_envelope_power(target, power)
+    return jnp.mean(jnp.square(env_p - env_t))
+
+
+def seismic_awi_misfit(  # noqa: DOC502  # shape mismatch raised by _prepare_arrays
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    reg: float = 1e-2,
+    dt: float = 1.0,
+    normalized: bool = True,
+) -> jax.Array:
+    """Adaptive Waveform Inversion (AWI) Wiener matching-filter misfit.
+
+    Implements Warner & Guasch (2016, *Geophysics* 81(6), R429-R445) and Symes (2024):
+    for each trace pair ``(p, d)``, solves the frequency-domain regularized Wiener
+    deconvolution ``V(w) = conj(P(w)) D(w) / (|P(w)|^2 + reg * max|P|^2)`` on a
+    zero-padded grid ``L >= 2 * n_time - 1`` (preventing circular wrap-around), transforms
+    to time-lag filter ``v(tau)``, and penalizes energy away from zero lag via
+    ``0.5 * sum((tau * v)^2) / sum(v^2)`` (when ``normalized=True``) or
+    ``0.5 * sum((tau * v)^2)``.
+
+    Note:
+        Direction: LOWER (0.0 = delta matching filter at zero lag).
+        Range: [0, inf).
+        Not symmetric (deconvolves ``predictions`` into ``targets``). Differentiable.
+
+    Args:
+        predictions: Predicted traces, shape ``(..., n_time)``.
+        targets: Observed traces, the same shape.
+        reg: Positive relative water-level regularization fraction of ``max(|P|^2)``.
+        dt: Positive sample spacing used to weight time lags ``tau = k * dt``.
+        normalized: Whether to normalize by matching-filter energy ``sum(v^2)``
+            (Warner & Guasch 2016, Eq. 7).
+
+    Returns:
+        Mean AWI misfit over all traces, a scalar.
+
+    Raises:
+        ValueError: If shapes differ, ``reg`` is non-positive, or ``dt`` is non-positive.
+    """
+    if not (math.isfinite(reg) and reg > 0.0):
+        msg = f"seismic_awi_misfit requires finite reg > 0, got {reg!r}"
+        raise ValueError(msg)
+    if not (math.isfinite(dt) and dt > 0.0):
+        msg = f"seismic_awi_misfit requires finite dt > 0, got {dt!r}"
+        raise ValueError(msg)
+
+    pred, target = _inexact_traces(predictions, targets)
+    dtype = pred.dtype
+    n_time = pred.shape[-1]
+    fft_len = 1 << max(2 * n_time - 2, 0).bit_length()
+    zero = jnp.zeros((), dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    tiny = jnp.asarray(float(jnp.finfo(dtype).tiny), dtype=dtype)
+    reg_arr = jnp.asarray(reg, dtype=dtype)
+
+    finite_trace = jnp.all(jnp.isfinite(pred), axis=-1) & jnp.all(jnp.isfinite(target), axis=-1)
+    p_hat = jnp.fft.rfft(pred, n=fft_len, axis=-1)
+    d_hat = jnp.fft.rfft(target, n=fft_len, axis=-1)
+    p_pow = jnp.real(p_hat) ** 2 + jnp.imag(p_hat) ** 2
+    p_max = jnp.max(p_pow, axis=-1, keepdims=True)
+    has_signal = finite_trace & (p_max[:, 0] > zero)
+    mu = jnp.maximum(reg_arr * p_max, tiny)
+    denom = jnp.where(has_signal[:, None], p_pow + mu, one)
+    v_hat = jnp.where(
+        has_signal[:, None],
+        jnp.conj(p_hat) * d_hat / denom.astype(p_hat.dtype),
+        jnp.zeros_like(p_hat),
+    )
+    v_time = jnp.fft.irfft(v_hat, n=fft_len, axis=-1)
+
+    idx = jnp.arange(fft_len, dtype=jnp.int32)
+    signed_lags = jnp.where(idx <= fft_len // 2, idx, idx - fft_len).astype(dtype)
+    tau = signed_lags * jnp.asarray(dt, dtype=dtype)
+    weighted_energy = jnp.sum(jnp.square(tau[None, :] * v_time), axis=-1)
+    if not normalized:
+        per_trace = jnp.where(has_signal, half * weighted_energy, zero)
+        return jnp.mean(nan_when_false(finite_trace, per_trace))
+    v_energy = jnp.sum(jnp.square(v_time), axis=-1)
+    active = has_signal & (v_energy > tiny)
+    safe_energy = jnp.where(active, v_energy, one)
+    per_trace = jnp.where(active, half * weighted_energy / safe_energy, zero)
+    return jnp.mean(nan_when_false(finite_trace, per_trace))
+
+
+_UOT_NORMALIZATIONS = ("softplus_split", "softplus", "nonnegative")
+
+
+def _validate_uot_misfit_args(
+    normalization: str,
+    b: float,
+    epsilon: float,
+    rho: float,
+    dt: float,
+    max_iterations: int,
+    tol: float,
+) -> None:
+    """Validate hyperparameters for :func:`seismic_unbalanced_ot_misfit`."""
+    if normalization not in _UOT_NORMALIZATIONS:
+        msg = f"normalization must be one of {_UOT_NORMALIZATIONS}, got {normalization!r}"
+        raise ValueError(msg)
+    for name, val in (("b", b), ("epsilon", epsilon), ("rho", rho), ("dt", dt), ("tol", tol)):
+        if not (math.isfinite(val) and val > 0.0):
+            msg = f"seismic_unbalanced_ot_misfit requires finite {name} > 0, got {val!r}"
+            raise ValueError(msg)
+    if isinstance(max_iterations, bool) or max_iterations < 1:
+        msg = f"max_iterations must be >= 1, got {max_iterations!r}"
+        raise ValueError(msg)
+
+
+def seismic_unbalanced_ot_misfit(  # noqa: DOC502, PLR0913  # validation in helper
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    epsilon: float = 0.05,
+    rho: float = 1.0,
+    dt: float = 1.0,
+    normalization: str = "softplus_split",
+    b: float = 1.0,
+    max_iterations: int = 500,
+    tol: float = 1e-6,
+) -> jax.Array:
+    """Unbalanced Sinkhorn divergence misfit on seismic traces (KL marginal relaxation).
+
+    Implements entropic unbalanced optimal transport for FWI (Chizat et al. 2018;
+    Sejourne et al. 2019; Wang, Dong & Yang 2026) on the 1-D quadratic time-axis ground
+    cost ``C_ij = 0.5 * ((i - j) * dt)^2``. Unlike balanced Wasserstein-2, KL marginal
+    relaxation (``rho``) accommodates amplitude/mass mismatch without forcing global
+    trace normalization that distorts relative event amplitudes.
+
+    **Normalizations:**
+
+    - ``"softplus_split"`` (default): splits signed traces into strictly positive channels
+      ``softplus(b * s)`` and ``softplus(-b * s)`` and sums their unbalanced Sinkhorn
+      divergences — symmetric, polarity-preserving, and zero iff ``predictions == targets``.
+    - ``"softplus"``: single strictly positive channel ``softplus(b * s)``.
+    - ``"nonnegative"``: uses already non-negative traces directly (e.g. envelopes).
+
+    Note:
+        Direction: LOWER (0.0 = identical traces).
+        Range: [0, inf).
+        Symmetric. Differentiable via dual envelope theorem inside
+        :func:`~calibrax.metrics.functional.divergence.unbalanced_sinkhorn_divergence`.
+
+    Args:
+        predictions: Predicted traces, shape ``(..., n_time)``.
+        targets: Observed traces, the same shape.
+        epsilon: Positive entropic regularization strength.
+        rho: Positive KL marginal relaxation weight (smaller tolerates larger mass mismatch).
+        dt: Positive sample spacing on the time grid.
+        normalization: Trace-to-measure transform (``"softplus_split"``, ``"softplus"``,
+            or ``"nonnegative"``).
+        b: Positive softplus scale parameter (used by ``"softplus_split"`` and ``"softplus"``).
+        max_iterations: Maximum log-domain unbalanced Sinkhorn iterations.
+        tol: Positive dual convergence tolerance.
+
+    Returns:
+        Mean unbalanced Sinkhorn divergence over traces, a scalar.
+
+    Raises:
+        ValueError: If shapes differ or any hyperparameter is invalid.
+    """
+    _validate_uot_misfit_args(normalization, b, epsilon, rho, dt, max_iterations, tol)
+    pred, target = _inexact_traces(predictions, targets)
+    dtype = pred.dtype
+    n_time = pred.shape[-1]
+    t_grid = jnp.arange(n_time, dtype=dtype) * jnp.asarray(dt, dtype=dtype)
+    diff = t_grid[:, None] - t_grid[None, :]
+    cost = jnp.asarray(0.5, dtype=dtype) * (diff * diff)
+    b_arr = jnp.asarray(b, dtype=dtype)
+
+    eps_arr = jnp.asarray(epsilon, dtype=dtype)
+    rho_arr = jnp.asarray(rho, dtype=dtype)
+
+    def _div_pair(mu: jax.Array, nu: jax.Array) -> jax.Array:
+        return _unbalanced_sinkhorn_cost_divergence(
+            cost,
+            cost,
+            cost,
+            mu,
+            nu,
+            epsilon=eps_arr,
+            rho=rho_arr,
+            max_iter=max_iterations,
+            threshold=tol,
+        )
+
+    if normalization == "softplus_split":
+        p_pos, t_pos = jax.nn.softplus(b_arr * pred), jax.nn.softplus(b_arr * target)
+        p_neg, t_neg = jax.nn.softplus(-b_arr * pred), jax.nn.softplus(-b_arr * target)
+        d_pos = jax.vmap(_div_pair)(p_pos, t_pos)
+        d_neg = jax.vmap(_div_pair)(p_neg, t_neg)
+        return jnp.mean(d_pos + d_neg)
+    if normalization == "softplus":
+        return jnp.mean(
+            jax.vmap(_div_pair)(jax.nn.softplus(b_arr * pred), jax.nn.softplus(b_arr * target))
+        )
+    return jnp.mean(jax.vmap(_div_pair)(pred, target))

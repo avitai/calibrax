@@ -6,10 +6,11 @@ true distance metrics. This module covers f-divergences (KL, JS, Hellinger,
 chi-squared, Renyi, TV), optimal transport metrics (Wasserstein, Sinkhorn,
 sliced Wasserstein), kernel-based metrics (MMD), and Bregman divergences.
 
-Includes 13 functions: kl_divergence, js_divergence, wasserstein_1d, mmd,
+Includes 15 functions: kl_divergence, js_divergence, wasserstein_1d, mmd,
 total_variation, reverse_kl_divergence, hellinger_distance,
 chi_squared_divergence, renyi_divergence, f_divergence,
-sinkhorn_divergence, sliced_wasserstein, bregman_divergence.
+sinkhorn_divergence, unbalanced_sinkhorn_plan, unbalanced_sinkhorn_divergence,
+sliced_wasserstein, bregman_divergence.
 """
 
 from __future__ import annotations
@@ -40,7 +41,40 @@ from calibrax.metrics._utils import (
     safe_log,
     safe_root,
 )
+from calibrax.metrics.functional._unbalanced_sinkhorn import (
+    unbalanced_sinkhorn_divergence,
+    unbalanced_sinkhorn_plan,
+)
 from calibrax.metrics.kernels import GaussianKernel, Kernel
+
+
+__all__ = [
+    "MMD_REGISTRY_KERNEL",
+    "SLICED_WASSERSTEIN_PROJECTIONS",
+    "SLICED_WASSERSTEIN_REGISTRY_SEED",
+    "SinkhornResult",
+    "bregman_divergence",
+    "chi_squared_divergence",
+    "f_divergence",
+    "hellinger_distance",
+    "js_divergence",
+    "kl_divergence",
+    "kolmogorov_smirnov_distance",
+    "mmd",
+    "mmd_squared_unbiased",
+    "registry_mmd",
+    "registry_mmd_squared_unbiased",
+    "registry_sliced_wasserstein",
+    "renyi_divergence",
+    "reverse_kl_divergence",
+    "sinkhorn_divergence",
+    "sinkhorn_plan",
+    "sliced_wasserstein",
+    "total_variation",
+    "unbalanced_sinkhorn_divergence",
+    "unbalanced_sinkhorn_plan",
+    "wasserstein_1d",
+]
 
 
 # Renyi divergence is undefined at alpha = 1; treat values this close as 1.

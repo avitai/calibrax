@@ -14,6 +14,15 @@ and uses semantic versioning while the public API stabilizes.
   bootstrap and leave-one-out jackknife pass across confidence intervals and multiple
   one-sided/two-sided p-value evaluations under `jax.jit`, `jax.debug_nans`, and strict dtype
   promotion.
+- `calibrax.metrics.functional.divergence`: added log-domain `unbalanced_sinkhorn_plan` (with
+  implicit Schur-complement JVP) and debiased `unbalanced_sinkhorn_divergence` (with KL marginal
+  relaxation and dual envelope-theorem AD), re-exported from `calibrax.metrics.functional` and
+  registered as `unbalanced_sinkhorn_divergence`.
+- `calibrax.metrics.functional.seismic`: added `seismic_envelope_misfit` (FFT Hilbert
+  instantaneous-envelope L2), `seismic_awi_misfit` (Adaptive Waveform Inversion regularized
+  Wiener matching filter), and `seismic_unbalanced_ot_misfit` (entropic unbalanced Sinkhorn
+  divergence on 1-D quadratic time cost), registered in the `seismic` domain and re-exported from
+  `calibrax.metrics.functional`.
 
 ### Changed
 
