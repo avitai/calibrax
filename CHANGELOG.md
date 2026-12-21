@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.35] - 2026-12-20
+
 ### Added
 
 - `calibrax.statistics.bootstrap_p_value`: pure-JAX, `jax.jit`-compatible bootstrap p-value
