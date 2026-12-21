@@ -125,27 +125,27 @@ def _percentile_traced(ordered: jax.Array, q: float | jax.Array) -> jax.Array:
     return jnp.where(fraction < half, low + step * fraction, high - step * (one - fraction))
 
 
-def _bca_bounds(
+def _bca_parameters(
     value: jax.Array,
-    ordered: jax.Array,
     samples: jax.Array,
     arrays: list[jax.Array],
     statistic: Callable[..., ArrayLike],
     *,
-    confidence: float,
     batch_size: int | None,
-) -> tuple[jax.Array, jax.Array]:
-    """Bias-corrected and accelerated (BCa) bounds (Efron 1987; SciPy ``_bca_interval``)."""
-    work_dtype = _bootstrap_work_dtype(ordered.dtype)
-    ordered_f = ordered.astype(work_dtype)
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Compute BCa bias-correction ``z0``, jackknife acceleration ``a``, and validity flag."""
+    work_dtype = _bootstrap_work_dtype(samples.dtype)
     samples_f = samples.astype(work_dtype)
     val_f = value.astype(work_dtype)
 
     b_count = samples_f.shape[0]
-    nonzeros = jnp.count_nonzero(samples_f < val_f) + jnp.count_nonzero(samples_f <= val_f)
-    pct = nonzeros.astype(work_dtype) / jnp.asarray(2.0 * b_count, dtype=work_dtype)
-    valid_pct = (pct > 0.0) & (pct < 1.0)
-    z0_hat = ndtri(jnp.where(valid_pct, pct, jnp.asarray(0.5, dtype=work_dtype)))
+    lower_nonzeros = jnp.count_nonzero(samples_f < val_f) + jnp.count_nonzero(samples_f <= val_f)
+    upper_nonzeros = (2 * b_count) - lower_nonzeros
+    tail_nonzeros = jnp.minimum(lower_nonzeros, upper_nonzeros)
+    valid_pct = tail_nonzeros > 0
+    tail_pct = tail_nonzeros.astype(work_dtype) / jnp.asarray(2.0 * b_count, dtype=work_dtype)
+    abs_z0 = -ndtri(jnp.where(valid_pct, tail_pct, jnp.asarray(0.5, dtype=work_dtype)))
+    z0_hat = jnp.where(lower_nonzeros <= upper_nonzeros, -abs_z0, abs_z0)
 
     length = arrays[0].shape[0]
     base = jnp.arange(length - 1, dtype=jnp.int32)
@@ -169,27 +169,77 @@ def _bca_bounds(
     a_hat = jnp.sum(u * u * u) / (
         jnp.asarray(6.0, dtype=work_dtype) * safe_u_sq * jnp.sqrt(safe_u_sq)
     )
+    valid_params = valid_pct & valid_jack & (~jnp.isnan(val_f)) & (~jnp.any(jnp.isnan(samples_f)))
+    return z0_hat, a_hat, valid_params
 
+
+def _bca_bounds(
+    value: jax.Array,
+    ordered: jax.Array,
+    samples: jax.Array,
+    arrays: list[jax.Array],
+    statistic: Callable[..., ArrayLike],
+    *,
+    confidence: float,
+    batch_size: int | None,
+) -> tuple[jax.Array, jax.Array]:
+    """Bias-corrected and accelerated (BCa) bounds (Efron 1987; SciPy ``_bca_interval``)."""
+    work_dtype = _bootstrap_work_dtype(ordered.dtype)
+    ordered_f = ordered.astype(work_dtype)
+    z0_hat, a_hat, valid_params = _bca_parameters(
+        value, samples, arrays, statistic, batch_size=batch_size
+    )
+
+    one = jnp.asarray(1.0, dtype=work_dtype)
     tail = (1.0 - confidence) / 2.0
     z_alpha = ndtri(jnp.asarray(tail, dtype=work_dtype))
     num1 = z0_hat + z_alpha
     num2 = z0_hat - z_alpha
     denom1 = one - a_hat * num1
     denom2 = one - a_hat * num2
-    valid = (
-        valid_pct
-        & valid_jack
-        & (denom1 > 0.0)
-        & (denom2 > 0.0)
-        & (~jnp.isnan(val_f))
-        & (~jnp.any(jnp.isnan(ordered_f)))
-    )
+    valid = valid_params & (denom1 > 0.0) & (denom2 > 0.0)
     alpha_1 = ndtr(z0_hat + num1 / jnp.where(denom1 > 0.0, denom1, one))
     alpha_2 = ndtr(z0_hat + num2 / jnp.where(denom2 > 0.0, denom2, one))
     return (
         nan_when_false(valid, _percentile_traced(ordered_f, alpha_1)),
         nan_when_false(valid, _percentile_traced(ordered_f, alpha_2)),
     )
+
+
+def _invert_bca_p_values(
+    samples: jax.Array,
+    null_value: jax.Array,
+    *,
+    z0_hat: jax.Array,
+    a_hat: jax.Array,
+    valid_params: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Invert Efron's BCa bounds directly for both one-sided tails without ``1 - p`` cancellation."""
+    work_dtype = z0_hat.dtype
+    samples_f = samples.astype(work_dtype)
+    null_f = null_value.astype(work_dtype)
+    b_count = samples_f.shape[0]
+
+    # Mid-CDF folded onto (0, 0.5] so ndtri avoids 1 - eps cancellation at the upper tail.
+    expanded_null = null_f[..., None]
+    below = jnp.sum(samples_f < expanded_null, axis=-1)
+    at_or_below = jnp.sum(samples_f <= expanded_null, axis=-1)
+    lower_num = below + at_or_below + 1
+    upper_num = (2 * b_count + 2) - lower_num
+    q_tail = jnp.minimum(lower_num, upper_num).astype(work_dtype) / jnp.asarray(
+        2.0 * (b_count + 1), dtype=work_dtype
+    )
+    abs_w = -ndtri(q_tail)
+    w = jnp.where(lower_num <= upper_num, -abs_w, abs_w)
+    delta = w - z0_hat
+    one = jnp.asarray(1.0, dtype=work_dtype)
+    zero = jnp.asarray(0.0, dtype=work_dtype)
+    denom = one + a_hat * delta
+    z_alpha = delta / jnp.where(denom > 0.0, denom, one) - z0_hat
+    p_greater = jnp.where(denom > 0.0, ndtr(z_alpha), jnp.where(delta < 0.0, zero, one))
+    p_less = jnp.where(denom > 0.0, ndtr(-z_alpha), jnp.where(delta < 0.0, one, zero))
+    valid = valid_params & (~jnp.isnan(null_f))
+    return p_greater, p_less, valid
 
 
 def _draw_bootstrap_indices(
@@ -379,3 +429,104 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
         lower = _percentile_traced(ordered, tail)
         upper = _percentile_traced(ordered, 1.0 - tail)
     return BootstrapInterval(value=value, lower=lower, upper=upper, samples=samples)
+
+
+# PLR0913: mirrors bootstrap_interval's resampling knobs plus null_value and alternative.
+def bootstrap_p_value(  # noqa: DOC502, PLR0913  # validated in helper
+    statistic: Callable[..., ArrayLike],
+    *data: ArrayLike,
+    null_value: ArrayLike = 0.0,
+    key: jax.Array,
+    alternative: Literal["two-sided", "greater", "less"] = "two-sided",
+    num_resamples: int = DEFAULT_RESAMPLES,
+    batch_size: int | None = None,
+    method: Literal["percentile", "bca"] = "percentile",
+    block_length: int = 1,
+    block_method: Literal["moving", "circular"] = "circular",
+) -> jax.Array:
+    """Compute a bootstrap p-value by inverting the percentile or BCa confidence interval.
+
+    Under ``method="bca"``, inverts Efron's bias-corrected and accelerated confidence bound
+    (Efron 1987; DiCiccio & Efron 1996) so that ``p_value < alpha`` agrees with the BCa
+    confidence interval excluding ``null_value`` at level ``1 - alpha`` (one-sided) or
+    ``1 - 2 * alpha`` (two-sided). Accepts scalar or array ``null_value`` so multiple
+    thresholds (for example a non-inferiority margin and zero) share one bootstrap and
+    jackknife pass.
+
+    Args:
+        statistic: Pure JAX function mapping the resampled arrays to a scalar.
+        *data: One or more arrays of the same leading length, resampled together.
+        null_value: Null hypothesis threshold(s) ``theta_0`` (scalar or array).
+        key: Single JAX PRNG key split into one key per resample.
+        alternative: Alternative hypothesis: ``"greater"`` tests ``H0: theta <= null_value``,
+            ``"less"`` tests ``H0: theta >= null_value``, and ``"two-sided"`` tests
+            ``H0: theta == null_value``.
+        num_resamples: Number of bootstrap resamples.
+        batch_size: Optional ``jax.lax.map`` chunk size bounding peak memory.
+        method: Confidence-interval family to invert: ``"percentile"`` or ``"bca"``.
+        block_length: Contiguous block length for time-series resampling (``1`` for i.i.d.).
+        block_method: Block boundary convention when ``block_length > 1``.
+
+    Returns:
+        Scalar or array p-value(s) matching the shape of ``null_value``.
+
+    Raises:
+        ValueError: If ``alternative`` is unsupported or any bootstrap parameter is invalid.
+    """
+    if alternative not in ("two-sided", "greater", "less"):
+        msg = f"alternative must be 'two-sided', 'greater', or 'less', got {alternative!r}"
+        raise ValueError(msg)
+    resample_key = require_key(key, name="key")
+    arrays = _validate_bootstrap_args(
+        data,
+        num_resamples=num_resamples,
+        confidence=0.95,
+        batch_size=batch_size,
+        method=method,
+        block_length=block_length,
+        block_method=block_method,
+    )
+    length = arrays[0].shape[0]
+    value = jnp.asarray(statistic(*arrays))
+    resample_keys = jax.random.split(resample_key, num_resamples)
+
+    def one_resample(draw_key: jax.Array) -> jax.Array:
+        index = _draw_bootstrap_indices(
+            draw_key, length, block_length=block_length, block_method=block_method
+        )
+        return jnp.asarray(statistic(*(a[index] for a in arrays)))
+
+    samples = (
+        jax.vmap(one_resample)(resample_keys)
+        if batch_size is None
+        else jax.lax.map(one_resample, resample_keys, batch_size=batch_size)
+    )
+    null_arr = jnp.asarray(null_value)
+    work_dtype = _bootstrap_work_dtype(samples.dtype)
+
+    if method == "bca":
+        z0_hat, a_hat, valid_params = _bca_parameters(
+            value, samples, arrays, statistic, batch_size=batch_size
+        )
+        p_greater, p_less, valid = _invert_bca_p_values(
+            samples, null_arr, z0_hat=z0_hat, a_hat=a_hat, valid_params=valid_params
+        )
+    else:
+        samples_f = samples.astype(work_dtype)
+        null_f = null_arr.astype(work_dtype)
+        expanded_null = null_f[..., None]
+        denom = jnp.asarray(float(num_resamples + 1), dtype=work_dtype)
+        p_greater = (jnp.sum(samples_f <= expanded_null, axis=-1) + 1).astype(work_dtype) / denom
+        p_less = (jnp.sum(samples_f >= expanded_null, axis=-1) + 1).astype(work_dtype) / denom
+        valid = (~jnp.any(jnp.isnan(samples_f))) & (~jnp.isnan(null_f))
+
+    if alternative == "greater":
+        raw_p = p_greater
+    elif alternative == "less":
+        raw_p = p_less
+    else:
+        raw_p = jnp.minimum(
+            jnp.asarray(2.0, dtype=work_dtype) * jnp.minimum(p_greater, p_less),
+            jnp.asarray(1.0, dtype=work_dtype),
+        )
+    return nan_when_false(valid, raw_p)

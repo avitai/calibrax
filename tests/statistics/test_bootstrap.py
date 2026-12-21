@@ -11,8 +11,9 @@ import pytest
 from flax import nnx
 from scipy import special, stats
 from substrax.testing import TraceCounter
+from substrax.testing.accuracy import assert_forward_error
 
-from calibrax.statistics import bootstrap_interval, BootstrapInterval
+from calibrax.statistics import bootstrap_interval, bootstrap_p_value, BootstrapInterval
 
 
 def _mean(x: jax.Array) -> jax.Array:
@@ -452,3 +453,212 @@ def test_bca_jit_traces_once_batches_cleanly_and_handles_degenerate_inputs() -> 
         bootstrap_interval(_mean, jnp.array([1.0]), key=jax.random.key(0), method="bca")
     with pytest.raises(ValueError, match="method"):
         bootstrap_interval(_mean, data, key=jax.random.key(0), method="unknown")  # type: ignore[arg-type]
+
+
+def test_bootstrap_p_value_inverts_bca_and_percentile_intervals_and_jits() -> None:
+    """BCa p-value inversion agrees with BCa CI inclusion and supports vector thresholds + JIT."""
+    rng = np.random.default_rng(41)
+    skewed = rng.lognormal(mean=0.0, sigma=1.0, size=60).astype(np.float32)
+    key = jax.random.key(19)
+
+    interval = bootstrap_interval(
+        _mean, skewed, key=key, num_resamples=2000, confidence=0.90, method="bca"
+    )
+    # Exact CI duality at alpha = 0.05 (two-sided 90% CI -> 5% each tail):
+    # null slightly below lower bound -> p_greater < 0.05; slightly above -> p_greater > 0.05.
+    lo = float(interval.lower)
+    hi = float(interval.upper)
+    eps = 0.02 * (hi - lo)
+    p_below_lo, p_above_lo = bootstrap_p_value(
+        _mean,
+        skewed,
+        null_value=jnp.array([lo - eps, lo + eps], dtype=jnp.float32),
+        key=key,
+        alternative="greater",
+        num_resamples=2000,
+        method="bca",
+    )
+    assert float(p_below_lo) < 0.05 < float(p_above_lo)
+
+    p_above_hi, p_below_hi = bootstrap_p_value(
+        _mean,
+        skewed,
+        null_value=jnp.array([hi + eps, hi - eps], dtype=jnp.float32),
+        key=key,
+        alternative="less",
+        num_resamples=2000,
+        method="bca",
+    )
+    assert float(p_above_hi) < 0.05 < float(p_below_hi)
+
+    p_two = bootstrap_p_value(
+        _mean,
+        skewed,
+        null_value=jnp.asarray(lo - eps, dtype=jnp.float32),
+        key=key,
+        alternative="two-sided",
+        num_resamples=2000,
+        method="bca",
+    )
+    # Scaling by 2.0 is exact in binary floating point (exponent increment only).
+    np.testing.assert_array_equal(p_two, jnp.float32(2.0) * p_below_lo)
+
+    # Percentile p-value matches (1 + count(samples <= null)) / (B + 1).
+    p_pct = bootstrap_p_value(
+        _mean,
+        skewed,
+        null_value=jnp.asarray(lo, dtype=jnp.float32),
+        key=key,
+        alternative="greater",
+        num_resamples=2000,
+        method="percentile",
+    )
+    expected_pct = (1 + int(np.sum(np.asarray(interval.samples) <= lo))) / 2001.0
+    assert_forward_error(p_pct, expected_pct, condition=1.0, what="percentile bootstrap p-value")
+
+    # Compiles cleanly under jax.jit with zero retracing across different null thresholds.
+    counter = TraceCounter()
+    counted_mean = counter.wrap(_mean)
+    compiled = jax.jit(
+        bootstrap_p_value,
+        static_argnames=("statistic", "alternative", "num_resamples", "batch_size", "method"),
+    )
+    # Point estimate + mapped resamples + mapped jackknife = 3 traces on initial compilation.
+    with counter.expect(new_traces=3):
+        p_jit_below = compiled(
+            counted_mean,
+            skewed,
+            null_value=jnp.asarray(lo - eps, dtype=jnp.float32),
+            key=key,
+            alternative="greater",
+            num_resamples=2000,
+            batch_size=250,
+            method="bca",
+        )
+    with counter.expect(new_traces=0):
+        p_jit_above = compiled(
+            counted_mean,
+            skewed,
+            null_value=jnp.asarray(lo + eps, dtype=jnp.float32),
+            key=key,
+            alternative="greater",
+            num_resamples=2000,
+            batch_size=250,
+            method="bca",
+        )
+
+    # Same reduction layout (batch_size=250) agrees between eager and compiled to float32 precision,
+    # and batched BCa preserves exact CI duality at alpha=0.05 despite a few-ULP reduction shift.
+    p_eager_batched = bootstrap_p_value(
+        _mean,
+        skewed,
+        null_value=jnp.asarray(lo - eps, dtype=jnp.float32),
+        key=key,
+        alternative="greater",
+        num_resamples=2000,
+        batch_size=250,
+        method="bca",
+    )
+    assert_forward_error(
+        p_jit_below,
+        float(p_eager_batched),
+        condition=1.0,
+        what="jitted vs eager batched BCa p-value",
+    )
+    assert float(p_jit_below) < 0.05 < float(p_jit_above)
+
+    # Degenerate constant sample returns NaN under BCa; invalid alternative raises ValueError.
+    p_const = bootstrap_p_value(
+        _mean,
+        jnp.full(8, 3.0, dtype=jnp.float32),
+        null_value=2.0,
+        key=key,
+        alternative="greater",
+        num_resamples=32,
+        method="bca",
+    )
+    assert np.isnan(float(p_const))
+
+    with pytest.raises(ValueError, match="alternative"):
+        bootstrap_p_value(
+            _mean,
+            skewed,
+            null_value=0.0,
+            key=key,
+            alternative="invalid",  # type: ignore[arg-type]
+        )
+
+
+def test_bootstrap_p_value_bca_upper_tail_avoids_float32_cancellation_and_is_symmetric() -> None:
+    """Direct ndtr(-z_alpha) preserves extreme upper-tail float32 accuracy and tail symmetry."""
+    rng = np.random.default_rng(7)
+    # Negatively skewed sample where an extreme upper-tail null yields z_alpha > 5 in float32,
+    # where naive 1.0 - ndtr(z_alpha) loses precision or flushes to 0.0.
+    neg_skewed = (-rng.lognormal(mean=0.0, sigma=1.5, size=80)).astype(np.float32)
+    null_hi = jnp.float32(float(np.max(neg_skewed)) + 5.0)
+    key = jax.random.key(23)
+
+    p_less = bootstrap_p_value(
+        _mean,
+        neg_skewed,
+        null_value=null_hi,
+        key=key,
+        alternative="less",
+        num_resamples=2000,
+        method="bca",
+    )
+    p_greater_negated = bootstrap_p_value(
+        _mean,
+        -neg_skewed,
+        null_value=-null_hi,
+        key=key,
+        alternative="greater",
+        num_resamples=2000,
+        method="bca",
+    )
+    # In float32, naive 1.0 - ndtr(z_alpha) loses >4% accuracy past z=5 and flushes to 0 past z=6.
+    assert 0.0 < float(p_less) < 1e-6
+
+    with jax.enable_x64(True):
+        p_less_64 = bootstrap_p_value(
+            _mean,
+            jnp.asarray(neg_skewed, dtype=jnp.float64),
+            null_value=jnp.float64(float(null_hi)),
+            key=key,
+            alternative="less",
+            num_resamples=2000,
+            method="bca",
+        )
+    # Negation symmetry and float64 agreement in the far upper tail.
+    assert_forward_error(
+        p_less,
+        float(p_greater_negated),
+        condition=5.0,
+        what="BCa upper-tail vs negated lower-tail symmetry",
+    )
+    assert_forward_error(
+        p_less,
+        float(p_less_64),
+        condition=20.0,
+        what="BCa float32 extreme upper-tail p-value vs float64",
+    )
+
+
+def test_bootstrap_p_value_safe_under_debug_nans_and_strict_dtype() -> None:
+    """Valid BCa and percentile p-value calls trace cleanly under debug_nans and strict dtypes."""
+    data = jnp.asarray([1.0, 2.0, 2.5, 4.0, 7.0, 11.0, 18.0, 29.0], dtype=jnp.float32)
+    key = jax.random.key(31)
+    with jax.debug_nans(True), jax.numpy_dtype_promotion("strict"):
+        for method in ("bca", "percentile"):
+            for alternative in ("greater", "less", "two-sided"):
+                p = bootstrap_p_value(
+                    _mean,
+                    data,
+                    null_value=jnp.float32(5.0),
+                    key=key,
+                    alternative=alternative,
+                    num_resamples=64,
+                    method=method,
+                )
+                assert bool(jnp.isfinite(p))
+                assert 0.0 <= float(p) <= 1.0

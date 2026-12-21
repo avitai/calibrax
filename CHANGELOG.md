@@ -9,6 +9,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `calibrax.statistics.bootstrap_p_value`: pure-JAX, `jax.jit`-compatible bootstrap p-value
+  inverting percentile or Efron's bias-corrected and accelerated (BCa) confidence intervals
+  (`alternative` in `{"two-sided", "greater", "less"}`), accepting scalar or array
+  `null_value` thresholds in a single bootstrap/jackknife pass.
 - `calibrax.metrics.kernels`: `GaussianKernel`, `LaplaceKernel` and `PolynomialKernel`, frozen
   dataclasses registered as JAX pytrees and as Flax NNX data. Hyperparameters are leaves, so one
   compiled function serves every bandwidth, a vmap can run over bandwidths, and a module may hold
