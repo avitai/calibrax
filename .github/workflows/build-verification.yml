@@ -61,8 +61,10 @@ jobs:
 
       - name: Install in clean venv and verify import
         run: |
-          uv venv /tmp/test-env
-          # --refresh: a fresh install reads PyPI, not the restored cache. The import reaches
-          # the numerical stack: `import calibrax` alone never loads flax.nnx.
-          VIRTUAL_ENV=/tmp/test-env uv pip install --refresh dist/*.whl
-          /tmp/test-env/bin/python -c "import calibrax, calibrax.core.adapters; print(calibrax.__version__)"
+          uv venv "$RUNNER_TEMP/test-env"
+          # Constrain wheel resolution to uv.lock (-c, not -r) so missing declared runtime
+          # dependencies still fail while PR verification stays immune to unpinned upstream
+          # releases. Unpinned PyPI compatibility runs weekly in upstream-compat.yml.
+          uv export --frozen --no-dev --no-emit-project --no-hashes --no-header -o "$RUNNER_TEMP/constraints.txt"
+          VIRTUAL_ENV="$RUNNER_TEMP/test-env" uv pip install -c "$RUNNER_TEMP/constraints.txt" dist/*.whl
+          "$RUNNER_TEMP/test-env/bin/python" -c "import calibrax, calibrax.core.adapters; print(calibrax.__version__)"
