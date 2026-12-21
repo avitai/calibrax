@@ -9,6 +9,17 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `calibrax.metrics.kernels`: `GaussianKernel`, `LaplaceKernel` and `PolynomialKernel`, frozen
+  dataclasses registered as JAX pytrees and as Flax NNX data. Hyperparameters are leaves, so one
+  compiled function serves every bandwidth, a vmap can run over bandwidths, and a module may hold
+  a kernel; the polynomial degree is static. `PolynomialKernel` defaults to scikit-learn's and
+  KID's degree 3, `gamma = 1 / d`, `coef = 1`; degree 1, gamma 1 and coef 0 is the linear kernel.
+- `calibrax.metrics.functional.geometric.earth_movers_distance`: the exact `W_p` between
+  equal-size point sets, registered in the `geometric` domain. scipy's `linear_sum_assignment`
+  solves the matching on the host from float64 costs through one `jax.pure_callback` per call,
+  batched under `vmap`; its inputs pass through `stop_gradient`, so the device recomputes the
+  matched cost and differentiates it in forward and reverse mode (Danskin's theorem). A
+  non-finite point gives `NaN`. The callback needs a CPU device in `JAX_PLATFORMS`.
 - `calibrax.metrics.stateful`: JAX-native weighted streaming sufficient statistics (Pebay 2016)
   with exact pairwise and tree reductions for sharded evaluation: `MomentsState`,
   `CovarianceState`, `moments_from_batch`, `covariance_from_batch`, `merge_moments`,
@@ -25,6 +36,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `mmd` and `mmd_squared_unbiased` take a required `kernel=` kernel object and optional
+  per-sample weights `a` and `b`, each scaled to sum 1; the `kernel` string and `bandwidth`
+  arguments are removed. A 0/1 mask as weights gives the statistic of the kept samples at a
+  fixed shape. The unbiased estimate divides each within-sample sum by
+  `sum_{i != j} a_i a_j`, which is unbiased for weights fixed before sampling. Inputs keep
+  their floating dtype (float64 stays float64, half precision is promoted to float32) where they
+  were cast to float32 before. The registry's `mmd` and `mmd_squared_unbiased` entries use
+  `MMD_REGISTRY_KERNEL`, a Gaussian kernel of bandwidth 1.0, and return the values they returned
+  before.
 - `calibrax.metrics.functional._crps` (`crps`, `fair_crps`, `almost_fair_crps`,
   `threshold_weighted_crps`): upgraded the shared ensemble CRPS kernel to the factored
   adjacent-gap spacing identity with a rematerialized, sample-chunked `O(N * M log M)`
@@ -62,23 +82,6 @@ and uses semantic versioning while the public API stabilizes.
   and R's `Hmisc::wtd.rank` for frequency weights) with explicit `mask`, `weights`, and
   `nan_policy` (`"propagate"` or `"omit"`), shared directly by
   `calibrax.metrics.functional.statistical.spearman_rank_correlation`.
-- `calibrax.metrics.kernels`: `GaussianKernel`, `LaplaceKernel` and `PolynomialKernel`, frozen
-  dataclasses registered as JAX pytrees and as Flax NNX data. Hyperparameters are leaves, so one
-  compiled function serves every bandwidth, a vmap can run over bandwidths, and a module may hold
-  a kernel; the polynomial degree is static. `PolynomialKernel` defaults to scikit-learn's and
-  KID's degree 3, `gamma = 1 / d`, `coef = 1`; degree 1, gamma 1 and coef 0 is the linear kernel.
-
-### Changed
-
-- `mmd` and `mmd_squared_unbiased` take a required `kernel=` kernel object and optional
-  per-sample weights `a` and `b`, each scaled to sum 1; the `kernel` string and `bandwidth`
-  arguments are removed. A 0/1 mask as weights gives the statistic of the kept samples at a
-  fixed shape. The unbiased estimate divides each within-sample sum by
-  `sum_{i != j} a_i a_j`, which is unbiased for weights fixed before sampling. Inputs keep
-  their floating dtype (float64 stays float64, half precision is promoted to float32) where they
-  were cast to float32 before. The registry's `mmd` and `mmd_squared_unbiased` entries use
-  `MMD_REGISTRY_KERNEL`, a Gaussian kernel of bandwidth 1.0, and return the values they returned
-  before.
 
 ### Changed
 
