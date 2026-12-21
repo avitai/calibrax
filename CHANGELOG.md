@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.statistics.bootstrap_p_value_from_interval` and optional BCa parameter fields
+  (`bias_correction`, `acceleration`, `bca_valid`) on `BootstrapInterval`: reuse a single
+  bootstrap and leave-one-out jackknife pass across confidence intervals and multiple
+  one-sided/two-sided p-value evaluations under `jax.jit`, `jax.debug_nans`, and strict dtype
+  promotion.
+
 ### Changed
 
 - `.github/workflows/security.yml`: run venv-free `audit-lock@c085aa3ba397` and single-pass `bandit -ll` via `uvx` on `ubuntu-slim` with `uv 0.13.4`.

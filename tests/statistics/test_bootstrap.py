@@ -13,7 +13,12 @@ from scipy import special, stats
 from substrax.testing import TraceCounter
 from substrax.testing.accuracy import assert_forward_error
 
-from calibrax.statistics import bootstrap_interval, bootstrap_p_value, BootstrapInterval
+from calibrax.statistics import (
+    bootstrap_interval,
+    bootstrap_p_value,
+    bootstrap_p_value_from_interval,
+    BootstrapInterval,
+)
 
 
 def _mean(x: jax.Array) -> jax.Array:
@@ -662,3 +667,120 @@ def test_bootstrap_p_value_safe_under_debug_nans_and_strict_dtype() -> None:
                 )
                 assert bool(jnp.isfinite(p))
                 assert 0.0 <= float(p) <= 1.0
+
+
+def test_bootstrap_p_value_from_interval_matches_standalone_and_reuses_single_pass() -> None:
+    """Reusing BootstrapInterval matches bootstrap_p_value exactly with zero extra statistic calls."""
+    rng = np.random.default_rng(73)
+    skewed = jnp.asarray(rng.lognormal(mean=0.0, sigma=0.9, size=48).astype(np.float32))
+    key = jax.random.key(55)
+
+    for method in ("bca", "percentile"):
+        interval = bootstrap_interval(
+            _mean, skewed, key=key, num_resamples=500, confidence=0.90, method=method
+        )
+        if method == "bca":
+            assert interval.bias_correction is not None
+            assert interval.acceleration is not None
+            assert interval.bca_valid is not None
+        else:
+            assert interval.bias_correction is None
+            assert interval.acceleration is None
+            assert interval.bca_valid is None
+
+        thresholds = jnp.array(
+            [float(interval.lower), 0.0, float(interval.upper)], dtype=jnp.float32
+        )
+        for alternative in ("greater", "less", "two-sided"):
+            reused = bootstrap_p_value_from_interval(
+                interval, null_value=thresholds, alternative=alternative
+            )
+            standalone = bootstrap_p_value(
+                _mean,
+                skewed,
+                null_value=thresholds,
+                key=key,
+                alternative=alternative,
+                num_resamples=500,
+                method=method,
+            )
+            assert_forward_error(
+                reused,
+                np.asarray(standalone, dtype=np.float64),
+                condition=1.0,
+                what=f"reused vs standalone {method} {alternative} p-value",
+            )
+
+    # Under jax.jit, computing one BCa interval plus two opposite-tail p-values traces the
+    # statistic only 3 times (point + resamples + jackknife), never re-running resampling.
+    counter = TraceCounter()
+    counted_mean = counter.wrap(_mean)
+
+    @jax.jit
+    def fused_gate(
+        data: jax.Array, rng_key: jax.Array, margin: jax.Array
+    ) -> tuple[BootstrapInterval, jax.Array, jax.Array]:
+        ci = bootstrap_interval(
+            counted_mean, data, key=rng_key, num_resamples=128, confidence=0.90, method="bca"
+        )
+        p_ni = bootstrap_p_value_from_interval(ci, null_value=-margin, alternative="greater")
+        p_reg = bootstrap_p_value_from_interval(ci, null_value=0.0, alternative="less")
+        return ci, p_ni, p_reg
+
+    with counter.expect(new_traces=3):
+        ci_jit, p_ni_jit, p_reg_jit = fused_gate(skewed, key, jnp.float32(0.1))
+    with counter.expect(new_traces=0):
+        fused_gate(skewed * 2.0, jax.random.key(56), jnp.float32(0.25))
+
+    assert bool(jnp.isfinite(ci_jit.lower))
+    assert 0.0 <= float(p_ni_jit) <= 1.0
+    assert 0.0 <= float(p_reg_jit) <= 1.0
+
+    # Explicit percentile override on a BCa interval works; BCa on a percentile interval fails fast.
+    bca_ci = bootstrap_interval(_mean, skewed, key=key, num_resamples=64, method="bca")
+    pct_from_bca = bootstrap_p_value_from_interval(
+        bca_ci, null_value=0.0, alternative="greater", method="percentile"
+    )
+    pct_direct = bootstrap_p_value(
+        _mean,
+        skewed,
+        null_value=0.0,
+        key=key,
+        alternative="greater",
+        num_resamples=64,
+        method="percentile",
+    )
+    assert_forward_error(
+        pct_from_bca,
+        float(pct_direct),
+        condition=1.0,
+        what="percentile override on BCa BootstrapInterval",
+    )
+
+    pct_ci = bootstrap_interval(_mean, skewed, key=key, num_resamples=64, method="percentile")
+    with pytest.raises(ValueError, match="method='bca' requires"):
+        bootstrap_p_value_from_interval(pct_ci, null_value=0.0, method="bca")
+
+    partial_ci = BootstrapInterval(
+        value=pct_ci.value,
+        lower=pct_ci.lower,
+        upper=pct_ci.upper,
+        samples=pct_ci.samples,
+        bias_correction=jnp.float32(0.0),
+    )
+    with pytest.raises(ValueError, match="partial BCa parameters"):
+        bootstrap_p_value_from_interval(partial_ci, null_value=0.0)
+
+    with pytest.raises(ValueError, match="method must be"):
+        bootstrap_p_value_from_interval(pct_ci, method="invalid")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="alternative must be"):
+        bootstrap_p_value_from_interval(pct_ci, alternative="invalid")  # type: ignore[arg-type]
+
+    # Strict dtype promotion + debug_nans + debug_infs cleanliness.
+    with jax.debug_nans(True), jax.debug_infs(True), jax.numpy_dtype_promotion("strict"):
+        ci_strict = bootstrap_interval(_mean, skewed, key=key, num_resamples=64, method="bca")
+        p_strict = bootstrap_p_value_from_interval(
+            ci_strict, null_value=jnp.float32(1.0), alternative="greater"
+        )
+        assert bool(jnp.isfinite(p_strict))

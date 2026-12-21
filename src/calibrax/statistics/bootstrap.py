@@ -54,19 +54,26 @@ _NEARER_LOWER = 0.5
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BootstrapInterval:
-    """A statistic's value on the data and its percentile bootstrap interval.
+    """A statistic's value on the data and its bootstrap confidence interval.
 
     Attributes:
         value: The statistic on the full data.
         lower: The interval's lower bound.
         upper: The interval's upper bound.
         samples: The statistic on each resample, shape ``(num_resamples,)``.
+        bias_correction: BCa bias-correction parameter ``z0`` when ``method="bca"``, else ``None``.
+        acceleration: BCa jackknife acceleration ``a`` when ``method="bca"``, else ``None``.
+        bca_valid: Scalar boolean validity flag for BCa parameters when ``method="bca"``,
+            else ``None``.
     """
 
     value: jax.Array
     lower: jax.Array
     upper: jax.Array
     samples: jax.Array
+    bias_correction: jax.Array | None = None
+    acceleration: jax.Array | None = None
+    bca_valid: jax.Array | None = None
 
 
 def check_confidence(confidence: float) -> None:
@@ -174,21 +181,16 @@ def _bca_parameters(
 
 
 def _bca_bounds(
-    value: jax.Array,
     ordered: jax.Array,
-    samples: jax.Array,
-    arrays: list[jax.Array],
-    statistic: Callable[..., ArrayLike],
     *,
+    z0_hat: jax.Array,
+    a_hat: jax.Array,
+    valid_params: jax.Array,
     confidence: float,
-    batch_size: int | None,
 ) -> tuple[jax.Array, jax.Array]:
     """Bias-corrected and accelerated (BCa) bounds (Efron 1987; SciPy ``_bca_interval``)."""
     work_dtype = _bootstrap_work_dtype(ordered.dtype)
     ordered_f = ordered.astype(work_dtype)
-    z0_hat, a_hat, valid_params = _bca_parameters(
-        value, samples, arrays, statistic, batch_size=batch_size
-    )
 
     one = jnp.asarray(1.0, dtype=work_dtype)
     tail = (1.0 - confidence) / 2.0
@@ -323,6 +325,97 @@ def _validate_bootstrap_args(
     return arrays
 
 
+def _draw_bootstrap_samples(
+    statistic: Callable[..., ArrayLike],
+    arrays: list[jax.Array],
+    *,
+    resample_key: jax.Array,
+    num_resamples: int,
+    batch_size: int | None,
+    block_length: int,
+    block_method: Literal["moving", "circular"],
+) -> tuple[jax.Array, jax.Array]:
+    """Evaluate point estimate and ``num_resamples`` bootstrap draws."""
+    length = arrays[0].shape[0]
+    value = jnp.asarray(statistic(*arrays))
+    # One key per resample, and each resample draws its own indices inside the mapped function,
+    # as jaxgsa's `resample_keys` and `draw_rows` do: no `(num_resamples, length)` index array
+    # exists, so a group's draw is all that is live, and a resample's indices depend only on its
+    # key, never on the grouping. int32, so x64 neither doubles the draw nor changes its stream.
+    resample_keys = jax.random.split(resample_key, num_resamples)
+
+    def one_resample(draw_key: jax.Array) -> jax.Array:
+        index = _draw_bootstrap_indices(
+            draw_key, length, block_length=block_length, block_method=block_method
+        )
+        return jnp.asarray(statistic(*(a[index] for a in arrays)))
+
+    # `batch_size=None` evaluates every resample in one `jax.vmap`. With a batch size,
+    # `jax.lax.map` vmaps one group at a time, so a reduction inside the statistic accumulates
+    # over a group rather than over every resample at once: that is the few-ULP difference.
+    if batch_size is None:
+        samples = jax.vmap(one_resample)(resample_keys)
+    else:
+        samples = jax.lax.map(one_resample, resample_keys, batch_size=batch_size)
+    return value, samples
+
+
+def _select_p_value_tail(
+    p_greater: jax.Array,
+    p_less: jax.Array,
+    valid: jax.Array,
+    *,
+    alternative: Literal["two-sided", "greater", "less"],
+    work_dtype: jnp.dtype,
+) -> jax.Array:
+    """Select one-sided or two-sided p-value and mask invalid entries cleanly."""
+    if alternative == "greater":
+        raw_p = p_greater
+    elif alternative == "less":
+        raw_p = p_less
+    else:
+        raw_p = jnp.minimum(
+            jnp.asarray(2.0, dtype=work_dtype) * jnp.minimum(p_greater, p_less),
+            jnp.asarray(1.0, dtype=work_dtype),
+        )
+    return nan_when_false(valid, raw_p)
+
+
+def _resolve_interval_bca_params(
+    interval: BootstrapInterval,
+    *,
+    method: Literal["auto", "percentile", "bca"],
+) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+    """Validate and resolve BCa parameters stored on a ``BootstrapInterval``."""
+    bca_fields = (interval.bias_correction, interval.acceleration, interval.bca_valid)
+    present_count = sum(field is not None for field in bca_fields)
+    if 0 < present_count < len(bca_fields):
+        msg = (
+            "BootstrapInterval has partial BCa parameters; bias_correction, "
+            "acceleration, and bca_valid must either all be set or all be None"
+        )
+        raise ValueError(msg)
+    if method == "bca":
+        if present_count == 0:
+            msg = (
+                "method='bca' requires a BootstrapInterval computed with method='bca' "
+                "(missing bias_correction, acceleration, and bca_valid)"
+            )
+            raise ValueError(msg)
+        return (
+            interval.bias_correction,  # type: ignore[return-value]
+            interval.acceleration,  # type: ignore[return-value]
+            interval.bca_valid,  # type: ignore[return-value]
+        )
+    if method == "percentile" or present_count == 0:
+        return None
+    return (
+        interval.bias_correction,  # type: ignore[return-value]
+        interval.acceleration,  # type: ignore[return-value]
+        interval.bca_valid,  # type: ignore[return-value]
+    )
+
+
 def bootstrap_interval(  # noqa: DOC502  # validated in helper
     statistic: Callable[..., ArrayLike],
     *data: ArrayLike,
@@ -391,44 +484,111 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
         block_length=block_length,
         block_method=block_method,
     )
-    length = arrays[0].shape[0]
-
-    value = jnp.asarray(statistic(*arrays))
-    # One key per resample, and each resample draws its own indices inside the mapped function,
-    # as jaxgsa's `resample_keys` and `draw_rows` do: no `(num_resamples, length)` index array
-    # exists, so a group's draw is all that is live, and a resample's indices depend only on its
-    # key, never on the grouping. int32, so x64 neither doubles the draw nor changes its stream.
-    resample_keys = jax.random.split(resample_key, num_resamples)
-
-    def one_resample(draw_key: jax.Array) -> jax.Array:
-        index = _draw_bootstrap_indices(
-            draw_key, length, block_length=block_length, block_method=block_method
-        )
-        return jnp.asarray(statistic(*(a[index] for a in arrays)))
-
-    # `batch_size=None` evaluates every resample in one `jax.vmap`. With a batch size,
-    # `jax.lax.map` vmaps one group at a time, so a reduction inside the statistic accumulates
-    # over a group rather than over every resample at once: that is the few-ULP difference.
-    if batch_size is None:
-        samples = jax.vmap(one_resample)(resample_keys)
-    else:
-        samples = jax.lax.map(one_resample, resample_keys, batch_size=batch_size)
+    value, samples = _draw_bootstrap_samples(
+        statistic,
+        arrays,
+        resample_key=resample_key,
+        num_resamples=num_resamples,
+        batch_size=batch_size,
+        block_length=block_length,
+        block_method=block_method,
+    )
     ordered = jnp.sort(samples)
+    bias_correction: jax.Array | None = None
+    acceleration: jax.Array | None = None
+    bca_valid: jax.Array | None = None
     if method == "bca":
+        bias_correction, acceleration, bca_valid = _bca_parameters(
+            value, samples, arrays, statistic, batch_size=batch_size
+        )
         lower, upper = _bca_bounds(
-            value,
             ordered,
-            samples,
-            arrays,
-            statistic,
+            z0_hat=bias_correction,
+            a_hat=acceleration,
+            valid_params=bca_valid,
             confidence=confidence,
-            batch_size=batch_size,
         )
     else:
         tail = (1.0 - confidence) / 2.0
         lower = _percentile_traced(ordered, tail)
         upper = _percentile_traced(ordered, 1.0 - tail)
-    return BootstrapInterval(value=value, lower=lower, upper=upper, samples=samples)
+    return BootstrapInterval(
+        value=value,
+        lower=lower,
+        upper=upper,
+        samples=samples,
+        bias_correction=bias_correction,
+        acceleration=acceleration,
+        bca_valid=bca_valid,
+    )
+
+
+def bootstrap_p_value_from_interval(  # noqa: DOC502  # BCa validation in helper
+    interval: BootstrapInterval,
+    *,
+    null_value: ArrayLike = 0.0,
+    alternative: Literal["two-sided", "greater", "less"] = "two-sided",
+    method: Literal["auto", "percentile", "bca"] = "auto",
+) -> jax.Array:
+    """Compute a bootstrap p-value by reusing a precomputed :class:`BootstrapInterval`.
+
+    Reuses ``interval.samples`` (and, for BCa intervals, ``interval.bias_correction``,
+    ``interval.acceleration``, and ``interval.bca_valid``) without repeating bootstrap
+    resampling or leave-one-out jackknife passes. Calling this with multiple
+    ``null_value`` / ``alternative`` pairs (such as non-inferiority and regression gates)
+    shares one bootstrap pass and matches :func:`bootstrap_p_value` to the last bit.
+
+    Args:
+        interval: A :class:`BootstrapInterval` returned by :func:`bootstrap_interval`.
+        null_value: Null hypothesis threshold(s) ``theta_0`` (scalar or array).
+        alternative: Alternative hypothesis: ``"greater"`` tests ``H0: theta <= null_value``,
+            ``"less"`` tests ``H0: theta >= null_value``, and ``"two-sided"`` tests
+            ``H0: theta == null_value``.
+        method: Inversion family: ``"auto"`` (default, uses BCa when ``interval`` carries
+            BCa parameters and percentile otherwise), ``"percentile"``, or ``"bca"``.
+
+    Returns:
+        Scalar or array p-value(s) matching the shape of ``null_value``.
+
+    Raises:
+        ValueError: If ``alternative`` or ``method`` is unsupported, ``interval.samples`` is
+            not a non-empty 1-D array, ``interval`` has partial BCa parameters, or
+            ``method="bca"`` is requested on an interval without BCa parameters.
+    """
+    if alternative not in ("two-sided", "greater", "less"):
+        msg = f"alternative must be 'two-sided', 'greater', or 'less', got {alternative!r}"
+        raise ValueError(msg)
+    if method not in ("auto", "percentile", "bca"):
+        msg = f"method must be 'auto', 'percentile', or 'bca', got {method!r}"
+        raise ValueError(msg)
+    samples = jnp.asarray(interval.samples)
+    if samples.ndim != 1 or samples.shape[0] < 1:
+        msg = f"interval.samples must be a non-empty 1-D array, got shape {samples.shape}"
+        raise ValueError(msg)
+
+    bca_params = _resolve_interval_bca_params(interval, method=method)
+    null_arr = jnp.asarray(null_value)
+    work_dtype = _bootstrap_work_dtype(samples.dtype)
+
+    if bca_params is not None:
+        z0_hat, a_hat, valid_params = bca_params
+        p_greater, p_less, valid = _invert_bca_p_values(
+            samples, null_arr, z0_hat=z0_hat, a_hat=a_hat, valid_params=valid_params
+        )
+        return _select_p_value_tail(
+            p_greater, p_less, valid, alternative=alternative, work_dtype=z0_hat.dtype
+        )
+
+    samples_f = samples.astype(work_dtype)
+    null_f = null_arr.astype(work_dtype)
+    expanded_null = null_f[..., None]
+    denom = jnp.asarray(float(samples.shape[0] + 1), dtype=work_dtype)
+    p_greater = (jnp.sum(samples_f <= expanded_null, axis=-1) + 1).astype(work_dtype) / denom
+    p_less = (jnp.sum(samples_f >= expanded_null, axis=-1) + 1).astype(work_dtype) / denom
+    valid = (~jnp.any(jnp.isnan(samples_f))) & (~jnp.isnan(null_f))
+    return _select_p_value_tail(
+        p_greater, p_less, valid, alternative=alternative, work_dtype=work_dtype
+    )
 
 
 # PLR0913: mirrors bootstrap_interval's resampling knobs plus null_value and alternative.
@@ -486,47 +646,34 @@ def bootstrap_p_value(  # noqa: DOC502, PLR0913  # validated in helper
         block_length=block_length,
         block_method=block_method,
     )
-    length = arrays[0].shape[0]
-    value = jnp.asarray(statistic(*arrays))
-    resample_keys = jax.random.split(resample_key, num_resamples)
-
-    def one_resample(draw_key: jax.Array) -> jax.Array:
-        index = _draw_bootstrap_indices(
-            draw_key, length, block_length=block_length, block_method=block_method
-        )
-        return jnp.asarray(statistic(*(a[index] for a in arrays)))
-
-    samples = (
-        jax.vmap(one_resample)(resample_keys)
-        if batch_size is None
-        else jax.lax.map(one_resample, resample_keys, batch_size=batch_size)
+    value, samples = _draw_bootstrap_samples(
+        statistic,
+        arrays,
+        resample_key=resample_key,
+        num_resamples=num_resamples,
+        batch_size=batch_size,
+        block_length=block_length,
+        block_method=block_method,
     )
-    null_arr = jnp.asarray(null_value)
-    work_dtype = _bootstrap_work_dtype(samples.dtype)
-
+    bias_correction: jax.Array | None = None
+    acceleration: jax.Array | None = None
+    bca_valid: jax.Array | None = None
     if method == "bca":
-        z0_hat, a_hat, valid_params = _bca_parameters(
+        bias_correction, acceleration, bca_valid = _bca_parameters(
             value, samples, arrays, statistic, batch_size=batch_size
         )
-        p_greater, p_less, valid = _invert_bca_p_values(
-            samples, null_arr, z0_hat=z0_hat, a_hat=a_hat, valid_params=valid_params
-        )
-    else:
-        samples_f = samples.astype(work_dtype)
-        null_f = null_arr.astype(work_dtype)
-        expanded_null = null_f[..., None]
-        denom = jnp.asarray(float(num_resamples + 1), dtype=work_dtype)
-        p_greater = (jnp.sum(samples_f <= expanded_null, axis=-1) + 1).astype(work_dtype) / denom
-        p_less = (jnp.sum(samples_f >= expanded_null, axis=-1) + 1).astype(work_dtype) / denom
-        valid = (~jnp.any(jnp.isnan(samples_f))) & (~jnp.isnan(null_f))
-
-    if alternative == "greater":
-        raw_p = p_greater
-    elif alternative == "less":
-        raw_p = p_less
-    else:
-        raw_p = jnp.minimum(
-            jnp.asarray(2.0, dtype=work_dtype) * jnp.minimum(p_greater, p_less),
-            jnp.asarray(1.0, dtype=work_dtype),
-        )
-    return nan_when_false(valid, raw_p)
+    reusable = BootstrapInterval(
+        value=value,
+        lower=value,
+        upper=value,
+        samples=samples,
+        bias_correction=bias_correction,
+        acceleration=acceleration,
+        bca_valid=bca_valid,
+    )
+    return bootstrap_p_value_from_interval(
+        reusable,
+        null_value=null_value,
+        alternative=alternative,
+        method=method,
+    )
