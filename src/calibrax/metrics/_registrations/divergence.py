@@ -26,6 +26,7 @@ from calibrax.metrics.functional.divergence import (
     reverse_kl_divergence,
     sinkhorn_divergence,
     total_variation,
+    unbalanced_sinkhorn_divergence,
     wasserstein_1d,
 )
 
@@ -147,6 +148,15 @@ def register() -> None:
             "sinkhorn_divergence",
             sinkhorn_divergence,
             "Debiased Sinkhorn divergence",
+            False,
+            True,
+            True,
+            MetricSignature.SAMPLES,
+        ),
+        (
+            "unbalanced_sinkhorn_divergence",
+            unbalanced_sinkhorn_divergence,
+            "Debiased unbalanced Sinkhorn divergence with KL marginal relaxation",
             False,
             True,
             True,

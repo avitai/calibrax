@@ -2033,6 +2033,7 @@ class TestDivergenceMetricRegistration:
             "mmd",
             "mmd_squared_unbiased",
             "sinkhorn_divergence",
+            "unbalanced_sinkhorn_divergence",
             "sliced_wasserstein",
             "bregman_divergence",
         ]
@@ -2042,7 +2043,7 @@ class TestDivergenceMetricRegistration:
     def test_divergence_domain(self) -> None:
         registry = MetricRegistry()
         div_metrics = registry.list_by_domain("divergence")
-        assert len(div_metrics) == 15
+        assert len(div_metrics) == 16
 
     def test_the_registered_sliced_wasserstein_uses_a_fixed_projection_set(self) -> None:
         """The registry calls ``fn(predictions, targets)``, so its entry fixes the directions.

@@ -23,11 +23,14 @@ import calibrax.metrics.functional.seismic as seismic_module
 from calibrax.metrics import MetricRegistry, MetricSignature, MetricTier
 from calibrax.metrics.functional.image import ssim
 from calibrax.metrics.functional.seismic import (
+    seismic_awi_misfit,
     seismic_cross_correlation_misfit,
+    seismic_envelope_misfit,
     seismic_l2_misfit,
     seismic_l2_misfit_normalized,
     seismic_relative_model_misfit,
     seismic_soft_dtw_misfit,
+    seismic_unbalanced_ot_misfit,
     seismic_velocity_ssim_misfit,
     seismic_wasserstein2_misfit,
 )
@@ -44,6 +47,12 @@ TRACE_METRICS = [
     "seismic_soft_dtw_misfit",
 ]
 ALL_METRICS = [*TRACE_METRICS, "seismic_velocity_ssim_misfit"]
+REGISTERED_SEISMIC_METRICS = [
+    *ALL_METRICS,
+    "seismic_envelope_misfit",
+    "seismic_awi_misfit",
+    "seismic_unbalanced_ot_misfit",
+]
 Metric = Callable[..., jax.Array]
 FUNCTIONS: dict[str, Metric] = {
     "seismic_l2_misfit": seismic_l2_misfit,
@@ -53,6 +62,9 @@ FUNCTIONS: dict[str, Metric] = {
     "seismic_wasserstein2_misfit": seismic_wasserstein2_misfit,
     "seismic_soft_dtw_misfit": seismic_soft_dtw_misfit,
     "seismic_velocity_ssim_misfit": seismic_velocity_ssim_misfit,
+    "seismic_envelope_misfit": seismic_envelope_misfit,
+    "seismic_awi_misfit": seismic_awi_misfit,
+    "seismic_unbalanced_ot_misfit": seismic_unbalanced_ot_misfit,
 }
 
 
@@ -598,13 +610,13 @@ def test_the_velocity_ssim_misfit_is_symmetric_only_at_a_fixed_range() -> None:
 
 
 class TestRegistry:
-    """The seven metrics are registered with Tier 0 metadata in the ``seismic`` domain."""
+    """All seismic misfits are registered with Tier 0 metadata in the ``seismic`` domain."""
 
-    def test_the_domain_holds_the_seven_metrics(self) -> None:
+    def test_the_domain_holds_the_registered_metrics(self) -> None:
         names = [entry.name for entry in MetricRegistry().list_by_domain("seismic")]
-        assert sorted(names) == sorted(ALL_METRICS)
+        assert sorted(names) == sorted(REGISTERED_SEISMIC_METRICS)
 
-    @pytest.mark.parametrize("name", ALL_METRICS)
+    @pytest.mark.parametrize("name", REGISTERED_SEISMIC_METRICS)
     def test_metadata(self, name: str) -> None:
         entry = MetricRegistry().get(name)
         assert entry.tier == MetricTier.PURE_FUNCTION

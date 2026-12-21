@@ -75,6 +75,8 @@ from calibrax.metrics.functional.divergence import (
     SinkhornResult,
     sliced_wasserstein,
     total_variation,
+    unbalanced_sinkhorn_divergence,
+    unbalanced_sinkhorn_plan,
     wasserstein_1d,
 )
 from calibrax.metrics.functional.fairness import (
@@ -197,11 +199,14 @@ from calibrax.metrics.functional.segmentation import (
     pixel_accuracy,
 )
 from calibrax.metrics.functional.seismic import (
+    seismic_awi_misfit,
     seismic_cross_correlation_misfit,
+    seismic_envelope_misfit,
     seismic_l2_misfit,
     seismic_l2_misfit_normalized,
     seismic_relative_model_misfit,
     seismic_soft_dtw_misfit,
+    seismic_unbalanced_ot_misfit,
     seismic_velocity_ssim_misfit,
     seismic_wasserstein2_misfit,
 )
@@ -410,11 +415,14 @@ __all__ = [
     "roc_auc",
     "rouge_l",
     "rouge_n",
+    "seismic_awi_misfit",
     "seismic_cross_correlation_misfit",
+    "seismic_envelope_misfit",
     "seismic_l2_misfit",
     "seismic_l2_misfit_normalized",
     "seismic_relative_model_misfit",
     "seismic_soft_dtw_misfit",
+    "seismic_unbalanced_ot_misfit",
     "seismic_velocity_ssim_misfit",
     "seismic_wasserstein2_misfit",
     "sensitivity",
@@ -442,6 +450,8 @@ __all__ = [
     "threshold_weighted_crps",
     "total_variation",
     "ultrahyperbolic_distance",
+    "unbalanced_sinkhorn_divergence",
+    "unbalanced_sinkhorn_plan",
     "uno_c_index",
     "v_measure",
     "variogram_score",

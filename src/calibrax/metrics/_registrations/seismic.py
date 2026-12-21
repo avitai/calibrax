@@ -7,18 +7,21 @@ from calibrax.metrics._registrations._spec import _BuiltinMetricSpec, _register_
 from calibrax.metrics._registry import MetricRegistry
 from calibrax.metrics._types import MetricProperties
 from calibrax.metrics.functional.seismic import (
+    seismic_awi_misfit,
     seismic_cross_correlation_misfit,
+    seismic_envelope_misfit,
     seismic_l2_misfit,
     seismic_l2_misfit_normalized,
     seismic_relative_model_misfit,
     seismic_soft_dtw_misfit,
+    seismic_unbalanced_ot_misfit,
     seismic_velocity_ssim_misfit,
     seismic_wasserstein2_misfit,
 )
 
 
 def register() -> None:
-    """Register 7 seismic (FWI) metrics at import time."""
+    """Register 10 seismic (FWI) metrics at import time."""
     registry = MetricRegistry()
     _register_specs(
         registry,
@@ -76,6 +79,30 @@ def register() -> None:
                 "seismic_soft_dtw_misfit",
                 seismic_soft_dtw_misfit,
                 "Soft-DTW misfit: differentiable dynamic time warping per trace",
+                MetricDirection.LOWER,
+                MetricProperties(is_symmetric=True, is_differentiable=True),
+                domain="seismic",
+            ),
+            _BuiltinMetricSpec(
+                "seismic_envelope_misfit",
+                seismic_envelope_misfit,
+                "Hilbert instantaneous-envelope L2 misfit per trace",
+                MetricDirection.LOWER,
+                MetricProperties(is_symmetric=True, is_differentiable=True),
+                domain="seismic",
+            ),
+            _BuiltinMetricSpec(
+                "seismic_awi_misfit",
+                seismic_awi_misfit,
+                "Adaptive Waveform Inversion Wiener matching-filter misfit per trace",
+                MetricDirection.LOWER,
+                MetricProperties(is_symmetric=False, is_differentiable=True),
+                domain="seismic",
+            ),
+            _BuiltinMetricSpec(
+                "seismic_unbalanced_ot_misfit",
+                seismic_unbalanced_ot_misfit,
+                "Unbalanced Sinkhorn divergence misfit with KL marginal relaxation per trace",
                 MetricDirection.LOWER,
                 MetricProperties(is_symmetric=True, is_differentiable=True),
                 domain="seismic",
