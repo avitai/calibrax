@@ -85,15 +85,18 @@ from calibrax.metrics.functional.fairness import (
     group_metric_breakdown,
 )
 from calibrax.metrics.functional.forecasting import (
+    almost_fair_crps,
     energy_score,
     ensemble_ranked_probability_score,
     event_reliability,
+    exchangeable_ensemble_pit,
     fair_crps,
     pit_histogram,
     rank_histogram,
     ranked_probability_score,
     ranked_probability_skill_score,
     spread_skill_ratio,
+    threshold_weighted_crps,
     variogram_score,
 )
 from calibrax.metrics.functional.generative import (
@@ -248,6 +251,7 @@ __all__ = [
     "adaptive_calibration_error",
     "adjusted_mutual_information",
     "adjusted_rand_index",
+    "almost_fair_crps",
     "anees",
     "area_under_risk_coverage",
     "autocorrelation",
@@ -298,6 +302,7 @@ __all__ = [
     "event_reliability",
     "exceedance_calibration",
     "excess_aurc",
+    "exchangeable_ensemble_pit",
     "expected_calibration_error",
     "explained_variance",
     "f1_score",
@@ -432,6 +437,7 @@ __all__ = [
     "spread_skill_ratio",
     "ssim",
     "stiefel_distance",
+    "threshold_weighted_crps",
     "total_variation",
     "ultrahyperbolic_distance",
     "uno_c_index",

@@ -41,9 +41,13 @@ from calibrax.statistics.repeatability import (
     RepeatabilitySummary,
 )
 from calibrax.statistics.sequential import (
+    calibration_e_process,
+    CalibrationEProcessResult,
     ConfidenceSequenceResult,
     empirical_bernstein_cs,
     hedged_betting_cs,
+    hoeffding_bentkus_upper_bound,
+    wsr_upper_bound,
 )
 from calibrax.statistics.significance import (
     alpha_investing,
@@ -77,6 +81,7 @@ from calibrax.statistics.tukey import (
 __all__ = [
     "AlphaInvestingResult",
     "BootstrapInterval",
+    "CalibrationEProcessResult",
     "ConfidenceSequenceResult",
     "DEFAULT_RESAMPLES",
     "DieboldMarianoResult",
@@ -97,6 +102,7 @@ __all__ = [
     "benjamini_hochberg_adjust",
     "benjamini_yekutieli_adjust",
     "bootstrap_interval",
+    "calibration_e_process",
     "conformal_plus_ranks",
     "conformal_quantile_rank",
     "decimal_fraction",
@@ -110,6 +116,7 @@ __all__ = [
     "f_survival",
     "farey_floor_rational",
     "hedged_betting_cs",
+    "hoeffding_bentkus_upper_bound",
     "holm_bonferroni_adjust",
     "mann_whitney_u",
     "midranks",
@@ -125,4 +132,5 @@ __all__ = [
     "tango_paired_noninferiority",
     "target_decoy_qvalues",
     "welch_t_test",
+    "wsr_upper_bound",
 ]

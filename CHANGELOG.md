@@ -7,8 +7,35 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.metrics.stateful`: JAX-native weighted streaming sufficient statistics (Pebay 2016)
+  with exact pairwise and tree reductions for sharded evaluation: `MomentsState`,
+  `CovarianceState`, `moments_from_batch`, `covariance_from_batch`, `merge_moments`,
+  `merge_covariance`, `tree_merge_moments`, `tree_merge_covariance`, `moments_summary`,
+  `covariance_summary`, `StreamingMoments`, `StreamingCovariance`, and `MeanAccumulator`.
+- `calibrax.metrics.functional.forecasting` (re-exported from `calibrax.metrics.functional` and
+  registered in the metric registry): `almost_fair_crps` (Lang et al. 2024),
+  `threshold_weighted_crps` (Allen, Ziegel & Ginsbourger 2024), and `exchangeable_ensemble_pit`
+  (Czado, Gneiting & Held 2009).
+- `calibrax.statistics.sequential` (re-exported from `calibrax.statistics`):
+  `hoeffding_bentkus_upper_bound` (Bates et al. 2021), one-sided `wsr_upper_bound`
+  (Waudby-Smith & Ramdas 2024; Bates et al. 2021), and lag-h `calibration_e_process` /
+  `CalibrationEProcessResult` (Arnold, Henzi & Ziegel 2023).
+
 ### Changed
 
+- `calibrax.metrics.functional._crps` (`crps`, `fair_crps`, `almost_fair_crps`,
+  `threshold_weighted_crps`): upgraded the shared ensemble CRPS kernel to the factored
+  adjacent-gap spacing identity with a rematerialized, sample-chunked `O(N * M log M)`
+  `searchsorted` midrank custom JVP — eliminating large-offset catastrophic cancellation,
+  preserving exact tie symmetry and zero spread on constant ensembles, and bounding reverse-mode
+  HLO temporary memory to `O(min(N, 256) * M)`.
+- `calibrax.metrics.functional.forecasting`: added optional `member_chunk_size` tiling to
+  `energy_score` and `feature_chunk_size` tiling to `variogram_score` for bounded-memory
+  evaluation on large ensembles and high-dimensional targets, plus derivative-only near-tie
+  regularization (`hypot(|diff|, eps)`) for smooth fractional powers without altering primal
+  values.
 - Updated sibling dependency pin to `substrax>=0.1.47,<0.1.48` and raised the `jax`/`jaxlib`
   floor to `>=0.12.1`.
 - **Breaking:** `sliced_wasserstein`, `bootstrap_interval`, and `BootstrapMetric.compute` now

@@ -7,12 +7,14 @@ from calibrax.metrics._registrations._spec import _BuiltinMetricSpec, _register_
 from calibrax.metrics._registry import MetricRegistry
 from calibrax.metrics._types import MetricProperties, MetricSignature
 from calibrax.metrics.functional.forecasting import (
+    almost_fair_crps,
     energy_score,
     ensemble_ranked_probability_score,
     event_reliability,
     fair_crps,
     ranked_probability_score,
     spread_skill_ratio,
+    threshold_weighted_crps,
     variogram_score,
 )
 
@@ -20,8 +22,8 @@ from calibrax.metrics.functional.forecasting import (
 def register() -> None:
     """Register the scalar forecast verification scores.
 
-    Note: rank_histogram, pit_histogram and ranked_probability_skill_score are
-    NOT registered (they return arrays, not scalars).
+    Note: rank_histogram, pit_histogram, exchangeable_ensemble_pit, and
+    ranked_probability_skill_score are NOT registered (they return arrays, not scalars).
     """
     registry = MetricRegistry()
     proper = MetricProperties(is_proper=True, is_differentiable=True, is_jit_compatible=True)
@@ -33,6 +35,24 @@ def register() -> None:
             MetricDirection.LOWER,
             proper,
             signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
+            domain="forecasting",
+        ),
+        _BuiltinMetricSpec(
+            "almost_fair_crps",
+            almost_fair_crps,
+            "Almost-fair CRPS interpolating fair and empirical CRPS",
+            MetricDirection.LOWER,
+            proper,
+            signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
+            domain="forecasting",
+        ),
+        _BuiltinMetricSpec(
+            "threshold_weighted_crps",
+            threshold_weighted_crps,
+            "Threshold-weighted CRPS via monotone chaining representation",
+            MetricDirection.LOWER,
+            proper,
+            signature=MetricSignature.CUSTOM,
             domain="forecasting",
         ),
         _BuiltinMetricSpec(
