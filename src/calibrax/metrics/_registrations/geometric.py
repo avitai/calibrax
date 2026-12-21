@@ -14,6 +14,7 @@ from calibrax.metrics._types import (
 from calibrax.metrics.functional.geometric import (
     chamfer_distance,
     directed_hausdorff,
+    earth_movers_distance,
     earth_movers_distance_1d,
     hausdorff_distance,
     rmsd,
@@ -21,12 +22,19 @@ from calibrax.metrics.functional.geometric import (
 
 
 def register() -> None:
-    """Register 4 geometric metrics at import time."""
+    """Register 6 geometric metrics at import time."""
     registry = MetricRegistry()
     # (name, fn, description, is_true_metric, is_symmetric)
     builtins: list[tuple[str, MetricFn, str, bool, bool]] = [
         ("chamfer_distance", chamfer_distance, "Chamfer distance between point sets", False, True),
         ("rmsd", rmsd, "RMSD between centred conformations over their shared atoms", True, True),
+        (
+            "earth_movers_distance",
+            earth_movers_distance,
+            "Exact Earth Mover's Distance W_2 between equal-size point sets",
+            True,
+            True,
+        ),
         (
             "earth_movers_distance_1d",
             earth_movers_distance_1d,

@@ -115,6 +115,7 @@ from calibrax.metrics.functional.generative import (
 from calibrax.metrics.functional.geometric import (
     chamfer_distance,
     directed_hausdorff,
+    earth_movers_distance,
     earth_movers_distance_1d,
     hausdorff_distance,
     pairwise_rmsd,
@@ -289,6 +290,7 @@ __all__ = [
     "disparate_impact_ratio",
     "distance_to_closest_record",
     "distinct_n",
+    "earth_movers_distance",
     "earth_movers_distance_1d",
     "empirical_power",
     "energy_score",
