@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.36] - 2026-12-21
+
 ### Added
 
 - `calibrax.statistics.bootstrap_p_value_from_interval` and optional BCa parameter fields
@@ -26,6 +28,7 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- Updated sibling dependency pin to `substrax>=0.1.48,<0.1.49`.
 - `.github/workflows/security.yml`: run venv-free `audit-lock@c085aa3ba397` and single-pass `bandit -ll` via `uvx` on `ubuntu-slim` with `uv 0.13.4`.
 - `.github/workflows/build-verification.yml`, `.github/workflows/upstream-compat.yml`,
   `pyproject.toml`: constrain PR wheel verification to exported `uv.lock` constraints (`-c`),
