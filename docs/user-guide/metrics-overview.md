@@ -2,7 +2,7 @@
 
 Calibrax provides a 4-tier metric system that covers everything from stateless
 pure functions to trainable embedding losses. The current `MetricRegistry`
-contains 172 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
+contains 176 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
 optional plugin metrics, and metric-learning losses are part of the package
 architecture, but they are not all registry entries today.
 
@@ -210,7 +210,7 @@ metrics with a shared evaluation context.
 | `calibration` | 8 | Brier score, ECE, MCE, adaptive ECE, exceedance calibration, false discovery proportion, empirical power |
 | `segmentation` | 3 | IoU, Dice coefficient, pixel accuracy |
 | `distance` | 11 | Euclidean, cosine, Poincare, Lorentz, Mahalanobis |
-| `divergence` | 15 | KL, JS, Wasserstein, KS, MMD, unbiased MMD², Sinkhorn, Bregman |
+| `divergence` | 16 | KL, JS, Wasserstein, KS, MMD, unbiased MMD², Sinkhorn, unbalanced Sinkhorn, Bregman |
 | `information` | 5 | Entropy, cross-entropy, mutual information |
 | `ranking` | 12 | NDCG, MAP, MRR, precision@k, recall@k, BEDROC, enrichment factor, sequential discovery nAUC |
 | `statistical` | 5 | Pearson, Spearman, Kendall, concordance, skewness |
@@ -226,7 +226,7 @@ metrics with a shared evaluation context.
 | `forecasting` | 9 | Fair & almost-fair CRPS, twCRPS, energy & variogram scores, spread-skill, RPS, reliability |
 | `uncertainty` | 10 | PICP, MPIW, interval score, Gaussian NLL, ANEES, NCI, AURC, E-AURC, interval violation rate |
 | `generative` | 9 | Fréchet distance, inception score, manifold precision/recall, memorization |
-| `seismic` | 7 | L2 data misfit, relative model misfit, cross-correlation, velocity SSIM, Wasserstein-2, soft-DTW |
+| `seismic` | 10 | L2 data misfit, relative model misfit, cross-correlation, velocity SSIM, Wasserstein-2, soft-DTW, Hilbert envelope, AWI, unbalanced OT |
 
 !!! tip "Domain-Based Collection"
 
