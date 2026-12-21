@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
     _EPSILON,
@@ -397,7 +398,6 @@ def exceedance_calibration(  # noqa: DOC502  # raised by _prepare_arrays
 
     zero = jnp.asarray(0.0, dtype=dtype)
     one = jnp.asarray(1.0, dtype=dtype)
-    nan_val = jnp.asarray(jnp.nan, dtype=dtype)
 
     known_above = (lo > t) | ((lo == t) & (hi > t))
     known_below = hi <= t
@@ -425,7 +425,7 @@ def exceedance_calibration(  # noqa: DOC502  # raised by _prepare_arrays
     )
     safe_n = jnp.where(valid, n_res, one)
     ece = jnp.sum((bin_counts / safe_n) * jnp.abs(bin_acc - bin_conf))
-    return jnp.where(valid, ece, nan_val)
+    return nan_when_false(valid, ece)
 
 
 def false_discovery_proportion(selected: ArrayLike, is_null: ArrayLike) -> jax.Array:
@@ -508,4 +508,4 @@ def empirical_power(selected: ArrayLike, is_alternative: ArrayLike) -> jax.Array
     n_true_disc = jnp.sum((sel & alt).astype(out_dtype))
     has_alt = n_alt > 0.0
     safe_alt = jnp.where(has_alt, n_alt, jnp.asarray(1.0, dtype=out_dtype))
-    return jnp.where(has_alt, n_true_disc / safe_alt, jnp.asarray(jnp.nan, dtype=out_dtype))
+    return nan_when_false(has_alt, n_true_disc / safe_alt)

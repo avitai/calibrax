@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from flax import nnx
 from jax.typing import ArrayLike
 
 from calibrax.metrics._types import MetricFn
@@ -79,14 +78,14 @@ class BootstrapMetric:
         return self._confidence
 
     def compute(
-        self, predictions: ArrayLike, targets: ArrayLike, *, key: jax.Array | nnx.Rngs
+        self, predictions: ArrayLike, targets: ArrayLike, *, key: jax.Array
     ) -> BootstrapInterval:
         """Compute the metric and its bootstrap interval.
 
         Args:
             predictions: Predicted values.
             targets: Ground truth values, resampled with the predictions.
-            key: The key the resampling is drawn from, or an ``nnx.Rngs``.
+            key: Single JAX PRNG key used for resampling.
 
         Returns:
             The metric's value, the interval and the resampled values.

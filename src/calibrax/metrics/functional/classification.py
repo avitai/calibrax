@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
     _EPSILON,
@@ -443,7 +444,7 @@ def roc_auc(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
     negatives = ordered.size - positives
     above_or_tied = (true_positives - 0.5 * run_positives) / jnp.maximum(positives, 1)
     area = jnp.sum((1 - ordered) * above_or_tied) / jnp.maximum(negatives, 1)
-    return jnp.where((positives > 0) & (negatives > 0), area, jnp.nan)
+    return nan_when_false((positives > 0) & (negatives > 0), area)
 
 
 def average_precision(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
@@ -675,9 +676,8 @@ def delta_auprc(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
         msg = f"predictions and targets must share 1D shape; got {s_raw.shape} and {y_raw.shape}."
         raise ValueError(msg)
     dtype = jnp.result_type(s_raw.dtype, y_raw.dtype, jnp.float32)
-    nan_val = jnp.asarray(jnp.nan, dtype=dtype)
     if s_raw.shape[0] == 0:
-        return nan_val
+        return jnp.asarray(jnp.nan, dtype=dtype)
 
     scores = s_raw.astype(dtype)
     labels = y_raw.astype(dtype)
@@ -693,4 +693,4 @@ def delta_auprc(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
     safe_labels = jnp.where(valid, labels, jnp.zeros_like(labels))
     ap = average_precision(safe_scores, safe_labels).astype(dtype)
     base_rate = n_pos / n_tot
-    return jnp.where(valid, ap - base_rate, nan_val)
+    return nan_when_false(valid, ap - base_rate)

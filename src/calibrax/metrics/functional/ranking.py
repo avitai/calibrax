@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
 from calibrax.metrics._utils import _EPSILON
@@ -400,11 +401,7 @@ def bedroc(
     s_min = jnp.exp(-step * (n_items - safe_actives)) * s_max
     span = s_max - s_min
     safe_span = jnp.where(span > 0.0, span, one)
-    return jnp.where(
-        valid & (span > 0.0),
-        (weighted_sum - s_min) / safe_span,
-        jnp.asarray(jnp.nan, dtype=out_dtype),
-    )
+    return nan_when_false(valid & (span > 0.0), (weighted_sum - s_min) / safe_span)
 
 
 def enrichment_factor(  # noqa: DOC503
@@ -470,7 +467,7 @@ def enrichment_factor(  # noqa: DOC503
     has_nan = jnp.any(jnp.isnan(s)) | jnp.any(jnp.isnan(r))
     valid = (~has_nan) & (n_actives > 0.0)
     safe_denom = jnp.where(valid, k * n_actives, one)
-    return jnp.where(valid, (hits * n_items) / safe_denom, jnp.asarray(jnp.nan, dtype=out_dtype))
+    return nan_when_false(valid, (hits * n_items) / safe_denom)
 
 
 def _normalized_discovery_areas(
@@ -529,9 +526,7 @@ def sequential_discovery_nauc(
     steps = jnp.arange(1, hits.size + 1, dtype=out_dtype)
     oracle = jnp.minimum(steps, jnp.maximum(actives, jnp.asarray(0.0, dtype=out_dtype)))
     policy_area, safe_oracle, valid = _normalized_discovery_areas(hits, oracle)
-    return jnp.where(
-        valid & (actives > 0.0), policy_area / safe_oracle, jnp.asarray(jnp.nan, dtype=out_dtype)
-    )
+    return nan_when_false(valid & (actives > 0.0), policy_area / safe_oracle)
 
 
 def sequential_shortfall(
@@ -573,6 +568,4 @@ def sequential_shortfall(
         return jnp.array(jnp.nan, dtype=out_dtype)
 
     policy_area, safe_oracle, valid = _normalized_discovery_areas(hits, oracle)
-    return jnp.where(
-        valid, (safe_oracle - policy_area) / safe_oracle, jnp.asarray(jnp.nan, dtype=out_dtype)
-    )
+    return nan_when_false(valid, (safe_oracle - policy_area) / safe_oracle)

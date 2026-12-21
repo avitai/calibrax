@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_divide, safe_norm
 from calibrax.metrics.functional.image import ssim
@@ -460,7 +461,7 @@ def seismic_wasserstein2_misfit(
     scale = b if normalization == "softplus" else None
     p, q, gap, valid = _w2_cell_masses(pred, target, scale, buffer)
     per_trace = jax.vmap(_wasserstein2_squared_trace, in_axes=(0, 0, 0, None))(p, q, gap, dt)
-    return jnp.mean(jnp.where(valid, per_trace, jnp.nan))
+    return jnp.mean(nan_when_false(valid, per_trace))
 
 
 def _soft_dtw(x: jax.Array, y: jax.Array, gamma: float) -> jax.Array:

@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
 
@@ -126,7 +127,7 @@ def harrell_c_index(
     has_pairs = valid_ev & (~has_nan) & (~invalid_bounds) & (denom > 0.0)
     safe_denom = jnp.where(has_pairs, denom, jnp.asarray(1.0, dtype=out_dtype))
     numer = jnp.sum(comparable * _concordance_score_matrix(pred))
-    return jnp.where(has_pairs, numer / safe_denom, jnp.asarray(jnp.nan, dtype=out_dtype))
+    return nan_when_false(has_pairs, numer / safe_denom)
 
 
 def _censoring_km_step_table(
@@ -238,9 +239,8 @@ def reverse_kaplan_meier(
     safe_q = jnp.where(q_nan, jnp.asarray(0.0, dtype=out_dtype), q_flat)
     pos = jnp.searchsorted(t_ord, safe_q, side="left" if left_continuous else "right")
     vals = step_survival[pos]
-    nan_val = jnp.asarray(jnp.nan, dtype=out_dtype)
     valid_fit = valid_ev & (~obs_has_nan)
-    return jnp.where(valid_fit & (~q_nan), vals, nan_val).reshape(q_raw.shape)
+    return nan_when_false(valid_fit & (~q_nan), vals).reshape(q_raw.shape)
 
 
 def uno_c_index(
@@ -323,7 +323,7 @@ def uno_c_index(
     has_weight = valid_ev & (~has_nan) & valid_tau & (denom > 0.0)
     safe_denom = jnp.where(has_weight, denom, jnp.asarray(1.0, dtype=out_dtype))
     numer = jnp.sum(pair_weights * _concordance_score_matrix(pred))
-    return jnp.where(has_weight, numer / safe_denom, jnp.asarray(jnp.nan, dtype=out_dtype))
+    return nan_when_false(has_weight, numer / safe_denom)
 
 
 def censored_coverage_bounds(
@@ -367,14 +367,14 @@ def censored_coverage_bounds(
             f"Shape mismatch: lower_pred={lo.size}, observed_time={obs.size}, "
             f"event_indicator={ev.size}"
         )
-    nan_val = jnp.array(jnp.nan, dtype=out_dtype)
     if lo.size == 0:
+        nan_val = jnp.array(jnp.nan, dtype=out_dtype)
         return nan_val, nan_val
 
     valid = valid_ev & (~jnp.any(jnp.isnan(lo) | jnp.isnan(obs)))
     lower_bound = jnp.mean((lo <= obs).astype(out_dtype))
     upper_bound = jnp.mean(((lo <= obs) | (~ev)).astype(out_dtype))
-    return jnp.where(valid, lower_bound, nan_val), jnp.where(valid, upper_bound, nan_val)
+    return nan_when_false(valid, lower_bound), nan_when_false(valid, upper_bound)
 
 
 def interval_censored_coverage_bounds(
@@ -438,8 +438,8 @@ def interval_censored_coverage_bounds(
     o_lo = o_lo_raw.astype(out_dtype).ravel()
     o_hi = o_hi_raw.astype(out_dtype).ravel()
 
-    nan_val = jnp.array(jnp.nan, dtype=out_dtype)
     if p_lo.size == 0:
+        nan_val = jnp.array(jnp.nan, dtype=out_dtype)
         return nan_val, nan_val
 
     if mask is None:
@@ -462,4 +462,4 @@ def interval_censored_coverage_bounds(
     possible = keep & (p_lo <= o_hi) & (o_lo <= p_hi)
     lower_bound = jnp.sum(guaranteed.astype(out_dtype)) / safe_count
     upper_bound = jnp.sum(possible.astype(out_dtype)) / safe_count
-    return jnp.where(valid, lower_bound, nan_val), jnp.where(valid, upper_bound, nan_val)
+    return nan_when_false(valid, lower_bound), nan_when_false(valid, upper_bound)

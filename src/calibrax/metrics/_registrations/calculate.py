@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._registry import MetricRegistry
 from calibrax.metrics._types import MetricSignature, MetricTier, MetricValues
@@ -82,10 +83,9 @@ def _calculate_regression_fused(
     mae_val = jnp.mean(abs_diff)
     rae_denom = jnp.sum(jnp.abs(t - jnp.mean(t)))
     rae_valid = jnp.all(jnp.isfinite(p) & jnp.isfinite(t)) & (rae_denom > 0.0)
-    rae_val = jnp.where(
+    rae_val = nan_when_false(
         rae_valid,
         jnp.sum(abs_diff) / jnp.where(rae_valid, rae_denom, jnp.asarray(1.0, dtype=p.dtype)),
-        jnp.asarray(jnp.nan, dtype=p.dtype),
     )
 
     # Derived metrics using shared subexpressions

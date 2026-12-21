@@ -15,10 +15,12 @@ from substrax.math import (
     safe_asinh,
     safe_divide,
     safe_hypot,
+    safe_log as _substrax_safe_log,
     safe_norm,
     safe_root,
     scaled_norm,
 )
+from substrax.solver import nan_when_false
 
 
 _EPSILON = 1e-8
@@ -161,21 +163,31 @@ def label_membership(ids: jax.Array, count: int) -> tuple[jax.Array, jax.Array]:
     return masks, jnp.sum(masks, axis=1)
 
 
-def safe_log(x: ArrayLike, *, eps: float = _EPSILON) -> jax.Array:
-    """Logarithm guarded against zero/negative inputs.
+def safe_log(x: ArrayLike, *, eps: float | None = _EPSILON) -> jax.Array:
+    """Logarithm guarded against zero/negative inputs via :func:`substrax.math.safe_log`.
 
-    Clamps input to ``[eps, inf)`` before taking log. Essential for
-    divergence, information-theoretic, and calibration metrics that
-    compute log of probabilities or ratios.
+    When ``eps`` is a positive floor (default ``1e-8``), clamps inputs to
+    ``[eps, inf)`` before delegating to :func:`substrax.math.safe_log` so
+    divergences and cross-entropies penalize zero predicted mass consistently.
+    When ``eps`` is ``None`` or ``0.0``, delegates directly for zero-bias
+    ``log(x)`` with finite zero derivative at ``x == 0``.
 
     Args:
         x: Input array or scalar.
-        eps: Minimum value to clamp to before log.
+        eps: Optional minimum value to clamp to before log.
 
     Returns:
-        ``jnp.log(max(x, eps))``.
+        Guarded natural logarithm as a JAX array.
     """
-    return jnp.log(jnp.maximum(x, eps))
+    if eps is None or eps == 0.0:
+        return _substrax_safe_log(x)
+    arr = jnp.asarray(x)
+    floor = (
+        max(float(eps), float(jnp.finfo(arr.dtype).tiny))
+        if jnp.issubdtype(arr.dtype, jnp.floating)
+        else float(eps)
+    )
+    return _substrax_safe_log(jnp.maximum(arr, floor))
 
 
 # Ensemble forecasts are (samples, members) with at least two members.
@@ -204,7 +216,8 @@ def _promote_working_float(*arrays: jax.Array) -> tuple[jax.Array, ...]:
     Returns:
         Tuple of JAX arrays cast to their promoted working floating dtype.
     """
-    dtype = jnp.promote_types(jnp.result_type(*arrays, 0.0), jnp.float32)
+    with jax.numpy_dtype_promotion("standard"):
+        dtype = jnp.promote_types(jnp.result_type(*arrays, 0.0), jnp.float32)
     return tuple(arr if arr.dtype == dtype else arr.astype(dtype) for arr in arrays)
 
 
@@ -406,7 +419,7 @@ def nan_when_empty(value: jax.Array, weights: jax.Array) -> jax.Array:
     Returns:
         ``value`` where the weights sum to more than zero, ``NaN`` elsewhere.
     """
-    return jnp.where(jnp.sum(weights) > 0.0, value, jnp.nan)
+    return nan_when_false(jnp.sum(weights) > 0.0, value)
 
 
 def coefficient_of_determination(

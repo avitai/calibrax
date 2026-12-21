@@ -64,13 +64,11 @@ def test_the_same_key_reproduces_and_another_key_differs() -> None:
     assert not np.array_equal(np.asarray(first.samples), np.asarray(other.samples))
 
 
-def test_an_rngs_stream_supplies_the_key() -> None:
+def test_rngs_is_refused_in_favor_of_explicit_key() -> None:
     data = jnp.linspace(0.0, 1.0, 40)
 
-    from_rngs = bootstrap_interval(_mean, data, key=nnx.Rngs(sample=5), num_resamples=50)
-    from_key = bootstrap_interval(_mean, data, key=nnx.Rngs(sample=5).sample(), num_resamples=50)
-
-    np.testing.assert_array_equal(np.asarray(from_rngs.samples), np.asarray(from_key.samples))
+    with pytest.raises(TypeError, match="key"):
+        bootstrap_interval(_mean, data, key=nnx.Rngs(sample=5), num_resamples=50)  # type: ignore[arg-type]
 
 
 def test_a_key_is_required() -> None:

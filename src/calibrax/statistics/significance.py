@@ -29,6 +29,7 @@ from scipy.stats import (
     ttest_ind,
     wilcoxon,
 )
+from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
 from calibrax.core.models import SignificanceResult
@@ -176,7 +177,7 @@ def _step_up_fdr_adjust(p_values: ArrayLike, *, harmonic_correction: bool) -> ja
     scaled = sorted_p * ((jnp.asarray(float(m), dtype=out_dtype) * c_m) / ranks)
     monotone = jnp.minimum(lax.cummin(scaled, axis=0, reverse=True), one)
     adjusted = jnp.zeros_like(safe_flat).at[order].set(monotone)
-    return jnp.where(invalid, jnp.full_like(adjusted, jnp.nan), adjusted).reshape(p.shape)
+    return nan_when_false(~invalid, adjusted).reshape(p.shape)
 
 
 def benjamini_hochberg_adjust(p_values: ArrayLike) -> jax.Array:
@@ -275,7 +276,7 @@ def f_survival(
     z = safe_dfd / (safe_dfd + safe_dfn * safe_t)
     sf_interior = betainc(half * safe_dfd, half * safe_dfn, z)
     sf = jnp.where(t <= zero, one, jnp.where(jnp.isposinf(t), zero, sf_interior))
-    return jnp.where(all_valid, sf, jnp.asarray(jnp.nan, dtype=out_dtype))
+    return nan_when_false(all_valid, sf)
 
 
 def target_decoy_qvalues(  # noqa: DOC503
@@ -361,7 +362,7 @@ def target_decoy_qvalues(  # noqa: DOC503
     fdp = jnp.where(has_target, jnp.minimum(raw_fdp, one), one)
     monotone_q = lax.cummin(fdp, axis=0, reverse=True)
     aligned = jnp.zeros_like(safe_s).at[order].set(monotone_q)
-    return jnp.where(invalid, jnp.full_like(aligned, jnp.nan), aligned).reshape(s_raw.shape)
+    return nan_when_false(~invalid, aligned).reshape(s_raw.shape)
 
 
 def holm_bonferroni_adjust(p_values: ArrayLike) -> jax.Array:
@@ -396,7 +397,7 @@ def holm_bonferroni_adjust(p_values: ArrayLike) -> jax.Array:
     scaled = sorted_p * multipliers
     monotone = jnp.minimum(lax.cummax(scaled, axis=0), one)
     adjusted = jnp.zeros_like(safe_flat).at[order].set(monotone)
-    return jnp.where(invalid, jnp.full_like(adjusted, jnp.nan), adjusted).reshape(p.shape)
+    return nan_when_false(~invalid, adjusted).reshape(p.shape)
 
 
 def alpha_investing(  # noqa: DOC503

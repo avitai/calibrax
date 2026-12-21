@@ -21,12 +21,16 @@ from typing import cast, NamedTuple
 
 import jax
 import jax.numpy as jnp
-from flax import nnx
 from jax.scipy.sparse.linalg import cg as _cg
 from jax.typing import ArrayLike
 from substrax.math import pow2_divisor
-from substrax.rng import key_from
-from substrax.solver import guard_unconverged_tangents, is_successful, Status
+from substrax.rng import require_key
+from substrax.solver import (
+    guard_unconverged_tangents,
+    is_successful,
+    nan_when_false,
+    Status,
+)
 
 from calibrax.core._validation import validate_scalar_numeric
 from calibrax.metrics._utils import _EPSILON, safe_divide, safe_log, safe_root
@@ -743,7 +747,6 @@ def _sinkhorn_solve_potentials(
     """
     dtype = cost.dtype
     zero, one = jnp.zeros((), dtype=dtype), jnp.ones((), dtype=dtype)
-    nan = jnp.asarray(jnp.nan, dtype=dtype)
 
     params_valid = (
         jnp.all(jnp.isfinite(mu))
@@ -861,10 +864,10 @@ def _sinkhorn_solve_potentials(
     f_unshifted = jnp.where(active_row, f_final + row_min[:, 0], zero)
     g_unshifted = jnp.where(active_col, g_final + col_min[0, :], zero)
     return (
-        jnp.where(params_valid, f_unshifted, nan),
-        jnp.where(params_valid, g_unshifted, nan),
-        jnp.where(params_valid, plan_raw, nan),
-        jnp.where(params_valid, err_final, nan),
+        nan_when_false(params_valid, f_unshifted),
+        nan_when_false(params_valid, g_unshifted),
+        nan_when_false(params_valid, plan_raw),
+        nan_when_false(params_valid, err_final),
         status_final,
     )
 
@@ -1580,7 +1583,7 @@ def sliced_wasserstein(
     x: ArrayLike,
     y: ArrayLike,
     *,
-    key: jax.Array | nnx.Rngs,
+    key: jax.Array,
     num_projections: int = SLICED_WASSERSTEIN_PROJECTIONS,
     p: float = 2.0,
 ) -> jax.Array:
@@ -1601,9 +1604,8 @@ def sliced_wasserstein(
     Args:
         x: First sample matrix (n_samples, n_features), or a vector of scalar samples.
         y: Second sample matrix with the same number of samples and features.
-        key: The key the directions are drawn from, or an ``nnx.Rngs`` whose ``sample`` or
-            ``default`` stream supplies it. There is no default: a fixed direction set would
-            bias every estimate the same way.
+        key: Single JAX PRNG key used to draw random directions. There is no default:
+            a fixed direction set would bias every estimate the same way.
         num_projections: Number of random directions.
         p: Order of the Wasserstein distance.
 
@@ -1613,7 +1615,7 @@ def sliced_wasserstein(
     Raises:
         ValueError: If ``x`` and ``y`` hold different numbers of samples.
     """
-    directions_key = key_from(key, streams=("sample", "default"), context="sliced_wasserstein")
+    directions_key = require_key(key, name="key")
     x_arr = jnp.asarray(x)
     y_arr = jnp.asarray(y)
     if x_arr.ndim == 1:
