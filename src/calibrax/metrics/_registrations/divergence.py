@@ -19,8 +19,8 @@ from calibrax.metrics.functional.divergence import (
     js_divergence,
     kl_divergence,
     kolmogorov_smirnov_distance,
-    mmd,
-    mmd_squared_unbiased,
+    registry_mmd,
+    registry_mmd_squared_unbiased,
     registry_sliced_wasserstein,
     renyi_divergence,
     reverse_kl_divergence,
@@ -127,7 +127,7 @@ def register() -> None:
         ),
         (
             "mmd",
-            mmd,
+            registry_mmd,
             "Maximum Mean Discrepancy",
             True,
             True,
@@ -136,7 +136,7 @@ def register() -> None:
         ),
         (
             "mmd_squared_unbiased",
-            mmd_squared_unbiased,
+            registry_mmd_squared_unbiased,
             "Unbiased estimate of squared Maximum Mean Discrepancy (two-sample test statistic)",
             False,
             True,

@@ -39,6 +39,7 @@ results = calculate_all(predictions, targets, metrics=["mse", "mae", "r_squared"
 - [Segmentation](segmentation.md) -- IoU, Dice, pixel accuracy
 - [Distance](distance.md) -- Euclidean, cosine, Mahalanobis, Poincare, Lorentz
 - [Divergence](divergence.md) -- KL, JS, Wasserstein, KS, Sinkhorn, MMD
+- [Kernels](kernels.md) -- Gaussian, Laplace and polynomial kernels as pytrees, for MMD
 - [Information](information.md) -- entropy, cross-entropy, mutual information
 - [Ranking](ranking.md) -- NDCG, MAP, MRR, precision/recall at k, BEDROC, enrichment factor, sequential discovery nAUC/shortfall
 - [Statistical](statistical.md) -- Pearson, Spearman, Kendall, concordance

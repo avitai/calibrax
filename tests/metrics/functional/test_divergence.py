@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from typing import Any, cast
 
 import chex
@@ -32,6 +33,7 @@ from calibrax.metrics.functional.divergence import (
     kl_divergence,
     kolmogorov_smirnov_distance,
     mmd,
+    MMD_REGISTRY_KERNEL,
     mmd_squared_unbiased,
     renyi_divergence,
     reverse_kl_divergence,
@@ -43,6 +45,7 @@ from calibrax.metrics.functional.divergence import (
     total_variation,
     wasserstein_1d,
 )
+from calibrax.metrics.kernels import GaussianKernel, LaplaceKernel
 
 
 class TestKLDivergence:
@@ -292,54 +295,223 @@ class TestWasserstein1D:
         assert isinstance(result, jax.Array)
 
 
-def _gram(a: np.ndarray, b: np.ndarray, kernel: str, bandwidth: float) -> np.ndarray:
-    """The kernel matrix in float64, straight from its definition."""
-    diff = a[:, None, :] - b[None, :, :]
-    if kernel == "rbf":
-        return np.exp(-np.sum(diff**2, axis=-1) / (2.0 * bandwidth**2))
-    return np.exp(-np.sum(np.abs(diff), axis=-1) / bandwidth)
+def _gaussian_gram(a: np.ndarray, b: np.ndarray, bandwidth: float) -> tuple[np.ndarray, float]:
+    """The Gaussian Gram matrix in float64 and the condition of one entry.
+
+    ``exp(-s)`` passes on ``s``'s relative error multiplied by ``s``; ``s`` sums ``d`` squares,
+    each rounded about three times, so an entry carries about ``(d + 4) s u``.
+    """
+    exponent = np.sum((a[:, None, :] - b[None, :, :]) ** 2, axis=-1) / (2.0 * bandwidth**2)
+    return np.exp(-exponent), 1.0 + (a.shape[1] + 4) * float(np.max(exponent))
+
+
+def _laplace_gram(a: np.ndarray, b: np.ndarray, bandwidth: float) -> tuple[np.ndarray, float]:
+    """The Laplace Gram matrix in float64 and the condition of one entry, as above."""
+    exponent = np.sum(np.abs(a[:, None, :] - b[None, :, :]), axis=-1) / bandwidth
+    return np.exp(-exponent), 1.0 + (a.shape[1] + 3) * float(np.max(exponent))
+
+
+_GRAMS = {
+    "gaussian": (_gaussian_gram, GaussianKernel(bandwidth=1.5)),
+    "laplace": (_laplace_gram, LaplaceKernel(bandwidth=1.5)),
+}
+
+
+def _mmd_squared_reference(
+    x: np.ndarray,
+    y: np.ndarray,
+    gram: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, float]],
+    *,
+    a: np.ndarray | None = None,
+    b: np.ndarray | None = None,
+    unbiased: bool = False,
+) -> tuple[float, float]:
+    """Weighted ``MMD^2`` in float64, and the condition of evaluating it in working precision.
+
+    ``MMD^2 = A + B - 2C`` with ``A = a^T K_xx a``, ``B = b^T K_yy b``, ``C = a^T K_xy b``, the
+    weights normalised to sum 1. The unbiased form drops the diagonals of ``K_xx`` and ``K_yy``
+    and divides ``A`` and ``B`` by ``sum_{i != j} a_i a_j = 1 - sum a_i^2``, which makes each an
+    unbiased estimate of its kernel mean for fixed weights.
+
+    The quadratic forms are dot products of non-negative terms, each within ``(k + 2(n + m)) u``
+    of its value (Higham 2002, eq. 3.5, with ``k`` the condition of one kernel entry), and the
+    sum ``A + B - 2C`` cancels, so the condition is ``(|A| + |B| + 2|C|) / |MMD^2|`` times that.
+    """
+    n, m = len(x), len(y)
+    a_norm = np.full(n, 1.0 / n) if a is None else a / a.sum()
+    b_norm = np.full(m, 1.0 / m) if b is None else b / b.sum()
+    (kxx, cxx), (kyy, cyy), (kxy, cxy) = gram(x, x), gram(y, y), gram(x, y)
+    if unbiased:
+        np.fill_diagonal(kxx, 0.0)
+        np.fill_diagonal(kyy, 0.0)
+    within_x = float(a_norm @ kxx @ a_norm) / ((1.0 - float(a_norm @ a_norm)) if unbiased else 1.0)
+    within_y = float(b_norm @ kyy @ b_norm) / ((1.0 - float(b_norm @ b_norm)) if unbiased else 1.0)
+    between = float(a_norm @ kxy @ b_norm)
+    value = within_x + within_y - 2.0 * between
+    magnitude = abs(within_x) + abs(within_y) + 2.0 * abs(between)
+    condition = magnitude / abs(value) * (max(cxx, cyy, cxy) + 2.0 * (n + m))
+    return value, condition
 
 
 class TestMMD:
-    """``mmd``: Gretton et al. (2012) eq. 5, the RKHS distance between empirical mean embeddings."""
+    """``mmd``: Gretton et al. (2012) eq. 5, the RKHS distance between weighted mean embeddings."""
 
     _X = np.random.default_rng(0).normal(size=(40, 3))
     _Y = np.random.default_rng(1).normal(size=(30, 3)) + 0.4
 
-    @pytest.mark.parametrize("kernel", ["rbf", "laplace"])
-    def test_is_the_biased_statistic(self, kernel: str) -> None:
-        x, y = self._X, self._Y
-        squared = (
-            _gram(x, x, kernel, 1.5).mean()
-            + _gram(y, y, kernel, 1.5).mean()
-            - 2.0 * _gram(x, y, kernel, 1.5).mean()
+    @pytest.mark.parametrize("name", sorted(_GRAMS))
+    def test_is_the_biased_statistic(self, name: str) -> None:
+        gram, kernel = _GRAMS[name]
+        squared, condition = _mmd_squared_reference(self._X, self._Y, lambda u, v: gram(u, v, 1.5))
+
+        value = mmd(
+            jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32), kernel=kernel
         )
 
-        value = mmd(x, y, kernel=kernel, bandwidth=1.5)
+        # The root halves the relative error of its radicand.
+        assert_forward_error(value, np.sqrt(squared), condition=condition / 2.0, what=f"{name} mmd")
 
-        assert float(value) == pytest.approx(np.sqrt(squared), rel=1e-4)
+    def test_weights_give_the_weighted_statistic(self) -> None:
+        """Weights need not sum to 1; each side is normalised."""
+        rng = np.random.default_rng(2)
+        a, b = rng.uniform(0.5, 3.0, size=40), rng.uniform(0.5, 3.0, size=30)
+        squared, condition = _mmd_squared_reference(
+            self._X, self._Y, lambda u, v: _gaussian_gram(u, v, 1.5), a=a, b=b
+        )
 
-    def test_identical_samples(self) -> None:
-        x = jnp.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-        assert float(mmd(x, x)) == pytest.approx(0.0, abs=1e-6)
+        value = mmd(
+            jnp.asarray(self._X, jnp.float32),
+            jnp.asarray(self._Y, jnp.float32),
+            kernel=GaussianKernel(bandwidth=1.5),
+            a=jnp.asarray(a, jnp.float32),
+            b=jnp.asarray(b, jnp.float32),
+        )
 
-    def test_different_distributions(self) -> None:
-        x = jnp.array([[0.0, 0.0], [0.1, 0.1], [0.2, 0.2]])
-        y = jnp.array([[5.0, 5.0], [5.1, 5.1], [5.2, 5.2]])
-        assert float(mmd(x, y, bandwidth=1.0)) > 0.0
+        assert_forward_error(
+            value, np.sqrt(squared), condition=condition / 2.0, what="weighted mmd"
+        )
+
+    def test_zero_weights_drop_samples(self) -> None:
+        """A 0/1 mask as weights is the statistic of the kept samples, at a fixed shape."""
+        keep_x, keep_y = np.arange(40) % 3 != 0, np.arange(30) % 2 == 0
+        squared, condition = _mmd_squared_reference(
+            self._X[keep_x], self._Y[keep_y], lambda u, v: _gaussian_gram(u, v, 1.5)
+        )
+
+        value = mmd(
+            jnp.asarray(self._X, jnp.float32),
+            jnp.asarray(self._Y, jnp.float32),
+            kernel=GaussianKernel(bandwidth=1.5),
+            a=jnp.asarray(keep_x, jnp.float32),
+            b=jnp.asarray(keep_y, jnp.float32),
+        )
+
+        assert_forward_error(value, np.sqrt(squared), condition=condition / 2.0, what="masked mmd")
+
+    def test_unit_weights_are_the_unweighted_statistic(self) -> None:
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        kernel = GaussianKernel(bandwidth=1.5)
+        weighted = mmd(x, y, kernel=kernel, a=jnp.ones(40), b=jnp.ones(30))
+        assert jnp.array_equal(weighted, mmd(x, y, kernel=kernel))
+
+    def test_identical_samples_are_at_distance_zero(self) -> None:
+        """``A``, ``B`` and ``C`` are the same computation, so ``A + B - 2C`` is exactly 0."""
+        x = jnp.asarray(self._X, jnp.float32)
+        assert float(mmd(x, x, kernel=GaussianKernel(bandwidth=1.0))) == 0.0
 
     def test_symmetric(self) -> None:
-        x = jnp.array([[1.0, 0.0], [0.0, 1.0]])
-        y = jnp.array([[2.0, 0.0], [0.0, 2.0]])
-        assert mmd(x, y) == pytest.approx(mmd(y, x), abs=1e-6)
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        kernel = GaussianKernel(bandwidth=1.5)
+        squared, condition = _mmd_squared_reference(
+            self._Y, self._X, lambda u, v: _gaussian_gram(u, v, 1.5)
+        )
+        assert_forward_error(
+            mmd(y, x, kernel=kernel), np.sqrt(squared), condition=condition / 2.0, what="mmd(y, x)"
+        )
+        assert_forward_error(
+            mmd(x, y, kernel=kernel), np.sqrt(squared), condition=condition / 2.0, what="mmd(x, y)"
+        )
 
-    def test_returns_jax_scalar(self) -> None:
-        result = mmd(jnp.array([[1.0, 0.0]]), jnp.array([[0.0, 1.0]]))
-        assert isinstance(result, jax.Array)
+    def test_the_gradient_is_the_kernel_mean_difference(self) -> None:
+        """``d MMD^2 / d x_i = 2 a_i (sum_j a_j g(x_i, x_j) - sum_j b_j g(x_i, y_j))``.
 
-    def test_an_unknown_kernel_is_refused(self) -> None:
-        with pytest.raises(ValueError, match="kernel"):
-            mmd(self._X, self._Y, kernel="gaussian")
+        ``g(u, v) = -k(u, v) (u - v) / bandwidth^2`` is the Gaussian kernel's derivative in its
+        first argument; the two sums cancel, so the condition is their magnitude over the result.
+        """
+        bandwidth = 1.5
+        a = np.full(40, 1.0 / 40)
+        b = np.full(30, 1.0 / 30)
+
+        def pull(points: np.ndarray, weights: np.ndarray) -> np.ndarray:
+            diff = self._X[:, None, :] - points[None, :, :]
+            kernel = np.exp(-np.sum(diff**2, axis=-1) / (2.0 * bandwidth**2))
+            return np.einsum("ij,ijd,j->id", kernel, -diff / bandwidth**2, weights)
+
+        within, between = pull(self._X, a), pull(self._Y, b)
+        expected = 2.0 * a[:, None] * (within - between)
+        magnitude = 2.0 * a[:, None] * (np.abs(within) + np.abs(between))
+        _, entry_condition = _gaussian_gram(self._X, self._Y, bandwidth)
+        condition = float(np.max(magnitude) / np.max(np.abs(expected))) * (
+            entry_condition + 2.0 * (40 + 30)
+        )
+
+        gradient = jax.jit(
+            jax.grad(
+                lambda x: jnp.square(
+                    mmd(
+                        x,
+                        jnp.asarray(self._Y, jnp.float32),
+                        kernel=GaussianKernel(bandwidth=bandwidth),
+                    )
+                )
+            )
+        )(jnp.asarray(self._X, jnp.float32))
+
+        assert_forward_error(gradient, expected, condition=condition, what="d mmd^2 / d x")
+
+    def test_vmap_over_bandwidths_gives_each_bandwidths_statistic(self) -> None:
+        """One trace serves every bandwidth; under ``vmap`` the quadratic forms are batched
+        products, whose summation order differs from the unbatched call, so each value is held
+        to the float64 reference rather than to the unbatched result's bits.
+        """
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        bandwidths = (0.5, 1.5, 4.0)
+
+        batched = jax.jit(jax.vmap(lambda h: mmd(x, y, kernel=GaussianKernel(bandwidth=h))))(
+            jnp.asarray(bandwidths, jnp.float32)
+        )
+
+        for bandwidth, value in zip(bandwidths, batched, strict=True):
+            squared, condition = _mmd_squared_reference(
+                self._X, self._Y, lambda u, v, h=bandwidth: _gaussian_gram(u, v, h)
+            )
+            assert_forward_error(
+                value, np.sqrt(squared), condition=condition / 2.0, what=f"vmapped mmd, {bandwidth}"
+            )
+
+    def test_float64_samples_stay_float64_and_half_precision_is_promoted(self) -> None:
+        kernel = GaussianKernel(bandwidth=1.0)
+        with jax.enable_x64(True):
+            assert (
+                mmd(jnp.asarray(self._X), jnp.asarray(self._Y), kernel=kernel).dtype == jnp.float64
+            )
+        half = mmd(
+            jnp.asarray(self._X, jnp.bfloat16), jnp.asarray(self._Y, jnp.bfloat16), kernel=kernel
+        )
+        assert half.dtype == jnp.float32
+
+    @pytest.mark.parametrize(("a", "b"), [(np.ones(39), None), (None, np.ones((30, 1)))])
+    def test_weights_of_the_wrong_shape_are_refused(
+        self, a: np.ndarray | None, b: np.ndarray | None
+    ) -> None:
+        with pytest.raises(ValueError, match="weights"):
+            mmd(self._X, self._Y, kernel=GaussianKernel(bandwidth=1.0), a=a, b=b)
+
+    def test_the_registry_entry_uses_the_registry_kernel(self) -> None:
+        x, y = jnp.asarray(self._X, jnp.float32), jnp.asarray(self._Y, jnp.float32)
+        entry = MetricRegistry().get("mmd")
+        assert entry.fn is not None
+        assert jnp.array_equal(entry.fn(x, y), mmd(x, y, kernel=MMD_REGISTRY_KERNEL))
 
 
 class TestMMDSquaredUnbiased:
@@ -347,22 +519,61 @@ class TestMMDSquaredUnbiased:
 
     def test_is_the_unbiased_statistic(self) -> None:
         x, y = TestMMD._X, TestMMD._Y
-        n, m = len(x), len(y)
-        kxx, kyy, kxy = _gram(x, x, "rbf", 1.0), _gram(y, y, "rbf", 1.0), _gram(x, y, "rbf", 1.0)
-        expected = (
-            (kxx.sum() - np.trace(kxx)) / (n * (n - 1))
-            + (kyy.sum() - np.trace(kyy)) / (m * (m - 1))
-            - 2.0 * kxy.mean()
+        expected, condition = _mmd_squared_reference(
+            x, y, lambda u, v: _gaussian_gram(u, v, 1.0), unbiased=True
         )
 
-        assert float(mmd_squared_unbiased(x, y)) == pytest.approx(expected, rel=1e-4)
+        value = mmd_squared_unbiased(
+            jnp.asarray(x, jnp.float32),
+            jnp.asarray(y, jnp.float32),
+            kernel=GaussianKernel(bandwidth=1.0),
+        )
+
+        assert_forward_error(value, expected, condition=condition, what="mmd_squared_unbiased")
+
+    def test_weights_give_the_weighted_u_statistic(self) -> None:
+        rng = np.random.default_rng(3)
+        a, b = rng.uniform(0.5, 3.0, size=40), rng.uniform(0.5, 3.0, size=30)
+        expected, condition = _mmd_squared_reference(
+            TestMMD._X, TestMMD._Y, lambda u, v: _gaussian_gram(u, v, 1.0), a=a, b=b, unbiased=True
+        )
+
+        value = mmd_squared_unbiased(
+            jnp.asarray(TestMMD._X, jnp.float32),
+            jnp.asarray(TestMMD._Y, jnp.float32),
+            kernel=GaussianKernel(bandwidth=1.0),
+            a=jnp.asarray(a, jnp.float32),
+            b=jnp.asarray(b, jnp.float32),
+        )
+
+        assert_forward_error(value, expected, condition=condition, what="weighted U-statistic")
+
+    def test_zero_weights_drop_samples(self) -> None:
+        keep_x, keep_y = np.arange(40) % 3 != 0, np.arange(30) % 2 == 0
+        expected, condition = _mmd_squared_reference(
+            TestMMD._X[keep_x],
+            TestMMD._Y[keep_y],
+            lambda u, v: _gaussian_gram(u, v, 1.0),
+            unbiased=True,
+        )
+
+        value = mmd_squared_unbiased(
+            jnp.asarray(TestMMD._X, jnp.float32),
+            jnp.asarray(TestMMD._Y, jnp.float32),
+            kernel=GaussianKernel(bandwidth=1.0),
+            a=jnp.asarray(keep_x, jnp.float32),
+            b=jnp.asarray(keep_y, jnp.float32),
+        )
+
+        assert_forward_error(value, expected, condition=condition, what="masked U-statistic")
 
     def test_averages_zero_between_samples_of_one_distribution(self) -> None:
         # Unbiased: over many pairs of samples from one distribution, the mean is 0 within its
         # standard error, and individual values fall below 0 (they are not clamped).
         keys = jax.random.split(jax.random.key(0), 400)
         draws = jax.vmap(lambda k: jax.random.normal(k, (2, 20, 2)))(keys)
-        values = jax.vmap(lambda d: mmd_squared_unbiased(d[0], d[1]))(draws)
+        kernel = GaussianKernel(bandwidth=1.0)
+        values = jax.vmap(lambda d: mmd_squared_unbiased(d[0], d[1], kernel=kernel))(draws)
 
         standard_error = float(jnp.std(values)) / np.sqrt(len(values))
         assert abs(float(jnp.mean(values))) < 3.0 * standard_error
@@ -370,7 +581,17 @@ class TestMMDSquaredUnbiased:
 
     def test_needs_two_samples_on_each_side(self) -> None:
         with pytest.raises(ValueError, match="two samples"):
-            mmd_squared_unbiased(jnp.ones((1, 2)), jnp.ones((3, 2)))
+            mmd_squared_unbiased(
+                jnp.ones((1, 2)), jnp.ones((3, 2)), kernel=GaussianKernel(bandwidth=1.0)
+            )
+
+    def test_the_registry_entry_uses_the_registry_kernel(self) -> None:
+        x, y = jnp.asarray(TestMMD._X, jnp.float32), jnp.asarray(TestMMD._Y, jnp.float32)
+        entry = MetricRegistry().get("mmd_squared_unbiased")
+        assert entry.fn is not None
+        assert jnp.array_equal(
+            entry.fn(x, y), mmd_squared_unbiased(x, y, kernel=MMD_REGISTRY_KERNEL)
+        )
 
 
 class TestSinkhornDivergence:

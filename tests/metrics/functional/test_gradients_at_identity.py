@@ -33,6 +33,7 @@ from calibrax.metrics.functional.regression import (
     relative_h1_error,
     relative_l2_error,
 )
+from calibrax.metrics.kernels import GaussianKernel
 
 
 _VEC = jnp.array([0.3, -1.2, 2.0])
@@ -75,7 +76,11 @@ CASES: dict[str, tuple[Callable[[jax.Array], jax.Array], jax.Array, jax.Array]] 
         _PROB_WITH_ZERO + _pattern(_PROB_WITH_ZERO),
     ),
     # The unbiased MMD^2 estimate is clamped at 0 and needs a real change of distribution.
-    "mmd": (lambda a: mmd(a, _SAMPLES), _SAMPLES, _SAMPLES + 1.5),
+    "mmd": (
+        lambda a: mmd(a, _SAMPLES, kernel=GaussianKernel(bandwidth=1.0)),
+        _SAMPLES,
+        _SAMPLES + 1.5,
+    ),
     "rmsd": (lambda a: rmsd(a, _COORDS), _COORDS, _COORDS + _pattern(_COORDS)),
     "graph_edit_distance_approx": (
         lambda a: graph_edit_distance_approx(a, _ADJ),
