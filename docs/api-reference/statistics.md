@@ -48,3 +48,7 @@ exact non-central Student-t power and minimum detectable effect calculations.
 ## Repeated-Measures ANOVA & Tukey HSD
 
 ::: calibrax.statistics.tukey
+
+## Sequential Inference & Finite-Sample Upper Bounds
+
+::: calibrax.statistics.sequential

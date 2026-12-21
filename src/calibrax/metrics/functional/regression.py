@@ -39,6 +39,7 @@ from calibrax.metrics._utils import (
     safe_divide,
     safe_norm,
     safe_root,
+    sample_keep_mask,
     sample_weights,
     sanitize_sample_inputs,
 )
@@ -726,9 +727,9 @@ def crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample
             ``mask`` / ``weights`` are not per sample, or ``reduction`` is invalid.
     """
     pred, target = _prepare_ensemble_arrays(predictions, targets)
-    pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
+    keep_mask = sample_keep_mask(pred, target, mask=mask, weights=weights)
     return reduce_values(
-        per_sample_crps(pred, target, fair=False),
+        per_sample_crps(pred, target, fair=False, keep_mask=keep_mask),
         mask=mask,
         weights=weights,
         reduction=reduction,

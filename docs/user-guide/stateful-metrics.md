@@ -6,6 +6,43 @@ accumulating feature statistics over batches (FID) or applying learned
 calibration weights (LPIPS). Tiers 1 and 2 handle these cases. For Tier 3
 metric learning losses, see [Metric Learning](metric-learning.md).
 
+## Streaming Sufficient Statistics (JAX & Sharded Evaluation)
+
+For large or sharded evaluation datasets where holding all batches in memory
+is impractical, `calibrax.metrics.stateful` provides pure-JAX Pebay (2016)
+weighted central-moment and cross-covariance accumulators (`StreamingMoments`,
+`StreamingCovariance`, `MeanAccumulator`) alongside stateless merge primitives
+(`moments_from_batch`, `merge_moments`, `tree_merge_moments`,
+`covariance_from_batch`, `merge_covariance`, `tree_merge_covariance`).
+
+```python
+import jax.numpy as jnp
+from calibrax.metrics.stateful import StreamingMoments, StreamingCovariance
+
+batches = [
+    (jnp.array([[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0]]), jnp.array([True, True])),
+    (jnp.array([[3.0, 6.0, 9.0, 12.0], [0.0, 0.0, 0.0, 0.0]]), jnp.array([True, False])),
+]
+moments = StreamingMoments(shape=(4,))
+for batch, mask in batches:
+    moments.update(batch, mask=mask)
+summary = moments.compute()  # mean, variance, std, skewness, excess_kurtosis, weight, effective_sample_size
+
+paired_batches = [
+    (jnp.array([[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0]]),
+     jnp.array([[2.0, 4.0, 6.0, 8.0], [4.0, 8.0, 12.0, 16.0]])),
+]
+cov = StreamingCovariance(shape=(4,))
+for x_batch, y_batch in paired_batches:
+    cov.update(x_batch, y_batch)
+cov_summary = cov.compute()  # mean_x, mean_y, variance_x, variance_y, covariance, correlation
+```
+
+Under SPMD sharding, compute per-shard `MomentsState` or `CovarianceState`
+inside `jax.shard_map(..., out_specs=P("data"), check_vma=True)` and reduce
+across devices with `tree_merge_moments` or `tree_merge_covariance` in
+`ceil(log2(D))` exact merge stages without host synchronization.
+
 ## Tier 1: Frozen Backbone Metrics
 
 Tier 1 metrics use pretrained models to extract features, accumulate

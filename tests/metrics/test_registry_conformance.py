@@ -162,6 +162,10 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         (_f32(_Stream.rng.normal(size=(_N, 6))), _f32(_Stream.rng.normal(size=_N))),
         {"thresholds": jnp.array([-0.5, 0.0, 0.5])},
     ),
+    "threshold_weighted_crps": lambda: (
+        (_f32(_Stream.rng.normal(size=(_N, 6))), _f32(_Stream.rng.normal(size=_N))),
+        {"lower": 0.0},
+    ),
     "graph_edit_distance_approx": lambda: ((_adjacency(), _adjacency()), {}),
     "spectral_distance": lambda: ((_adjacency(), _adjacency()), {}),
     "resistance_distance": lambda: ((_adjacency(),), {}),
@@ -404,7 +408,7 @@ def _close(a: object, b: object) -> bool:
 
 
 def test_every_registered_metric_is_covered() -> None:
-    assert len(ENTRIES) == 169
+    assert len(ENTRIES) == 171
     stale = sorted(set(FIXTURES) - set(IDS))
     assert stale == [], f"fixtures for unregistered metrics: {stale}"
 

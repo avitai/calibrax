@@ -635,7 +635,60 @@ def _validate_per_sample_shape(
         raise ValueError(msg)
 
 
-def sanitize_sample_inputs(  # noqa: DOC502  # raised by _validate_per_sample_shape
+def sample_keep_mask(  # noqa: DOC502  # raised by _validate_per_sample_shape
+    *arrays: jax.Array,
+    mask: ArrayLike | None,
+    weights: ArrayLike | None,
+    sample_shape: tuple[int, ...] | None = None,
+) -> jax.Array | None:
+    """Compute the boolean per-sample keep mask for :func:`sanitize_sample_inputs`.
+
+    Returns ``None`` when neither ``mask`` nor ``weights`` is supplied (no
+    sanitization needed), or a boolean array of shape ``sample_shape`` that is
+    ``True`` for every active or finite zero-weighted sample and ``False`` for
+    masked or non-finite zero-weighted samples.
+
+    Args:
+        *arrays: One or more floating-point JAX arrays sharing leading ``sample_shape``.
+        mask: Per-sample mask of shape ``sample_shape`` or scalar, or ``None``.
+        weights: Per-sample weights of shape ``sample_shape`` or scalar, or ``None``.
+        sample_shape: Leading sample dimensions; defaults to ``(arrays[0].shape[0],)``.
+
+    Returns:
+        Boolean keep mask of shape ``sample_shape``, or ``None`` if no sanitization applies.
+
+    Raises:
+        ValueError: If ``mask`` or ``weights`` is neither scalar nor ``sample_shape``.
+    """
+    resolved_shape = (arrays[0].shape[0],) if sample_shape is None else sample_shape
+    field_shape = arrays[0].shape
+    keep = None if mask is None else jnp.asarray(mask, dtype=bool)
+    if keep is not None:
+        _validate_per_sample_shape(
+            keep, label="mask", sample_shape=resolved_shape, field_shape=field_shape
+        )
+    if weights is None:
+        if keep is None:
+            return None
+        return keep if keep.shape == resolved_shape else jnp.broadcast_to(keep, resolved_shape)
+    scale = jnp.asarray(weights)
+    _validate_per_sample_shape(
+        scale, label="weights", sample_shape=resolved_shape, field_shape=field_shape
+    )
+    folded_w = sample_weights(keep, scale, resolved_shape)
+    n_flat = 1
+    for dim in resolved_shape:
+        n_flat *= dim
+    rows_finite = jnp.ones((n_flat,), dtype=bool)
+    for arr in arrays:
+        rows_finite = rows_finite & jnp.all(jnp.isfinite(arr.reshape(n_flat, -1)), axis=1)
+    keep_samples = (folded_w != 0.0) | rows_finite.reshape(resolved_shape)
+    if keep is not None:
+        keep_samples = keep_samples & jnp.broadcast_to(keep, resolved_shape)
+    return keep_samples
+
+
+def sanitize_sample_inputs(  # noqa: DOC502  # raised by sample_keep_mask
     *arrays: jax.Array,
     mask: ArrayLike | None,
     weights: ArrayLike | None,
@@ -670,38 +723,11 @@ def sanitize_sample_inputs(  # noqa: DOC502  # raised by _validate_per_sample_sh
     Raises:
         ValueError: If ``mask`` or ``weights`` is neither scalar nor ``sample_shape``.
     """
-    resolved_shape = (arrays[0].shape[0],) if sample_shape is None else sample_shape
+    keep_samples = sample_keep_mask(*arrays, mask=mask, weights=weights, sample_shape=sample_shape)
+    if keep_samples is None:
+        return arrays
+    resolved_shape = keep_samples.shape
     sample_ndim = len(resolved_shape)
-    field_shape = arrays[0].shape
-    keep = None if mask is None else jnp.asarray(mask, dtype=bool)
-    if keep is not None:
-        _validate_per_sample_shape(
-            keep, label="mask", sample_shape=resolved_shape, field_shape=field_shape
-        )
-    if weights is None:
-        if keep is None:
-            return arrays
-        keep_b = keep if keep.shape == resolved_shape else jnp.broadcast_to(keep, resolved_shape)
-        return tuple(
-            substitute_excluded(
-                arr, keep_b.reshape(resolved_shape + (1,) * (arr.ndim - sample_ndim))
-            )
-            for arr in arrays
-        )
-    scale = jnp.asarray(weights)
-    _validate_per_sample_shape(
-        scale, label="weights", sample_shape=resolved_shape, field_shape=field_shape
-    )
-    folded_w = sample_weights(keep, scale, resolved_shape)
-    n_flat = 1
-    for dim in resolved_shape:
-        n_flat *= dim
-    rows_finite = jnp.ones((n_flat,), dtype=bool)
-    for arr in arrays:
-        rows_finite = rows_finite & jnp.all(jnp.isfinite(arr.reshape(n_flat, -1)), axis=1)
-    keep_samples = (folded_w != 0.0) | rows_finite.reshape(resolved_shape)
-    if keep is not None:
-        keep_samples = keep_samples & jnp.broadcast_to(keep, resolved_shape)
     return tuple(
         substitute_excluded(
             arr, keep_samples.reshape(resolved_shape + (1,) * (arr.ndim - sample_ndim))
