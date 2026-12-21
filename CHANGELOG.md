@@ -7,6 +7,24 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated sibling dependency pin to `substrax>=0.1.47,<0.1.48` and raised the `jax`/`jaxlib`
+  floor to `>=0.12.1`.
+- **Breaking:** `sliced_wasserstein`, `bootstrap_interval`, and `BootstrapMetric.compute` now
+  require an explicit single JAX PRNG key (`key: jax.Array`) validated via
+  `substrax.rng.require_key` instead of polymorphic `nnx.Rngs` objects.
+- `calibrax.metrics._utils.safe_log` now delegates to `substrax.math.safe_log`.
+
+### Fixed
+
+- Replaced eager `jnp.nan` construction in conditional masking paths across metrics and
+  statistics with `substrax.solver.nan_when_false`, so valid inputs run cleanly under
+  `jax.debug_nans(True)`.
+- Unified `bootstrap_interval` quantile interpolation on `_percentile_traced` with explicit
+  working-dtype resolution so `int32` and `float64` statistics trace cleanly under
+  `jax.numpy_dtype_promotion("strict")`.
+
 ## [0.1.34] - 2026-12-19
 
 ### Added

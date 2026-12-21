@@ -1686,17 +1686,16 @@ class TestSlicedWasserstein:
 
     def test_a_key_is_required(self) -> None:
         x = jnp.array([[0.0], [1.0]])
-        with pytest.raises(TypeError, match="sliced_wasserstein"):
+        with pytest.raises(TypeError, match="key"):
             sliced_wasserstein(x, x, key=None)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             sliced_wasserstein(x, x)  # type: ignore[call-arg]
 
-    def test_an_rngs_stream_supplies_the_key(self) -> None:
+    def test_rngs_is_refused_in_favor_of_explicit_key(self) -> None:
         x = jnp.array([[0.0, 0.0], [1.0, 0.0]])
         y = x + 1.0
-        from_rngs = sliced_wasserstein(x, y, key=nnx.Rngs(sample=7))
-        from_key = sliced_wasserstein(x, y, key=nnx.Rngs(sample=7).sample())
-        assert float(from_rngs) == pytest.approx(float(from_key))
+        with pytest.raises(TypeError, match="key"):
+            sliced_wasserstein(x, y, key=nnx.Rngs(sample=7))  # type: ignore[arg-type]
 
     def test_the_default_projection_count(self) -> None:
         assert inspect.signature(sliced_wasserstein).parameters["num_projections"].default == 256

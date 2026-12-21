@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 
 _MIN_GRID_SIZE = 3
@@ -144,11 +145,11 @@ def empirical_bernstein_cs(  # noqa: DOC502  # _validate_cs_params raises ValueE
     upper = lax.cummin(jnp.clip(raw_hi, zero, one), axis=0)
     lower = jnp.minimum(lower, upper)
 
-    nan_arr = jnp.full_like(lower, jnp.nan)
+    valid = ~invalid
     return ConfidenceSequenceResult(
-        lower=jnp.where(invalid, nan_arr, lower),
-        upper=jnp.where(invalid, nan_arr, upper),
-        running_mean=jnp.where(invalid, nan_arr, running_mean),
+        lower=nan_when_false(valid, lower),
+        upper=nan_when_false(valid, upper),
+        running_mean=nan_when_false(valid, running_mean),
     )
 
 
@@ -248,9 +249,9 @@ def hedged_betting_cs(
     upper = lax.cummin(jnp.clip(raw_hi, zero, one), axis=0)
     lower = jnp.minimum(lower, upper)
 
-    nan_arr = jnp.full_like(lower, jnp.nan)
+    valid = ~invalid
     return ConfidenceSequenceResult(
-        lower=jnp.where(invalid, nan_arr, lower),
-        upper=jnp.where(invalid, nan_arr, upper),
-        running_mean=jnp.where(invalid, nan_arr, running_mean),
+        lower=nan_when_false(valid, lower),
+        upper=nan_when_false(valid, upper),
+        running_mean=nan_when_false(valid, running_mean),
     )

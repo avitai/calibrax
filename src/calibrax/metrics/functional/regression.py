@@ -25,6 +25,7 @@ from typing import Final
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
     _EPSILON,
@@ -242,7 +243,7 @@ def mean_error(  # noqa: DOC502  # raised by _prepare_arrays
     total_weight = jnp.sum(w)
     has_sample = total_weight > 0.0
     safe_total = jnp.where(has_sample, total_weight, jnp.ones_like(total_weight))
-    return jnp.where(has_sample, jnp.sum(w * diff) / safe_total, jnp.nan)
+    return nan_when_false(has_sample, jnp.sum(w * diff) / safe_total)
 
 
 def rmse(
@@ -405,9 +406,7 @@ def r_squared_adjusted(  # noqa: DOC502  # raised by _prepare_arrays
     # zero weight leaves the observation in the sample, so `residual_dof` stays positive;
     # the core already reads NaN for that selection, and NaN passes through the correction.
     residual_dof = n - num_predictors - 1
-    return jnp.where(
-        residual_dof > 0, 1.0 - (1.0 - r2) * (n - 1) / (residual_dof + _EPSILON), jnp.nan
-    )
+    return nan_when_false(residual_dof > 0, 1.0 - (1.0 - r2) * (n - 1) / (residual_dof + _EPSILON))
 
 
 def mape(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
@@ -1078,7 +1077,6 @@ def _masked_rae(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:
     dtype = p.dtype
     zero = jnp.asarray(0.0, dtype=dtype)
     one = jnp.asarray(1.0, dtype=dtype)
-    nan_val = jnp.asarray(jnp.nan, dtype=dtype)
 
     safe_p = jnp.where(keep, p, zero)
     safe_t = jnp.where(keep, t, zero)
@@ -1092,7 +1090,7 @@ def _masked_rae(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:
     all_finite = jnp.all(jnp.where(keep, jnp.isfinite(p) & jnp.isfinite(t), True))
     valid = has_data & all_finite & (denom > zero)
     safe_denom = jnp.where(valid, denom, one)
-    return jnp.where(valid, numer / safe_denom, nan_val)
+    return nan_when_false(valid, numer / safe_denom)
 
 
 def relative_absolute_error(  # noqa: DOC502  # raised by _prepare_arrays
@@ -1171,7 +1169,7 @@ def macro_relative_absolute_error(  # noqa: DOC502  # raised by _prepare_arrays
     has_valid = n_valid > zero
     safe_vals = jnp.where(valid_tasks, per_task, zero)
     safe_n = jnp.where(has_valid, n_valid, one)
-    return jnp.where(has_valid, jnp.sum(safe_vals) / safe_n, jnp.asarray(jnp.nan, dtype=p.dtype))
+    return nan_when_false(has_valid, jnp.sum(safe_vals) / safe_n)
 
 
 def _masked_positive_log_ratios(
@@ -1231,7 +1229,7 @@ def average_fold_error(  # noqa: DOC502  # raised by _prepare_arrays
     mean_log_ratio = jnp.where(
         valid, jnp.sum(log_ratios) / safe_count, jnp.asarray(0.0, dtype=dtype)
     )
-    return jnp.where(valid, jnp.exp(mean_log_ratio), jnp.asarray(jnp.nan, dtype=dtype))
+    return nan_when_false(valid, jnp.exp(mean_log_ratio))
 
 
 def geometric_mean_fold_error(  # noqa: DOC502  # raised by _prepare_arrays
@@ -1269,7 +1267,7 @@ def geometric_mean_fold_error(  # noqa: DOC502  # raised by _prepare_arrays
     mean_abs_log = jnp.where(
         valid, jnp.sum(jnp.abs(log_ratios)) / safe_count, jnp.asarray(0.0, dtype=dtype)
     )
-    return jnp.where(valid, jnp.exp(mean_abs_log), jnp.asarray(jnp.nan, dtype=dtype))
+    return nan_when_false(valid, jnp.exp(mean_abs_log))
 
 
 def within_fold_fraction(  # noqa: DOC502  # raised by _prepare_arrays
@@ -1309,6 +1307,4 @@ def within_fold_fraction(  # noqa: DOC502  # raised by _prepare_arrays
     log_fold = jnp.asarray(math.log(fold), dtype=dtype)
     within = keep & (jnp.abs(log_ratios) <= log_fold)
     safe_count = jnp.where(valid, count, jnp.asarray(1.0, dtype=dtype))
-    return jnp.where(
-        valid, jnp.sum(within.astype(dtype)) / safe_count, jnp.asarray(jnp.nan, dtype=dtype)
-    )
+    return nan_when_false(valid, jnp.sum(within.astype(dtype)) / safe_count)

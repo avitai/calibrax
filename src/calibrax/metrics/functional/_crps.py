@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _per_sample_pow2_divisor
 
@@ -76,18 +77,16 @@ def _per_sample_crps_scaled_jvp(
     t_pred, t_target, _ = tangents
     dtype = pred.dtype
     one = jnp.ones((), dtype=dtype)
-    nan = jnp.asarray(jnp.nan, dtype=dtype)
     primal = _per_sample_crps_scaled(pred, target, inv_divisor)
-    fe_subgrad = jnp.where(
-        jnp.isnan(pred) | jnp.isnan(target[:, None]),
-        nan,
+    fe_subgrad = nan_when_false(
+        ~(jnp.isnan(pred) | jnp.isnan(target[:, None])),
         jnp.where(pred >= target[:, None], one, -one),
     )
     d_fe = jnp.mean(fe_subgrad * (t_pred - t_target[:, None]), axis=1)
     gt = jnp.sum(pred[:, :, None] > pred[:, None, :], axis=2)
     lt = jnp.sum(pred[:, :, None] < pred[:, None, :], axis=2)
     row_has_nan = jnp.any(jnp.isnan(pred), axis=1, keepdims=True)
-    row_sign_sum = jnp.where(row_has_nan, nan, (gt - lt).astype(dtype))
+    row_sign_sum = nan_when_false(~row_has_nan, (gt - lt).astype(dtype))
     d_pairwise = 2.0 * jnp.sum(t_pred * row_sign_sum, axis=1)
     return primal, d_fe - 0.5 * inv_divisor * d_pairwise
 

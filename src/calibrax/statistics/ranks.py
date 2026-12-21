@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
 
@@ -421,10 +422,10 @@ def _midranks_kernel(
             if effective_included is None
             else jnp.any(effective_included & jnp.isnan(values))
         )
-        ranks = lax.cond(has_nan, lambda r: jnp.full_like(r, jnp.nan), lambda r: r, ranks)
+        ranks = nan_when_false(~has_nan, ranks)
     if effective_included is None:
         return ranks
-    return jnp.where(effective_included, ranks, jnp.nan)
+    return nan_when_false(effective_included, ranks)
 
 
 def midranks(

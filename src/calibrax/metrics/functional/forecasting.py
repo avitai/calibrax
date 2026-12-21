@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import SymbolicZero
 from jax.scipy.stats.norm import cdf as _norm_cdf
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
     _per_sample_pow2_divisor,
@@ -495,7 +496,6 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, s
         unbiased_mse = jnp.mean(squared_error - per_sample_variance / n_members)
         zero = jnp.zeros((), dtype=pred.dtype)
         one = jnp.ones((), dtype=pred.dtype)
-        nan = jnp.asarray(jnp.nan, dtype=pred.dtype)
         valid = unbiased_mse > zero
     else:
         raw_w = None if weights is None else jnp.asarray(weights)
@@ -509,7 +509,6 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, s
             w = sample_weights(mask, promoted_w, (pred.shape[0],), dtype=promoted_w.dtype)
         zero = jnp.zeros((), dtype=w.dtype)
         one = jnp.ones((), dtype=w.dtype)
-        nan = jnp.asarray(jnp.nan, dtype=w.dtype)
         w_sum = jnp.sum(w)
         safe_w_sum = jnp.where(w_sum > zero, w_sum, one)
         mean_var = jnp.sum(w * per_sample_variance) / safe_w_sum
@@ -517,7 +516,7 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, s
         valid = (w_sum > zero) & (unbiased_mse > zero)
     safe_denom = jnp.where(valid, unbiased_mse, one)
     safe_ratio = jnp.where(valid, jnp.maximum(mean_var, zero) / safe_denom, zero)
-    return jnp.where(valid, safe_root(safe_ratio), nan)
+    return nan_when_false(valid, safe_root(safe_ratio))
 
 
 def pit_histogram(  # noqa: DOC502  # raised by _prepare_arrays

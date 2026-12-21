@@ -39,10 +39,10 @@ from typing import Literal
 
 import jax
 import jax.numpy as jnp
-from flax import nnx
 from jax.scipy.special import ndtr, ndtri
 from jax.typing import ArrayLike
-from substrax.rng import key_from
+from substrax.rng import require_key
+from substrax.solver import nan_when_false
 
 
 DEFAULT_RESAMPLES = 1000
@@ -83,37 +83,46 @@ def check_confidence(confidence: float) -> None:
         raise ValueError(msg)
 
 
-def _percentile(ordered: jax.Array, q: float) -> jax.Array:
-    """The ``q`` quantile of sorted values by linear interpolation, as ``numpy.percentile``.
+# Minimum floating bit width for quantile index arithmetic and BCa ndtri.
+_MIN_WORK_FLOAT_BITS = 32
 
-    numpy's interpolation (``_lerp``) is exact when both neighbours are equal and monotone in
-    ``q``; ``jnp.quantile`` weights them as ``low * (1 - w) + high * w``, which gives a constant
-    sample's quantile one float32 ulp away from the constant.
+
+def _bootstrap_work_dtype(dtype: jnp.dtype) -> jnp.dtype:
+    """Resolve floating working dtype without implicit mixed int/float promotion.
+
+    Promotes sub-32-bit floating dtypes (``float16`` / ``bfloat16``) to ``float32``
+    so quantile index arithmetic (``q * (n - 1)``) and ``ndtri`` never overflow or
+    lose integer precision for large resample counts.
     """
-    position = q * (ordered.shape[0] - 1)
-    below = int(position // 1)
-    above = min(below + 1, ordered.shape[0] - 1)
-    fraction = position - below
-    low, high = ordered[below], ordered[above]
-    step = high - low
-    return low + step * fraction if fraction < _NEARER_LOWER else high - step * (1.0 - fraction)
+    if jnp.issubdtype(dtype, jnp.floating) and jnp.finfo(dtype).bits >= _MIN_WORK_FLOAT_BITS:
+        return jnp.dtype(dtype)
+    if dtype in (jnp.int64, jnp.uint64) and jax.config.jax_enable_x64:
+        return jnp.dtype(jnp.float64)
+    return jnp.dtype(jnp.float32)
 
 
-def _percentile_traced(ordered: jax.Array, q: jax.Array) -> jax.Array:
-    """JAX-traced linear quantile interpolation matching :func:`_percentile`'s ``_lerp`` rule."""
-    last = ordered.shape[0] - 1
-    safe_q = jnp.clip(q, jnp.asarray(0.0, dtype=q.dtype), jnp.asarray(1.0, dtype=q.dtype))
-    position = safe_q * jnp.asarray(float(last), dtype=q.dtype)
+def _percentile_traced(ordered: jax.Array, q: float | jax.Array) -> jax.Array:
+    """JAX-traced linear quantile interpolation matching NumPy's ``_lerp`` rule.
+
+    Casts ``ordered`` and ``q`` to a common floating working dtype so ``int32``
+    and ``float64`` statistics trace cleanly under ``jax.numpy_dtype_promotion("strict")``
+    while staying exact when both neighbours are equal.
+    """
+    work_dtype = _bootstrap_work_dtype(ordered.dtype)
+    ordered_w = ordered.astype(work_dtype)
+    q_w = jnp.asarray(q, dtype=work_dtype)
+    last = ordered_w.shape[0] - 1
+    safe_q = jnp.clip(q_w, jnp.asarray(0.0, dtype=work_dtype), jnp.asarray(1.0, dtype=work_dtype))
+    position = safe_q * jnp.asarray(float(last), dtype=work_dtype)
     below_f = jnp.floor(position)
     below = below_f.astype(jnp.int32)
-    above = jnp.minimum(below + 1, last)
+    above = jnp.minimum(below + jnp.int32(1), jnp.int32(last))
     fraction = position - below_f
-    low, high = ordered[below], ordered[above]
+    low, high = ordered_w[below], ordered_w[above]
     step = high - low
-    one = jnp.asarray(1.0, dtype=fraction.dtype)
-    return jnp.where(
-        fraction < _NEARER_LOWER, low + step * fraction, high - step * (one - fraction)
-    )
+    half = jnp.asarray(_NEARER_LOWER, dtype=work_dtype)
+    one = jnp.asarray(1.0, dtype=work_dtype)
+    return jnp.where(fraction < half, low + step * fraction, high - step * (one - fraction))
 
 
 def _bca_bounds(
@@ -127,11 +136,7 @@ def _bca_bounds(
     batch_size: int | None,
 ) -> tuple[jax.Array, jax.Array]:
     """Bias-corrected and accelerated (BCa) bounds (Efron 1987; SciPy ``_bca_interval``)."""
-    work_dtype = (
-        ordered.dtype
-        if jnp.issubdtype(ordered.dtype, jnp.floating)
-        else jnp.result_type(ordered.dtype, jnp.float32)
-    )
+    work_dtype = _bootstrap_work_dtype(ordered.dtype)
     ordered_f = ordered.astype(work_dtype)
     samples_f = samples.astype(work_dtype)
     val_f = value.astype(work_dtype)
@@ -181,10 +186,9 @@ def _bca_bounds(
     )
     alpha_1 = ndtr(z0_hat + num1 / jnp.where(denom1 > 0.0, denom1, one))
     alpha_2 = ndtr(z0_hat + num2 / jnp.where(denom2 > 0.0, denom2, one))
-    nan_val = jnp.asarray(jnp.nan, dtype=work_dtype)
     return (
-        jnp.where(valid, _percentile_traced(ordered_f, alpha_1), nan_val),
-        jnp.where(valid, _percentile_traced(ordered_f, alpha_2), nan_val),
+        nan_when_false(valid, _percentile_traced(ordered_f, alpha_1)),
+        nan_when_false(valid, _percentile_traced(ordered_f, alpha_2)),
     )
 
 
@@ -272,7 +276,7 @@ def _validate_bootstrap_args(
 def bootstrap_interval(  # noqa: DOC502  # validated in helper
     statistic: Callable[..., ArrayLike],
     *data: ArrayLike,
-    key: jax.Array | nnx.Rngs,
+    key: jax.Array,
     num_resamples: int = DEFAULT_RESAMPLES,
     confidence: float = 0.95,
     batch_size: int | None = None,
@@ -294,8 +298,7 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
         statistic: A function of the arrays in ``data`` returning a scalar; it must trace under
             ``jax.vmap``.
         *data: Arrays resampled together along their first axis.
-        key: The key the resampling indices are drawn from, or an ``nnx.Rngs`` whose ``sample``
-            or ``default`` stream supplies it. It is split into one key per resample.
+        key: Single JAX PRNG key split into one key per resample.
         num_resamples: Number of bootstrap resamples.
         confidence: Confidence level of the interval, in ``(0, 1)``.
         batch_size: Resamples evaluated together. ``None`` evaluates all of them in one
@@ -328,7 +331,7 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
             ``[1, length]``, or ``method="bca"`` is requested with ``block_length > 1`` or fewer
             than two observations.
     """
-    resample_key = key_from(key, streams=("sample", "default"), context="bootstrap_interval")
+    resample_key = require_key(key, name="key")
     arrays = _validate_bootstrap_args(
         data,
         num_resamples=num_resamples,
@@ -373,5 +376,6 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
         )
     else:
         tail = (1.0 - confidence) / 2.0
-        lower, upper = _percentile(ordered, tail), _percentile(ordered, 1.0 - tail)
+        lower = _percentile_traced(ordered, tail)
+        upper = _percentile_traced(ordered, 1.0 - tail)
     return BootstrapInterval(value=value, lower=lower, upper=upper, samples=samples)

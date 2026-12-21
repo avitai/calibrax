@@ -23,6 +23,7 @@ import jax.numpy as jnp
 from jax.scipy.stats.norm import cdf as _norm_cdf
 from jax.typing import ArrayLike
 from scipy import stats
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays
 
@@ -520,6 +521,4 @@ def interval_violation_rate(  # noqa: DOC502  # raised by _prepare_interval_arra
     valid = (~has_nan) & (~inverted) & (n_cens > 0.0)
     violated = censored & ((pred < lo) | (pred > hi))
     safe_n = jnp.where(valid, n_cens, jnp.asarray(1.0, dtype=dtype))
-    return jnp.where(
-        valid, jnp.sum(violated.astype(dtype)) / safe_n, jnp.asarray(jnp.nan, dtype=dtype)
-    )
+    return nan_when_false(valid, jnp.sum(violated.astype(dtype)) / safe_n)

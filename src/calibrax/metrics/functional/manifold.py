@@ -32,6 +32,7 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_asinh, safe_norm, safe_root
 from calibrax.metrics.functional._hyperboloid import hyperboloid_haversine_distance
@@ -307,7 +308,7 @@ def grassmann_distance(
     missing = abs(u.shape[1] - v.shape[1]) * (jnp.pi / 2) ** 2
     distance = safe_root(jnp.sum(angles**2) + missing)
     if rank_deficient == "nan":
-        return jnp.where(full_rank, distance, jnp.nan)
+        return nan_when_false(full_rank, distance)
     return jnp.where(full_rank, distance, _ye_lim_distance(u, v))
 
 
@@ -485,7 +486,6 @@ def ultrahyperbolic_distance(  # noqa: DOC502  # raised by _prepare_arrays and _
         safe_root(jnp.where(is_timelike, -difference, 1.0)),
         safe_root(jnp.where(is_timelike, -total, 1.0)),
     )
-    unjoined = (
-        jnp.pi + across if disconnected == "broken_geodesic" else jnp.full_like(across, jnp.nan)
-    )
-    return jnp.where(is_spacelike, spacelike, jnp.where(is_timelike, timelike, unjoined))
+    if disconnected == "broken_geodesic":
+        return jnp.where(is_spacelike, spacelike, jnp.where(is_timelike, timelike, jnp.pi + across))
+    return nan_when_false(is_spacelike | is_timelike, jnp.where(is_spacelike, spacelike, timelike))
