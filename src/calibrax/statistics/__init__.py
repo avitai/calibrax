@@ -3,6 +3,7 @@
 from calibrax.statistics.bootstrap import (
     bootstrap_interval,
     bootstrap_p_value,
+    bootstrap_p_value_from_interval,
     BootstrapInterval,
     DEFAULT_RESAMPLES,
 )
@@ -104,6 +105,7 @@ __all__ = [
     "benjamini_yekutieli_adjust",
     "bootstrap_interval",
     "bootstrap_p_value",
+    "bootstrap_p_value_from_interval",
     "calibration_e_process",
     "conformal_plus_ranks",
     "conformal_quantile_rank",
