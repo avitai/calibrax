@@ -9,6 +9,7 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `.github/workflows/security.yml`: run venv-free `audit-lock@c085aa3ba397` and single-pass `bandit -ll` via `uvx` on `ubuntu-slim` with `uv 0.13.4`.
 - `.github/workflows/build-verification.yml`, `.github/workflows/upstream-compat.yml`,
   `pyproject.toml`: constrain PR wheel verification to exported `uv.lock` constraints (`-c`),
   move unpinned fresh-PyPI and latest-JAX-stack checks to a weekly non-blocking
