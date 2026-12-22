@@ -7,6 +7,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated sibling dependency pin to `substrax>=0.1.53,<0.1.54`, retired the duplicate
+  order-2 `safe_root` eager-dispatch test now owned by `substrax`, and upgraded transitive
+  `sqlparse` to `0.6.1` (`CVE-2026-112307`).
+
 ## [0.1.38] - 2026-12-22
 
 ### Changed
