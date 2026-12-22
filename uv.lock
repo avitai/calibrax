@@ -794,9 +794,9 @@ requires-dist = [
     { name = "scikit-learn", marker = "extra == 'test'", specifier = ">=1.4" },
     { name = "scipy", specifier = ">=1.15" },
     { name = "scipy-stubs", marker = "extra == 'dev'", specifier = ">=1.17,<1.18" },
-    { name = "substrax", specifier = ">=0.1.51,<0.1.52" },
-    { name = "substrax", extras = ["modal"], marker = "extra == 'dev'", specifier = ">=0.1.51,<0.1.52" },
-    { name = "substrax", extras = ["notebooks", "testing"], marker = "extra == 'test'", specifier = ">=0.1.51,<0.1.52" },
+    { name = "substrax", specifier = ">=0.1.53,<0.1.54" },
+    { name = "substrax", extras = ["modal"], marker = "extra == 'dev'", specifier = ">=0.1.53,<0.1.54" },
+    { name = "substrax", extras = ["notebooks", "testing"], marker = "extra == 'test'", specifier = ">=0.1.53,<0.1.54" },
     { name = "sybil", marker = "extra == 'dev'", specifier = ">=10.2.0" },
     { name = "sybil", marker = "extra == 'test'", specifier = ">=10.2.0" },
     { name = "twine", marker = "extra == 'dev'", specifier = ">=4.0.2" },
@@ -5696,11 +5696,11 @@ wheels = [
 
 [[package]]
 name = "sqlparse"
-version = "0.6.0"
+version = "0.6.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/5f/d3/3f06a1006f2261d1342aefb3c71eed02f5d4ca5bdbecd86ebc12ad38306e/sqlparse-0.6.0.tar.gz", hash = "sha256:113c35c75365ab9cc9c7231d68c6428fb11c085fc8e9eb1ad659b7ddbf6cd2b9", size = 178477, upload-time = "2026-08-13T19:16:06.396Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7e/e0/361c764ea58cc1a75f7b4b424a74b08449db8bfa5e9199c7275999fdd1b9/sqlparse-0.6.1.tar.gz", hash = "sha256:ca722573f848ff2d30e40ea30f53a104b7dea7635ea9285891263eb2c58fb6e7", size = 182236, upload-time = "2026-11-01T18:06:45.951Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/50/f00935da0ec7cbf325f8dc4f772ae46fbc7b672dd62876e73f0a94adda57/sqlparse-0.6.0-py3-none-any.whl", hash = "sha256:b861c0288ce2fa56209a9a6412d2e066ac664b3873b89c26c9d8415e8e32996f", size = 50070, upload-time = "2026-08-13T19:16:04.062Z" },
+    { url = "https://files.pythonhosted.org/packages/df/ff/2fee788e82e75be8f210c65c5d103bf44c880e3769c884652a4cd911b8ba/sqlparse-0.6.1-py3-none-any.whl", hash = "sha256:3be5a72d04c873d690d7c6dedd33d6fae2ef82759881ceec02fc2efd0cba564f", size = 51200, upload-time = "2026-11-01T18:06:47.434Z" },
 ]
 
 [[package]]
@@ -5750,7 +5750,7 @@ wheels = [
 
 [[package]]
 name = "substrax"
-version = "0.1.51"
+version = "0.1.53"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "chex" },
@@ -5762,9 +5762,9 @@ dependencies = [
     { name = "orbax-checkpoint" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/46/ab/26372db14895b38c0d9c3e7d4f7be889e38d777c0fd1ac7cfa693717e989/substrax-0.1.51.tar.gz", hash = "sha256:9d68bec2114ae4c92142691d8c83348e600857a9ea7e7b8740cb485b776a1485", size = 317309, upload-time = "2026-12-22T09:48:21.654Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/d4/fef56b4dedda1979008dbee6ac21f20b9ddb6e4600a3143b0ac208459697/substrax-0.1.53.tar.gz", hash = "sha256:00a15166645df6822d4ca0e34d4c13b937e3fc24df80402254cd4271edd99a54", size = 324298, upload-time = "2026-12-22T21:11:13.324Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3d/2d/5f19e5bc5604892dc8aea6e9b80dc64c45103b77c67354084247de58da12/substrax-0.1.51-py3-none-any.whl", hash = "sha256:c8c680db6a5ad70c0969a08eda9cf7c9aa390535a312da6282bcb8a2f64978fe", size = 375748, upload-time = "2026-12-22T09:48:20.081Z" },
+    { url = "https://files.pythonhosted.org/packages/89/44/e16b9f4cbfa3ad380406fb405a92ba30b5c2a3fa0971116261cee9793d6d/substrax-0.1.53-py3-none-any.whl", hash = "sha256:82daf7a189fd62cf1f857e0120ec2c96667b2d4317c63bb8fd2d33ee52cd2b99", size = 383645, upload-time = "2026-12-22T21:11:11.614Z" },
 ]
 
 [package.optional-dependencies]
