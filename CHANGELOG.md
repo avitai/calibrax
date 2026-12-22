@@ -19,6 +19,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `pyproject.toml`: enabled `xfail_strict = true`, configured `JAX_NUM_CPU_DEVICES=8` by
+  default in `[tool.pytest_env]`, and removed stale `scipy.stats` `importorskip` guards.
 - `calibrax.metrics.functional.manifold`: `spd_affine_invariant_distance` and
   `spd_log_euclidean_distance` now compute in the inputs' working floating dtype instead
   of casting unconditionally to `float32`.

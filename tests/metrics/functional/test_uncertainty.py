@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hypothesis import given, settings, strategies as st
+from scipy import stats
 
 from calibrax.metrics.functional.uncertainty import (
     anees,
@@ -195,7 +196,6 @@ class TestCredibility:
         assert bool(jnp.isfinite(jax.jit(anees)(jnp.zeros((100, 2)), covariances, references)))
 
     def test_chi2_interval_matches_scipy(self) -> None:
-        stats = pytest.importorskip("scipy.stats")
         lower, upper = chi2_confidence_interval(3, percentile=0.99)
         assert float(lower) == pytest.approx(stats.chi2(df=3).ppf(0.005), rel=1e-6)
         assert float(upper) == pytest.approx(stats.chi2(df=3).ppf(0.995), rel=1e-6)
