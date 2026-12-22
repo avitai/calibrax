@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.39] - 2026-12-22
+
 ### Added
 
 - `calibrax.metrics.functional.divergence`: added vectorized `energy_distance` V-statistic
