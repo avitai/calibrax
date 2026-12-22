@@ -6,9 +6,9 @@ true distance metrics. This module covers f-divergences (KL, JS, Hellinger,
 chi-squared, Renyi, TV), optimal transport metrics (Wasserstein, Sinkhorn,
 sliced Wasserstein), kernel-based metrics (MMD), and Bregman divergences.
 
-Includes 15 functions: kl_divergence, js_divergence, wasserstein_1d, mmd,
-total_variation, reverse_kl_divergence, hellinger_distance,
-chi_squared_divergence, renyi_divergence, f_divergence,
+Includes 17 functions: kl_divergence, js_divergence, wasserstein_1d, energy_distance,
+kolmogorov_smirnov_distance, mmd, total_variation, reverse_kl_divergence,
+hellinger_distance, chi_squared_divergence, renyi_divergence, f_divergence,
 sinkhorn_divergence, unbalanced_sinkhorn_plan, unbalanced_sinkhorn_divergence,
 sliced_wasserstein, bregman_divergence.
 """
@@ -24,7 +24,7 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.sparse.linalg import cg as _cg
 from jax.typing import ArrayLike
-from substrax.math import pow2_divisor
+from substrax.math import pow2_divisor, working_float_dtype
 from substrax.rng import require_key
 from substrax.solver import (
     guard_unconverged_tangents,
@@ -41,6 +41,13 @@ from calibrax.metrics._utils import (
     safe_log,
     safe_root,
 )
+from calibrax.metrics.functional._basic_divergences import (
+    js_divergence,
+    kl_divergence,
+    reverse_kl_divergence,
+    wasserstein_1d,
+)
+from calibrax.metrics.functional._energy_distance import energy_distance
 from calibrax.metrics.functional._unbalanced_sinkhorn import (
     unbalanced_sinkhorn_divergence,
     unbalanced_sinkhorn_plan,
@@ -55,6 +62,7 @@ __all__ = [
     "SinkhornResult",
     "bregman_divergence",
     "chi_squared_divergence",
+    "energy_distance",
     "f_divergence",
     "hellinger_distance",
     "js_divergence",
@@ -79,92 +87,6 @@ __all__ = [
 
 # Renyi divergence is undefined at alpha = 1; treat values this close as 1.
 _ALPHA_ONE_TOLERANCE = 1e-10
-
-
-def kl_divergence(p: ArrayLike, q: ArrayLike) -> jax.Array:
-    """Kullback-Leibler divergence: ``sum(p * log(p / q))``.
-
-    Measures information lost when q is used to approximate p.
-    NOT symmetric: ``KL(p||q) != KL(q||p)``.
-
-    Note:
-        Direction: LOWER (0.0 = identical distributions).
-        Range: [0, inf).
-        Not symmetric, not a true metric.
-        Requires p and q to be probability vectors (sum to ~1).
-
-    Args:
-        p: True distribution (probability vector).
-        q: Approximate distribution (probability vector).
-
-    Returns:
-        KL divergence as a scalar value.
-
-    Examples:
-        >>> import jax.numpy as jnp
-        >>> p = jnp.array([0.5, 0.5])
-        >>> kl_divergence(p, p)
-        0.0
-    """
-    p_arr = jnp.asarray(p).ravel()
-    q_arr = jnp.asarray(q).ravel()
-    # Only sum where p > 0 (0 * log(0/q) = 0 by convention)
-    ratio = safe_divide(p_arr, q_arr)
-    terms = p_arr * safe_log(ratio)
-    # Zero out terms where p is essentially zero
-    terms = jnp.asarray(jnp.where(p_arr > _EPSILON, terms, 0.0))
-    return jnp.sum(terms)
-
-
-def reverse_kl_divergence(p: ArrayLike, q: ArrayLike) -> jax.Array:
-    """Reverse KL divergence: ``KL(q || p)``.
-
-    Mode-seeking variant, useful for variational inference.
-    Penalizes q for placing mass where p has none.
-
-    Note:
-        Direction: LOWER (0.0 = identical distributions).
-        Range: [0, inf).
-        Not symmetric. ``reverse_kl(p,q) = kl(q,p)``.
-
-    Args:
-        p: First distribution.
-        q: Second distribution.
-
-    Returns:
-        Reverse KL divergence as a scalar value.
-    """
-    return kl_divergence(q, p)
-
-
-def js_divergence(p: ArrayLike, q: ArrayLike) -> jax.Array:
-    """Jensen-Shannon divergence.
-
-    Symmetric, bounded version of KL divergence:
-    ``JS(p,q) = 0.5 * KL(p||m) + 0.5 * KL(q||m)`` where ``m = 0.5*(p+q)``.
-
-    Note:
-        Direction: LOWER (0.0 = identical distributions).
-        Range: [0, ln(2)] with natural log.
-        Symmetric. Square root of JS is a true metric.
-
-    Args:
-        p: First probability vector.
-        q: Second probability vector.
-
-    Returns:
-        JS divergence as a scalar value.
-
-    Examples:
-        >>> import jax.numpy as jnp
-        >>> p = jnp.array([0.5, 0.5])
-        >>> js_divergence(p, p)
-        0.0
-    """
-    p_arr = jnp.asarray(p).ravel()
-    q_arr = jnp.asarray(q).ravel()
-    m = 0.5 * (p_arr + q_arr)
-    return 0.5 * kl_divergence(p_arr, m) + 0.5 * kl_divergence(q_arr, m)
 
 
 def total_variation(p: ArrayLike, q: ArrayLike) -> jax.Array:
@@ -298,29 +220,6 @@ def f_divergence(
     q_arr = jnp.asarray(q).ravel()
     ratio = safe_divide(p_arr, q_arr)
     return jnp.sum(q_arr * generator(ratio))
-
-
-def wasserstein_1d(p: ArrayLike, q: ArrayLike) -> jax.Array:
-    """1D Wasserstein-1 (Earth Mover's) distance between samples.
-
-    For 1D data: sort both, take mean absolute difference.
-    Operates on sample arrays, not probability vectors.
-
-    Note:
-        Direction: LOWER (0.0 = identical distributions).
-        Range: [0, inf).
-        True metric. Symmetric.
-
-    Args:
-        p: First sample array.
-        q: Second sample array.
-
-    Returns:
-        Wasserstein-1 distance as a scalar value.
-    """
-    p_sorted = jnp.sort(jnp.asarray(p).ravel())
-    q_sorted = jnp.sort(jnp.asarray(q).ravel())
-    return jnp.mean(jnp.abs(p_sorted - q_sorted))
 
 
 # The unbiased estimator averages over pairs of distinct samples.
@@ -1421,7 +1320,7 @@ def _cast_sinkhorn_tensors(
         dtype_inputs.append(raw_b)
     if raw_reg is not None and jnp.issubdtype(raw_reg.dtype, jnp.floating):
         dtype_inputs.append(raw_reg)
-    dtype = jnp.result_type(*dtype_inputs, 0.0)
+    dtype = working_float_dtype(*dtype_inputs)
     cost_arr = raw_cost if raw_cost.dtype == dtype else raw_cost.astype(dtype)
     base_eps = (
         jnp.asarray(_DEFAULT_RELATIVE_REGULARIZATION, dtype=dtype)
@@ -1674,7 +1573,7 @@ def sinkhorn_divergence(  # noqa: DOC503  # TypeError raised via validate_scalar
     dtype_inputs: list[jax.Array] = [raw_x, raw_y]
     if jnp.issubdtype(raw_reg.dtype, jnp.floating):
         dtype_inputs.append(raw_reg)
-    dtype = jnp.result_type(*dtype_inputs, 0.0)
+    dtype = working_float_dtype(*dtype_inputs)
     x_arr = raw_x if raw_x.dtype == dtype else raw_x.astype(dtype)
     y_arr = raw_y if raw_y.dtype == dtype else raw_y.astype(dtype)
     if x_arr.ndim == 1:

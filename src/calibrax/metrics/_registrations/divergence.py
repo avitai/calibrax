@@ -14,6 +14,7 @@ from calibrax.metrics._types import (
 from calibrax.metrics.functional.divergence import (
     bregman_divergence,
     chi_squared_divergence,
+    energy_distance,
     f_divergence,
     hellinger_distance,
     js_divergence,
@@ -32,7 +33,7 @@ from calibrax.metrics.functional.divergence import (
 
 
 def register() -> None:
-    """Register 13 divergence metrics at import time."""
+    """Register 17 divergence metrics at import time."""
     registry = MetricRegistry()
     # (name, fn, description, is_true_metric, is_symmetric, is_differentiable, signature)
     builtins: list[tuple[str, MetricFn, str, bool, bool, bool, MetricSignature]] = [
@@ -58,7 +59,7 @@ def register() -> None:
             "js_divergence",
             js_divergence,
             "Jensen-Shannon divergence",
-            True,
+            False,
             True,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
@@ -111,8 +112,17 @@ def register() -> None:
         (
             "wasserstein_1d",
             wasserstein_1d,
-            "1D Wasserstein-1 distance",
+            "1D Wasserstein-p distance",
             True,
+            True,
+            True,
+            MetricSignature.SAMPLES,
+        ),
+        (
+            "energy_distance",
+            energy_distance,
+            "Generalized energy distance between sample distributions",
+            False,
             True,
             True,
             MetricSignature.SAMPLES,

@@ -58,6 +58,11 @@ from calibrax.metrics._utils import (
     sanitize_sample_inputs,
 )
 from calibrax.metrics.functional._crps import per_sample_crps
+from calibrax.metrics.functional._pairwise import (
+    safe_abs_power as _safe_abs_power,
+    safe_abs_power_deriv as _safe_abs_power_deriv,
+    tiled_pairwise_norm_power_mean as _tiled_pairwise_norm_power_mean,
+)
 
 
 def fair_crps(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, sanitize_sample_inputs, reduce_values
@@ -288,47 +293,6 @@ def threshold_weighted_crps(  # noqa: DOC502, PLR0913  # raised by helpers; keyw
     )
 
 
-def _tiled_energy_pairwise_mean(pred_s: jax.Array, *, member_chunk_size: int) -> jax.Array:
-    """Compute ``mean_{i,j} ||X_i - X_j||`` in ``O(N * chunk * M * D)`` memory via ``lax.scan``."""
-    n_samples, n_members, n_outputs = pred_s.shape
-    dtype = pred_s.dtype
-    chunk = min(member_chunk_size, n_members)
-    n_chunks = math.ceil(n_members / chunk)
-    padded_m = n_chunks * chunk
-    pad = padded_m - n_members
-    if pad > 0:
-        pred_pad = jnp.concatenate(
-            [pred_s, jnp.zeros((n_samples, pad, n_outputs), dtype=dtype)], axis=1
-        )
-        valid_mask = jnp.concatenate(
-            [jnp.ones((n_members,), dtype=dtype), jnp.zeros((pad,), dtype=dtype)], axis=0
-        )
-    else:
-        pred_pad = pred_s
-        valid_mask = jnp.ones((n_members,), dtype=dtype)
-
-    blocks = pred_pad.reshape(n_samples, n_chunks, chunk, n_outputs)
-    blocks_first = jnp.swapaxes(blocks, 0, 1)  # (n_chunks, N, chunk, D)
-    mask_blocks = valid_mask.reshape(n_chunks, chunk)
-
-    @jax.checkpoint
-    def _accum_block(
-        total: jax.Array, block_and_mask: tuple[jax.Array, jax.Array]
-    ) -> tuple[jax.Array, None]:
-        blk, blk_mask = block_and_mask
-        dists = safe_norm(blk[:, :, None, :] - pred_s[:, None, :, :], axis=-1)
-        block_sum = jnp.sum(dists * blk_mask[None, :, None], axis=(1, 2))
-        return total + block_sum, None
-
-    total_sum, _ = jax.lax.scan(
-        _accum_block,
-        jnp.zeros((n_samples,), dtype=dtype),
-        (blocks_first, mask_blocks),
-    )
-    m_f = jnp.asarray(float(n_members), dtype=dtype)
-    return total_sum / (m_f * m_f)
-
-
 def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_arrays, sanitize_sample_inputs, reduce_values
     predictions: ArrayLike,
     targets: ArrayLike,
@@ -383,13 +347,9 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
     pred_s = pred / divisor[:, None, None]
     target_s = target / divisor[:, None]
     forecast_error = jnp.mean(safe_norm(pred_s - target_s[:, None, :], axis=-1), axis=1)
-    if member_chunk_size is None:
-        # Each member's distance to itself is 0, so a bare norm made the gradient NaN everywhere.
-        pairwise_mean = jnp.mean(
-            safe_norm(pred_s[:, :, None, :] - pred_s[:, None, :, :], axis=-1), axis=(1, 2)
-        )
-    else:
-        pairwise_mean = _tiled_energy_pairwise_mean(pred_s, member_chunk_size=member_chunk_size)
+    pairwise_mean = _tiled_pairwise_norm_power_mean(
+        pred_s, pred_s, beta=1.0, chunk_size=member_chunk_size
+    )
     half = jnp.asarray(0.5, dtype=pred.dtype)
     return reduce_values(
         divisor * (forecast_error - half * pairwise_mean),
@@ -397,60 +357,6 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
         weights=weights,
         reduction=reduction,
     )
-
-
-@functools.partial(jax.custom_jvp, nondiff_argnums=(1,))
-def _safe_abs_power(diff: jax.Array, order: float) -> jax.Array:
-    """Compute ``|diff|**order`` with finite zero at ``diff == 0`` and near-tie-safe JVP."""
-    abs_diff = jnp.abs(diff)
-    if order == 0.5:  # noqa: PLR2004  # standard Scheuerer-Hamill square-root variogram order
-        return safe_root(abs_diff)
-    if order == 1.0:
-        return abs_diff
-    if order > 1.0:
-        return abs_diff**order
-    # Guard only exact zero (NaN == 0.0 is False, preserving NaN propagation).
-    is_zero = diff == 0.0
-    safe_x = jnp.where(is_zero, jnp.ones_like(abs_diff), abs_diff)
-    return jnp.where(is_zero, jnp.zeros_like(abs_diff), safe_x**order)
-
-
-@_safe_abs_power.defjvp
-def _safe_abs_power_jvp(
-    order: float,
-    primals: tuple[jax.Array],
-    tangents: tuple[jax.Array],
-) -> tuple[jax.Array, jax.Array]:
-    """Propagate exact primal with near-tie-guarded derivative :func:`_safe_abs_power_deriv`."""
-    (diff,) = primals
-    (t_diff,) = tangents
-    return _safe_abs_power(diff, order), _safe_abs_power_deriv(diff, order) * t_diff
-
-
-def _safe_abs_power_deriv(diff: jax.Array, order: float) -> jax.Array:
-    """Compute ``d(|diff|**order)/d(diff)`` with near-tie Hessian floor and ``NaN`` propagation.
-
-    For ``0 < order < 2`` (``order != 1``) on inputs already power-of-two rescaled to
-    ``O(1)``, floors ``|diff|`` strictly in the derivative with ``hypot(|diff|, eps)``
-    so exact ties and near-tied components never overflow first derivatives or Hessians
-    while leaving the primal variogram score completely unbiased and affecting derivatives
-    away from ties by less than ``eps^2``.
-    """
-    dtype = diff.dtype
-    zero = jnp.zeros((), dtype=dtype)
-    one = jnp.ones((), dtype=dtype)
-    is_zero = diff == zero
-    if order == 1.0:
-        return jnp.where(is_zero, zero, jnp.sign(diff))
-    abs_diff = jnp.abs(diff)
-    if order < 2.0:  # noqa: PLR2004  # second derivative |x|^(p-2) is singular for p < 2
-        eps_floor = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
-        safe_abs = jnp.where(is_zero, one, jnp.hypot(abs_diff, eps_floor))
-    else:
-        safe_abs = jnp.where(is_zero, one, abs_diff)
-    order_f = jnp.asarray(order, dtype=dtype)
-    deriv = order_f * jnp.sign(diff) * (safe_abs ** (order - 1.0))
-    return jnp.where(is_zero, zero, deriv)
 
 
 def _scale_by_pow2_power(values: jax.Array, divisor: jax.Array, exponent: float) -> jax.Array:

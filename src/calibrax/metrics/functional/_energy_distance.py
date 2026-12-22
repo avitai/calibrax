@@ -1,0 +1,148 @@
+"""Vectorized generalized energy distance (Szekely & Rizzo 2013) for JAX arrays."""
+
+from __future__ import annotations
+
+import math
+
+import jax
+import jax.numpy as jnp
+from jax.typing import ArrayLike
+from substrax.math import pow2_divisor, working_float_dtype
+
+from calibrax.metrics._utils import reduce_values
+from calibrax.metrics.functional._pairwise import tiled_pairwise_norm_power_mean
+
+
+_BATCHED_SAMPLES_NDIM = 3
+_VALID_REDUCTIONS = frozenset({"none", "mean", "sum", "batch_sum"})
+
+
+def _energy_distance_pair(
+    x: jax.Array,
+    y: jax.Array,
+    *,
+    beta: float,
+    chunk_size: int | None,
+) -> jax.Array:
+    """Scale-safe generalized energy distance V-statistic for a single 2D pair ``(n, d)``."""
+    dtype = x.dtype
+    max_mag = jnp.maximum(jnp.max(jnp.abs(x)), jnp.max(jnp.abs(y)))
+    scale = pow2_divisor(max_mag)
+    x_s = x / scale
+    y_s = y / scale
+    d_xy = tiled_pairwise_norm_power_mean(x_s, y_s, beta=beta, chunk_size=chunk_size)
+    d_xx = tiled_pairwise_norm_power_mean(x_s, x_s, beta=beta, chunk_size=chunk_size)
+    d_yy = tiled_pairwise_norm_power_mean(y_s, y_s, beta=beta, chunk_size=chunk_size)
+    energy_scaled = (d_xy - d_xx) + (d_xy - d_yy)
+    if beta == 1.0:
+        return energy_scaled * scale
+    if beta == 2.0:  # noqa: PLR2004
+        return energy_scaled * (scale * scale)
+    return energy_scaled * jnp.power(scale, jnp.asarray(beta, dtype=dtype))
+
+
+def _validate_energy_distance_args(
+    *,
+    beta: float,
+    chunk_size: int | None,
+    reduction: str,
+) -> None:
+    """Validate scalar hyperparameters of :func:`energy_distance`."""
+    if isinstance(beta, bool) or not (math.isfinite(beta) and 0.0 < beta <= 2.0):  # noqa: PLR2004
+        msg = f"energy_distance requires finite beta in (0, 2], got {beta!r}"
+        raise ValueError(msg)
+    if chunk_size is not None and (
+        isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1
+    ):
+        msg = f"chunk_size must be a positive integer or None, got {chunk_size!r}"
+        raise ValueError(msg)
+    if reduction not in _VALID_REDUCTIONS:
+        msg = f"Unknown reduction {reduction!r}; expected one of {sorted(_VALID_REDUCTIONS)}"
+        raise ValueError(msg)
+
+
+def energy_distance(
+    x: ArrayLike,
+    y: ArrayLike,
+    *,
+    beta: float = 1.0,
+    chunk_size: int | None = None,
+    reduction: str = "mean",
+    weights: ArrayLike | None = None,
+) -> jax.Array:
+    """Generalized energy distance V-statistic between empirical samples (Szekely & Rizzo 2013).
+
+    Computes the empirical V-statistic
+    ``E_beta(X, Y) = 2 * mean_{i,j} ||x_i - y_j||_2^beta - mean_{i,i'} ||x_i - x_{i'}||_2^beta
+    - mean_{j,j'} ||y_j - y_{j'}||_2^beta`` for ``0 < beta <= 2``. Note that
+    ``scipy.stats.energy_distance`` returns ``sqrt(E_1)`` (the metric square root), whereas
+    this function returns ``E_beta`` directly.
+
+    Peak memory is ``O(n * m * d)`` when ``chunk_size=None``; pass a positive
+    ``chunk_size`` to tile pairwise reductions with ``jax.lax.scan`` and ``@jax.checkpoint``
+    in ``O(chunk_size * max(n, m) * d)`` memory. Accepts 1D ``(n,)``, 2D ``(n, d)``, or
+    batched 3D ``(batch, n, d)`` sample arrays.
+
+    Note:
+        Direction: LOWER (0.0 = identical distributions).
+        Range: ``[0, inf)``.
+        Symmetric. Squared metric (``sqrt(E_beta)`` satisfies the triangle inequality for
+        ``0 < beta < 2``; reduces to ``2 * ||E[X] - E[Y]||_2^2`` at ``beta = 2``).
+
+    Args:
+        x: First sample array of shape ``(n,)``, ``(n, d)``, or ``(batch, n, d)``.
+        y: Second sample array with matching rank and feature dimension (and matching batch
+            size when 3D).
+        beta: Power exponent in ``(0, 2]`` (default ``1.0``).
+        chunk_size: Optional positive block size for tiled pairwise reduction. ``None``
+            computes the full pairwise tensor.
+        reduction: Reduction over the batch axis for 3D inputs (``"none"``, ``"mean"``,
+            ``"sum"``, ``"batch_sum"``). Validated on all input ranks.
+        weights: Optional per-batch weights for 3D inputs; rejected on 1D/2D inputs.
+
+    Returns:
+        Scalar energy distance V-statistic (or per-batch vector when 3D with
+        ``reduction="none"``).
+
+    Raises:
+        ValueError: If ``beta`` is outside ``(0, 2]``, ``chunk_size`` is not a positive
+            integer, ``reduction`` is invalid, ``weights`` is passed for 1D/2D inputs,
+            input ranks exceed 3 or differ, feature or batch dimensions mismatch, or
+            either sample set is empty.
+    """
+    _validate_energy_distance_args(beta=beta, chunk_size=chunk_size, reduction=reduction)
+    x_raw = jnp.asarray(x)
+    y_raw = jnp.asarray(y)
+    dtype = working_float_dtype(x_raw, y_raw)
+    x_arr = x_raw.astype(dtype)
+    y_arr = y_raw.astype(dtype)
+    if x_arr.ndim != y_arr.ndim or x_arr.ndim not in {1, 2, _BATCHED_SAMPLES_NDIM}:
+        msg = (
+            "energy_distance requires matching 1D, 2D, or 3D arrays; "
+            f"got {x_arr.shape} and {y_arr.shape}"
+        )
+        raise ValueError(msg)
+    if x_arr.ndim < _BATCHED_SAMPLES_NDIM and weights is not None:
+        msg = "weights is only supported for batched 3D inputs in energy_distance"
+        raise ValueError(msg)
+    if x_arr.ndim == 1:
+        x_arr = x_arr[:, None]
+        y_arr = y_arr[:, None]
+    if x_arr.shape[-1] != y_arr.shape[-1]:
+        msg = f"Feature dimension mismatch: {x_arr.shape[-1]} vs {y_arr.shape[-1]}"
+        raise ValueError(msg)
+    if x_arr.shape[-2] == 0 or y_arr.shape[-2] == 0:
+        msg = "energy_distance requires at least one sample in x and y"
+        raise ValueError(msg)
+    if x_arr.ndim == _BATCHED_SAMPLES_NDIM:
+        if x_arr.shape[0] != y_arr.shape[0]:
+            msg = f"Batch size mismatch: {x_arr.shape[0]} vs {y_arr.shape[0]}"
+            raise ValueError(msg)
+        batch_vals = jax.vmap(
+            lambda a, b: _energy_distance_pair(a, b, beta=beta, chunk_size=chunk_size)
+        )(x_arr, y_arr)
+        return reduce_values(batch_vals, weights=weights, reduction=reduction)
+    return _energy_distance_pair(x_arr, y_arr, beta=beta, chunk_size=chunk_size)
+
+
+__all__ = ["energy_distance"]

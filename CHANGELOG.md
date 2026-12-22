@@ -7,8 +7,25 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.metrics.functional.divergence`: added vectorized `energy_distance` V-statistic
+  (`1D`/`2D`/`3D`, `0 < beta <= 2`, optional tiled `chunk_size` sharing `_pairwise.py` with
+  `energy_score`, radix-2 rescaling, and registered Tier 0 entry bringing the registry to
+  177 metrics across 22 domains); expanded `kl_divergence`, `reverse_kl_divergence`,
+  `js_divergence`, and `wasserstein_1d` with `axis`, `reduction`, `weights`,
+  `log_p`/`log_q`/`eps`, and `order >= 1.0` with exact unequal-size quantile integration
+  and zero-at-tie gradients across all orders.
+
 ### Changed
 
+- `calibrax.metrics.functional.divergence`: delegated default KL/JS elementwise terms to
+  `jax.scipy.special.rel_entr` — `q = 0` with `p > 0` now returns `+inf` (instead of a
+  finite/negative value), terms with `p <= 1e-8` are no longer dropped, negative
+  probabilities return `+inf` consistently across probability and log-input paths, and
+  `eps`-clipped probabilities are renormalized along the distribution axis so KL stays in
+  `[0, inf)`. Corrected `MetricProperties.is_true_metric` to `False` for `js_divergence`
+  and `energy_distance` (their square roots satisfy the triangle inequality).
 - `calibrax.metrics` and `calibrax.statistics`: negative numeric mask entries now evaluate
   to `False` via `substrax.math.as_bool_mask`. Under `jax.enable_x64(True)`, `roc_auc`,
   `average_precision`, `sinkhorn_plan`, `sinkhorn_divergence`, and
