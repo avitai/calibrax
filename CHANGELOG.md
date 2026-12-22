@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-22
+
 ### Changed
 
 - Updated sibling dependency pin to `substrax>=0.1.51,<0.1.52` and delegated
