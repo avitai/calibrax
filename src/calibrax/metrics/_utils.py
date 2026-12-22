@@ -382,7 +382,7 @@ def sample_weights(
     if mask is None:
         return combined
     return jnp.where(
-        jnp.broadcast_to(jnp.asarray(mask), shape),
+        jnp.broadcast_to(as_bool_mask(mask), shape),
         combined,
         jnp.zeros((), dtype=combined.dtype),
     )
@@ -402,7 +402,11 @@ def weighted_mean(values: ArrayLike, weights: ArrayLike) -> jax.Array:
         The weighted mean as a scalar array.
     """
     w = jnp.asarray(weights)
-    return jnp.sum(w * jnp.asarray(values)) / (jnp.sum(w) + _EPSILON)
+    vals = jnp.asarray(values)
+    out_dtype = working_float_dtype(vals.dtype, w.dtype)
+    w_f = w if w.dtype == out_dtype else w.astype(out_dtype)
+    vals_f = vals if vals.dtype == out_dtype else vals.astype(out_dtype)
+    return jnp.sum(w_f * vals_f) / (jnp.sum(w_f) + _EPSILON)
 
 
 def nan_when_empty(value: jax.Array, weights: jax.Array) -> jax.Array:
@@ -488,18 +492,19 @@ def coefficient_of_determination(
     Returns:
         The coefficient of determination as a scalar array.
     """
-    p = predictions
-    t = targets
+    dtype = working_float_dtype(predictions.dtype, targets.dtype)
+    p = predictions if predictions.dtype == dtype else predictions.astype(dtype)
+    t = targets if targets.dtype == dtype else targets.astype(dtype)
     if mask is None and weights is None:
-        return 1.0 - jnp.sum((p - t) ** 2) / (jnp.sum((t - jnp.mean(t)) ** 2) + _EPSILON)
-    w = sample_weights(mask, weights, t.shape)
+        return 1.0 - jnp.sum(jnp.square(p - t)) / (jnp.sum(jnp.square(t - jnp.mean(t))) + _EPSILON)
+    w = sample_weights(mask, weights, t.shape, dtype=dtype)
     # Before any arithmetic, so an excluded NaN reaches neither the sums nor the gradient.
-    keep = None if mask is None else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), t.shape)
+    keep = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), t.shape)
     given = None if weights is None else w
     p = substitute_excluded(p, keep, given)
     t = substitute_excluded(t, keep, given)
-    ss_res = jnp.sum(w * (p - t) ** 2)
-    ss_tot = jnp.sum(w * (t - weighted_mean(t, w)) ** 2)
+    ss_res = jnp.sum(w * jnp.square(p - t))
+    ss_tot = jnp.sum(w * jnp.square(t - weighted_mean(t, w)))
     # An empty selection has no sample to describe. Unguarded both sums are zero and the
     # ratio is 0/_EPSILON, a perfect fit from no observations.
     return nan_when_empty(1.0 - ss_res / (ss_tot + _EPSILON), w)
@@ -853,7 +858,7 @@ def reduce_values(
         else jnp.broadcast_to(jnp.asarray(weights), values.shape)
     )
     if mask is not None:
-        scale = jnp.where(jnp.asarray(mask), scale, jnp.zeros_like(scale))
+        scale = jnp.where(as_bool_mask(mask), scale, jnp.zeros_like(scale))
     # No guard here: by the time a loss reaches this point its `values` are already
     # derived from the inputs, so neutralising them would repair the result and leave the
     # gradient NaN -- measured, `0 * dvalues/dp` is NaN when the derivative itself is. Each

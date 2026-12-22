@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 from jax.typing import ArrayLike, DTypeLike
-from substrax.math import pow2_divisor, safe_root
+from substrax.math import as_bool_mask, pow2_divisor, safe_root, working_float_dtype
 from substrax.solver import nan_when_false
 
 
@@ -80,8 +80,7 @@ def _resolve_state_dtype(dtype: DTypeLike | None, *arrays: jax.Array) -> jnp.dty
             msg = f"accumulator dtype must be floating, got {resolved}"
             raise TypeError(msg)
         return resolved
-    with jax.numpy_dtype_promotion("standard"):
-        return jnp.promote_types(jnp.result_type(*arrays, jnp.float32), jnp.float32)
+    return working_float_dtype(*arrays)
 
 
 def _zero_moments_state(shape: tuple[int, ...], dtype: jnp.dtype) -> MomentsState:
@@ -131,7 +130,7 @@ def _normalize_batch_weights(
         else:
             w = jnp.broadcast_to(raw_w, data_shape)
     if mask is not None:
-        raw_m = jnp.asarray(mask, dtype=jnp.bool_)
+        raw_m = as_bool_mask(mask)
         if raw_m.ndim == 1 and raw_m.shape[0] == data_shape[axis]:
             expand = tuple(data_shape[i] if i == axis else 1 for i in range(len(data_shape)))
             keep = jnp.broadcast_to(raw_m.reshape(expand), data_shape)

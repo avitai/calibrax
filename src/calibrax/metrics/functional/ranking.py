@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.math import working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
@@ -63,9 +64,10 @@ def _tied_ranking(scores: ArrayLike, relevance: ArrayLike) -> _TiedRanking:
         The ranking with each item's group size, offset, relevance total and the relevance above it.
     """
     s_arr = jnp.asarray(scores).ravel()
+    s_sort = s_arr.astype(jnp.int8) if s_arr.dtype == jnp.bool_ else s_arr
     r_arr = jnp.asarray(relevance).ravel()
-    out_dtype = jnp.result_type(s_arr.dtype, r_arr.dtype, jnp.float32)
-    keys, ranked = lax.sort_key_val(-s_arr, r_arr)
+    out_dtype = working_float_dtype(s_arr.dtype, r_arr.dtype)
+    keys, ranked = lax.sort_key_val(-s_sort, r_arr)
     ranked = ranked.astype(out_dtype)
     size = keys.size
     position = jnp.arange(size)
@@ -103,25 +105,35 @@ def _irrelevant_given_earlier(ranking: _TiedRanking) -> jax.Array:
 
 def _discounted_gain(ranking: _TiedRanking, gains: jax.Array, cut: int) -> jax.Array:
     """DCG of the first ``cut`` slots, each slot holding its group's mean gain."""
+    dtype = ranking.relevance.dtype
     size = ranking.relevance.size
     group = jnp.cumsum(ranking.offset == 0) - 1
     mean_gain = jax.ops.segment_sum(gains, group, num_segments=size)[group] / ranking.size
-    discounts = jnp.log2(ranking.position.astype(jnp.float32) + 2.0)
-    return jnp.sum(jnp.where(ranking.position < cut, mean_gain / discounts, 0.0))
+    two = jnp.asarray(2.0, dtype=dtype)
+    zero = jnp.zeros((), dtype=dtype)
+    discounts = jnp.log2(ranking.position.astype(dtype) + two)
+    return jnp.sum(jnp.where(ranking.position < cut, mean_gain / discounts, zero))
 
 
-def _ideal_gain(relevance: ArrayLike, cut: int) -> jax.Array:
+def _ideal_gain(relevance: ArrayLike, cut: int, *, dtype: jax.typing.DTypeLike) -> jax.Array:
     """DCG of the ideal ranking's first ``cut`` slots; ties in the relevance do not move it."""
-    ideal = jnp.sort(jnp.asarray(relevance).ravel().astype(jnp.float32))[::-1][:cut]
-    discounts = jnp.log2(jnp.arange(ideal.size, dtype=jnp.float32) + 2.0)
-    return jnp.sum((2.0**ideal - 1.0) / discounts)
+    two = jnp.asarray(2.0, dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    ideal = jnp.sort(jnp.asarray(relevance).ravel().astype(dtype))[::-1][:cut]
+    discounts = jnp.log2(jnp.arange(ideal.size, dtype=dtype) + two)
+    return jnp.sum((two**ideal - one) / discounts)
 
 
 def _normalized_gain(scores: ArrayLike, relevance: ArrayLike, cut: int) -> jax.Array:
     ranking = _tied_ranking(scores, relevance)
-    dcg = _discounted_gain(ranking, 2.0**ranking.relevance - 1.0, cut)
-    idcg = _ideal_gain(relevance, cut)
-    return jnp.where(idcg > _EPSILON, dcg / jnp.maximum(idcg, _EPSILON), 0.0)
+    dtype = ranking.relevance.dtype
+    two = jnp.asarray(2.0, dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    zero = jnp.zeros((), dtype=dtype)
+    eps = jnp.asarray(_EPSILON, dtype=dtype)
+    dcg = _discounted_gain(ranking, two**ranking.relevance - one, cut)
+    idcg = _ideal_gain(relevance, cut, dtype=dtype)
+    return jnp.where(idcg > eps, dcg / jnp.maximum(idcg, eps), zero)
 
 
 def ndcg(scores: ArrayLike, relevance: ArrayLike) -> jax.Array:
@@ -376,7 +388,7 @@ def bedroc(
     r = jnp.asarray(relevance).ravel()
     if s.size != r.size:
         raise ValueError(f"Shape mismatch: scores has {s.size} elements, relevance has {r.size}")
-    out_dtype = jnp.result_type(s.dtype, r.dtype, alpha_raw, jnp.float32)
+    out_dtype = working_float_dtype(s.dtype, r.dtype, alpha_raw)
     if s.size == 0:
         return jnp.array(jnp.nan, dtype=out_dtype)
 
@@ -449,9 +461,8 @@ def enrichment_factor(  # noqa: DOC503
     r = jnp.asarray(relevance).ravel()
     if s.size != r.size:
         raise ValueError(f"Shape mismatch: scores has {s.size} elements, relevance has {r.size}")
-    out_dtype = jnp.result_type(
-        *(x.dtype for x in (s, r) if jnp.issubdtype(x.dtype, jnp.floating)),
-        jnp.float32,
+    out_dtype = working_float_dtype(
+        *(x.dtype for x in (s, r) if jnp.issubdtype(x.dtype, jnp.floating))
     )
     if s.size == 0:
         return jnp.array(jnp.nan, dtype=out_dtype)
@@ -513,7 +524,7 @@ def sequential_discovery_nauc(
         ValueError: If ``budget`` is provided and is not positive.
     """
     hits_raw = jnp.asarray(cumulative_hits)
-    out_dtype = jnp.result_type(hits_raw.dtype, jnp.float32)
+    out_dtype = working_float_dtype(hits_raw.dtype)
     hits = hits_raw.astype(out_dtype).ravel()
     if budget is not None:
         if budget <= 0:
@@ -556,7 +567,7 @@ def sequential_shortfall(
     """
     hits_raw = jnp.asarray(cumulative_hits)
     oracle_raw = jnp.asarray(oracle_cumulative_hits)
-    out_dtype = jnp.result_type(hits_raw.dtype, oracle_raw.dtype, jnp.float32)
+    out_dtype = working_float_dtype(hits_raw.dtype, oracle_raw.dtype)
     hits = hits_raw.astype(out_dtype).ravel()
     oracle = oracle_raw.astype(out_dtype).ravel()
     if hits.size != oracle.size:

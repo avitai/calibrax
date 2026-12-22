@@ -25,6 +25,7 @@ from typing import Final
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.math import as_bool_mask
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
@@ -394,8 +395,12 @@ def r_squared_adjusted(  # noqa: DOC502  # raised by _prepare_arrays
     # `size` rather than `shape[0]`, since the sample is every element.
     # A Python int when there is no mask, so the usual path costs no reduction; a traced
     # count when there is one, which keeps the function traceable either way.
-    n = t_arr.size if mask is None else jnp.sum(jnp.broadcast_to(jnp.asarray(mask), t_arr.shape))
     r2 = coefficient_of_determination(p_arr, t_arr, mask=mask, weights=weights)
+    n: int | jax.Array = (
+        t_arr.size
+        if mask is None
+        else jnp.sum(_broadcast_bool_mask(mask, t_arr.shape)).astype(r2.dtype)
+    )
     # Residual degrees of freedom. At or below zero the correction stops being a penalty
     # and inverts: a mask leaving `n <= num_predictors + 1` would return values above the
     # documented maximum of 1 (+19.66 at n=2, p=2) and, where the denominator is exactly
@@ -1070,7 +1075,7 @@ def _broadcast_bool_mask(mask: ArrayLike | None, shape: tuple[int, ...]) -> jax.
     """Broadcast an optional boolean mask to ``shape`` (all-``True`` when ``None``)."""
     if mask is None:
         return jnp.ones(shape, dtype=bool)
-    return jnp.broadcast_to(jnp.asarray(mask, dtype=bool), shape)
+    return jnp.broadcast_to(as_bool_mask(mask), shape)
 
 
 def _masked_rae(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:

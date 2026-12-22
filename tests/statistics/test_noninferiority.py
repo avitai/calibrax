@@ -163,3 +163,73 @@ def test_holm_bonferroni_adjust_exact_jit_vmap_and_validation() -> None:
     assert bool(
         jnp.all(jnp.isnan(holm_bonferroni_adjust(jnp.array([0.1, 1.2], dtype=jnp.float32))))
     )
+
+
+def test_holm_bonferroni_textbook_1979_and_host_jit_parity() -> None:
+    """Verify Holm (1979) textbook example and exact parity between jitted and host paths."""
+    # Holm (1979): raw [0.01, 0.04, 0.03, 0.005] -> sorted (0.005, 0.01, 0.03, 0.04)
+    # * (4, 3, 2, 1) = (0.02, 0.03, 0.06, 0.04->0.06) -> [0.03, 0.06, 0.06, 0.02].
+    raw = [0.01, 0.04, 0.03, 0.005]
+    expected = [0.03, 0.06, 0.06, 0.02]
+    with jax.enable_x64(True):
+        jit_adj = jax.jit(holm_bonferroni_adjust)(jnp.asarray(raw, dtype=jnp.float64))
+    np.testing.assert_allclose(np.asarray(jit_adj), expected, rtol=1e-15, atol=1e-15)
+
+    outcomes = tuple(
+        PopulationMetricOutcome(
+            population_id=f"p{i}",
+            p_value=0.001,
+            passed_noninferiority=True,
+            regression_p_value=p_reg,
+        )
+        for i, p_reg in enumerate(raw)
+    )
+    host_res = evaluate_promotion_policy(outcomes, alpha_promote=0.05, alpha_rollback=0.05)
+    host_adj = [host_res.adjusted_regression_p_values[f"p{i}"] for i in range(len(raw))]
+    np.testing.assert_allclose(host_adj, np.asarray(jit_adj), rtol=0.0, atol=0.0)
+    assert host_res.decision is PromotionDecision.ROLLBACK
+    assert host_res.rollback_populations == ("p0", "p3")
+
+
+def test_evaluate_promotion_policy_preserves_float64_holm_threshold() -> None:
+    """Float64 Holm adjustment discriminates exact <= threshold where float32 rounds above."""
+    threshold = 0.05 / 3.0
+    eps = 1e-10
+    exact_boundary = (
+        PopulationMetricOutcome(
+            population_id="p1",
+            p_value=0.001,
+            passed_noninferiority=True,
+            regression_p_value=threshold,
+        ),
+        PopulationMetricOutcome(
+            population_id="p2",
+            p_value=0.001,
+            passed_noninferiority=True,
+            regression_p_value=0.5,
+        ),
+        PopulationMetricOutcome(
+            population_id="p3",
+            p_value=0.001,
+            passed_noninferiority=True,
+            regression_p_value=0.6,
+        ),
+    )
+    above = (
+        PopulationMetricOutcome(
+            population_id="p1",
+            p_value=0.001,
+            passed_noninferiority=True,
+            regression_p_value=threshold + eps,
+        ),
+        exact_boundary[1],
+        exact_boundary[2],
+    )
+    res_exact = evaluate_promotion_policy(exact_boundary, alpha_promote=0.05, alpha_rollback=0.05)
+    res_above = evaluate_promotion_policy(above, alpha_promote=0.05, alpha_rollback=0.05)
+    # In float32, float32(0.05 / 3) * 3 = 0.05000000447 > 0.05 (wrongly PROMOTE); float64 is exact.
+    assert res_exact.decision is PromotionDecision.ROLLBACK
+    assert res_exact.rollback_populations == ("p1",)
+    assert math.isclose(res_exact.adjusted_regression_p_values["p1"], 0.05, rel_tol=1e-15)
+    assert res_above.decision is PromotionDecision.PROMOTE
+    assert res_above.rollback_populations == ()

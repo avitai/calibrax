@@ -29,6 +29,7 @@ from scipy.stats import (
     ttest_ind,
     wilcoxon,
 )
+from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
@@ -159,7 +160,7 @@ def effect_size(a: Sequence[float], b: Sequence[float]) -> float:
 def _step_up_fdr_adjust(p_values: ArrayLike, *, harmonic_correction: bool) -> jax.Array:
     """Shared step-up FDR kernel for Benjamini-Hochberg and Benjamini-Yekutieli."""
     p_raw = jnp.asarray(p_values)
-    out_dtype = jnp.result_type(p_raw.dtype, jnp.float32)
+    out_dtype = working_float_dtype(p_raw.dtype)
     p = p_raw.astype(out_dtype)
     flat = p.ravel()
     m = flat.size
@@ -247,8 +248,8 @@ def f_survival(
     dfd_raw = jnp.asarray(dfd)
     loc_raw = jnp.asarray(loc)
     scale_raw = jnp.asarray(scale)
-    out_dtype = jnp.result_type(
-        x_raw.dtype, dfn_raw.dtype, dfd_raw.dtype, loc_raw.dtype, scale_raw.dtype, jnp.float32
+    out_dtype = working_float_dtype(
+        x_raw.dtype, dfn_raw.dtype, dfd_raw.dtype, loc_raw.dtype, scale_raw.dtype
     )
     x_arr = x_raw.astype(out_dtype)
     dfn_arr = dfn_raw.astype(out_dtype)
@@ -320,13 +321,13 @@ def target_decoy_qvalues(  # noqa: DOC503
         raise ValueError(f"pseudo_count must be non-negative, got {pseudo_count}")
 
     s_raw = jnp.asarray(scores)
-    decoy_arr = jnp.asarray(is_decoy, dtype=jnp.bool_)
+    decoy_arr = as_bool_mask(is_decoy)
     if s_raw.shape != decoy_arr.shape:
         raise ValueError(
             f"scores and is_decoy must have identical shapes, got {s_raw.shape} and {decoy_arr.shape}"
         )
 
-    out_dtype = jnp.result_type(s_raw.dtype, pi0_raw, pc_raw, jnp.float32)
+    out_dtype = working_float_dtype(s_raw.dtype, pi0_raw, pc_raw)
     flat_s = s_raw.astype(out_dtype).ravel()
     flat_decoy = decoy_arr.ravel()
     n = flat_s.size
@@ -380,7 +381,7 @@ def holm_bonferroni_adjust(p_values: ArrayLike) -> jax.Array:
         FWER-adjusted p-values with the same shape as ``p_values``.
     """
     p_raw = jnp.asarray(p_values)
-    out_dtype = jnp.result_type(p_raw.dtype, jnp.float32)
+    out_dtype = working_float_dtype(p_raw.dtype)
     p = p_raw.astype(out_dtype)
     flat = p.ravel()
     m = flat.size
@@ -441,7 +442,7 @@ def alpha_investing(  # noqa: DOC503
         raise ValueError(f"invest_fraction must be in (0, 1), got {invest_fraction}")
 
     p_raw = jnp.asarray(p_values).ravel()
-    out_dtype = jnp.result_type(p_raw.dtype, w_raw, po_raw, gamma_raw, jnp.float32)
+    out_dtype = working_float_dtype(p_raw.dtype, w_raw, po_raw, gamma_raw)
     p = p_raw.astype(out_dtype)
     if p.size == 0:
         empty_f = jnp.zeros((0,), dtype=out_dtype)

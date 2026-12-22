@@ -9,12 +9,25 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `calibrax.metrics` and `calibrax.statistics`: negative numeric mask entries now evaluate
+  to `False` via `substrax.math.as_bool_mask`. Under `jax.enable_x64(True)`, `roc_auc`,
+  `average_precision`, `sinkhorn_plan`, `sinkhorn_divergence`, and
+  `unbalanced_sinkhorn_plan` now follow the `working_float_dtype` policy (upcasting
+  `bfloat16`/`float16`/`int`/`bool` to `float32` and preserving `float64`).
 - Updated sibling dependency pin to `substrax>=0.1.53,<0.1.54`, retired the duplicate
   order-2 `safe_root` eager-dispatch test now owned by `substrax`, and upgraded transitive
   `sqlparse` to `0.6.1` (`CVE-2026-112307`).
 
 ### Fixed
 
+- `calibrax.metrics` and `calibrax.statistics`: replaced raw boolean mask casts with
+  `substrax.math.as_bool_mask` (including `r_squared_adjusted`, `false_discovery_proportion`,
+  and `empirical_power`) so `NaN` mask entries evaluate to `False`; hardened `weighted_mean`,
+  `coefficient_of_determination`, `pearson_correlation`, `kendall_tau`, `classwise_ece`,
+  `ndcg`, `roc_auc`, and `average_precision` for `jax.numpy_dtype_promotion("strict")`
+  across `{float32, bfloat16, float16, int32, bool}` with `x64` off and on; moved
+  `noninferiority.py` Holm-Bonferroni adjustment to `float64` via the shared
+  `calibrax.statistics.significance.holm_bonferroni_adjust` kernel.
 - `calibrax.metrics.functional.seismic`: rescaled `seismic_awi_misfit` traces, lags, and
   matching filters by exact powers of two and added a `custom_jvp` rule with `jnp.ldexp`
   scale-back for the unnormalized branch, keeping values and both gradients accurate across

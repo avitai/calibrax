@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
+from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
@@ -46,7 +47,7 @@ def _bin_predictions(
         as JAX arrays.
     """
     p, t = _prepare_arrays(predictions, targets)
-    out_dtype = jnp.result_type(p.dtype, t.dtype, jnp.float32)
+    out_dtype = working_float_dtype(p.dtype, t.dtype)
     p, t = p.ravel().astype(out_dtype), t.ravel().astype(out_dtype)
     bin_edges = jnp.linspace(0.0, 1.0, num_bins + 1, dtype=out_dtype)
 
@@ -59,14 +60,15 @@ def _bin_predictions(
 
     bin_counts = jnp.sum(one_hot, axis=0)
     zero = jnp.asarray(0.0, dtype=out_dtype)
+    eps = jnp.asarray(_EPSILON, dtype=out_dtype)
     bin_accuracies = jnp.where(
-        bin_counts > 0,
-        jnp.sum(one_hot * t[:, None], axis=0) / (bin_counts + _EPSILON),
+        bin_counts > zero,
+        jnp.sum(one_hot * t[:, None], axis=0) / (bin_counts + eps),
         zero,
     )
     bin_confidences = jnp.where(
-        bin_counts > 0,
-        jnp.sum(one_hot * p[:, None], axis=0) / (bin_counts + _EPSILON),
+        bin_counts > zero,
+        jnp.sum(one_hot * p[:, None], axis=0) / (bin_counts + eps),
         zero,
     )
 
@@ -333,7 +335,7 @@ def classwise_ece(
         msg = f"num_classes ({num_classes}) must match predictions.shape[-1] ({p.shape[-1]})"
         raise ValueError(msg)
 
-    out_dtype = jnp.result_type(p.dtype, jnp.float32)
+    out_dtype = working_float_dtype(p.dtype)
     p_flat = p.astype(out_dtype).reshape(-1, p.shape[-1])
     t_flat = t.reshape(-1)
 
@@ -342,7 +344,7 @@ def classwise_ece(
         class_targets = (t_flat == class_idx).astype(out_dtype)
         return expected_calibration_error(class_probs, class_targets, num_bins=num_bins)
 
-    class_indices = jnp.arange(num_classes)
+    class_indices = jnp.arange(num_classes, dtype=t_flat.dtype)
     per_class_ece = jax.vmap(_ece_for_class)(class_indices)
     return jnp.mean(per_class_ece)
 
@@ -390,7 +392,7 @@ def exceedance_calibration(  # noqa: DOC502  # raised by _prepare_arrays
         raise ValueError(msg)
     lo_raw, hi_raw = _prepare_arrays(lower, upper)
     p_raw, _ = _prepare_arrays(exceedance_probs, lo_raw)
-    dtype = jnp.result_type(p_raw.dtype, lo_raw.dtype, hi_raw.dtype, jnp.float32)
+    dtype = working_float_dtype(p_raw.dtype, lo_raw.dtype, hi_raw.dtype)
     p = p_raw.ravel().astype(dtype)
     lo = lo_raw.ravel().astype(dtype)
     hi = hi_raw.ravel().astype(dtype)
@@ -455,15 +457,14 @@ def false_discovery_proportion(selected: ArrayLike, is_null: ArrayLike) -> jax.A
         raise ValueError(
             f"Shape mismatch: selected has {sel_raw.size} elements, is_null has {null_raw.size}"
         )
-    out_dtype = jnp.result_type(
-        *(x.dtype for x in (sel_raw, null_raw) if jnp.issubdtype(x.dtype, jnp.floating)),
-        jnp.float32,
+    out_dtype = working_float_dtype(
+        *(x.dtype for x in (sel_raw, null_raw) if jnp.issubdtype(x.dtype, jnp.floating))
     )
     if sel_raw.size == 0:
         return jnp.array(jnp.nan, dtype=out_dtype)
 
-    sel = sel_raw > 0
-    null = null_raw > 0
+    sel = as_bool_mask(sel_raw)
+    null = as_bool_mask(null_raw)
     n_sel = jnp.sum(sel.astype(out_dtype))
     n_false = jnp.sum((sel & null).astype(out_dtype))
     one = jnp.asarray(1.0, dtype=out_dtype)
@@ -495,17 +496,17 @@ def empirical_power(selected: ArrayLike, is_alternative: ArrayLike) -> jax.Array
             f"Shape mismatch: selected has {sel_raw.size} elements, "
             f"is_alternative has {alt_raw.size}"
         )
-    out_dtype = jnp.result_type(
-        *(x.dtype for x in (sel_raw, alt_raw) if jnp.issubdtype(x.dtype, jnp.floating)),
-        jnp.float32,
+    out_dtype = working_float_dtype(
+        *(x.dtype for x in (sel_raw, alt_raw) if jnp.issubdtype(x.dtype, jnp.floating))
     )
     if sel_raw.size == 0:
         return jnp.array(jnp.nan, dtype=out_dtype)
 
-    sel = sel_raw > 0
-    alt = alt_raw > 0
+    sel = as_bool_mask(sel_raw)
+    alt = as_bool_mask(alt_raw)
     n_alt = jnp.sum(alt.astype(out_dtype))
     n_true_disc = jnp.sum((sel & alt).astype(out_dtype))
-    has_alt = n_alt > 0.0
+    zero = jnp.zeros((), dtype=out_dtype)
+    has_alt = n_alt > zero
     safe_alt = jnp.where(has_alt, n_alt, jnp.asarray(1.0, dtype=out_dtype))
     return nan_when_false(has_alt, n_true_disc / safe_alt)
