@@ -609,6 +609,25 @@ def test_the_velocity_ssim_misfit_is_symmetric_only_at_a_fixed_range() -> None:
     assert MetricRegistry().get("seismic_velocity_ssim_misfit").properties.is_symmetric is False
 
 
+@pytest.mark.parametrize("name", REGISTERED_SEISMIC_METRICS)
+def test_all_seismic_misfits_preserve_float64_under_strict_and_debug_nans(name: str) -> None:
+    """Every seismic misfit preserves float64 values and gradients under strict mode."""
+    fn = FUNCTIONS[name]
+    with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"), jax.debug_nans(True):
+        if name == "seismic_velocity_ssim_misfit":
+            target = jnp.asarray(_velocity_model(), dtype=jnp.float64)
+            pred = target + jnp.asarray(50.0, dtype=jnp.float64)
+        else:
+            p_raw, t_raw = CASES["perturbed"]
+            pred = jnp.asarray(p_raw[:16], dtype=jnp.float64)
+            target = jnp.asarray(t_raw[:16], dtype=jnp.float64)
+        val, grad = jax.value_and_grad(lambda p: fn(p, target))(pred)
+        assert val.dtype == jnp.float64
+        assert grad.dtype == jnp.float64
+        assert bool(jnp.isfinite(val))
+        assert bool(jnp.all(jnp.isfinite(grad)))
+
+
 class TestRegistry:
     """All seismic misfits are registered with Tier 0 metadata in the ``seismic`` domain."""
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 from jax import image as jax_image, lax
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays
 
@@ -22,32 +22,34 @@ _SINGLE_CHANNEL_NDIM = 2
 _MULTICHANNEL_NDIM = 3
 
 
-def _gaussian_kernel_1d(size: int, sigma: float) -> jax.Array:
+def _gaussian_kernel_1d(size: int, sigma: float, *, dtype: DTypeLike = jnp.float32) -> jax.Array:
     """Create 1D Gaussian kernel.
 
     Args:
         size: Kernel size (should be odd).
         sigma: Standard deviation.
+        dtype: Floating dtype for the kernel.
 
     Returns:
         1D Gaussian kernel array normalized to sum to 1.
     """
-    coords = jnp.arange(size, dtype=jnp.float32) - (size - 1) / 2.0
+    coords = jnp.arange(size, dtype=dtype) - (size - 1) / 2.0
     kernel = jnp.exp(-0.5 * (coords / sigma) ** 2)
     return kernel / jnp.sum(kernel)
 
 
-def _gaussian_kernel_2d(size: int, sigma: float) -> jax.Array:
+def _gaussian_kernel_2d(size: int, sigma: float, *, dtype: DTypeLike = jnp.float32) -> jax.Array:
     """Create 2D Gaussian kernel via outer product.
 
     Args:
         size: Kernel size (should be odd).
         sigma: Standard deviation.
+        dtype: Floating dtype for the kernel.
 
     Returns:
         2D Gaussian kernel array of shape (size, size).
     """
-    k1d = _gaussian_kernel_1d(size, sigma)
+    k1d = _gaussian_kernel_1d(size, sigma, dtype=dtype)
     return jnp.outer(k1d, k1d)
 
 
@@ -105,7 +107,7 @@ def _ssim_single_channel(
     c1 = (k1 * max_val) ** 2
     c2 = (k2 * max_val) ** 2
 
-    kernel = _gaussian_kernel_2d(filter_size, filter_sigma)
+    kernel = _gaussian_kernel_2d(filter_size, filter_sigma, dtype=a.dtype)
 
     # ``E[x^2] - E[x]^2`` cancels when the mean is large compared with the spread. A variance does
     # not depend on the origin, so each image is measured from its own mean first: the shifted data
@@ -208,8 +210,12 @@ def ssim(
         >>> ssim(img, img)
         1.0
     """
-    predictions = jnp.asarray(predictions, dtype=jnp.float32)
-    targets = jnp.asarray(targets, dtype=jnp.float32)
+    pred_arr = jnp.asarray(predictions)
+    tgt_arr = jnp.asarray(targets)
+    with jax.numpy_dtype_promotion("standard"):
+        work_dtype = jnp.result_type(pred_arr, tgt_arr, jnp.float32)
+    predictions = pred_arr.astype(work_dtype)
+    targets = tgt_arr.astype(work_dtype)
 
     if predictions.ndim == _SINGLE_CHANNEL_NDIM:
         val, _, _ = _ssim_single_channel(
