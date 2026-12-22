@@ -15,16 +15,24 @@ seismic_envelope_misfit, seismic_awi_misfit, seismic_unbalanced_ot_misfit.
 
 from __future__ import annotations
 
+import functools
 import math
 
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
-from substrax.math import safe_sqrt
+from substrax.math import pow2_divisor, safe_sqrt, scaled_norm, working_float_dtype
 from substrax.solver import nan_when_false
 
-from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_divide, safe_norm
+from calibrax.metrics._utils import (
+    _EPSILON,
+    _per_sample_pow2_divisor,
+    _prepare_arrays,
+    safe_divide,
+    safe_norm,
+)
 from calibrax.metrics.functional._unbalanced_sinkhorn import (
     _unbalanced_sinkhorn_cost_divergence,
 )
@@ -35,8 +43,7 @@ def _inexact_pair(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array
     """Prepare matched-shape arrays preserving float64 when provided."""
     p_arr = jnp.asarray(predictions)
     t_arr = jnp.asarray(targets)
-    with jax.numpy_dtype_promotion("standard"):
-        work_dtype = jnp.result_type(p_arr, t_arr, jnp.float32)
+    work_dtype = working_float_dtype(p_arr, t_arr)
     return _prepare_arrays(p_arr, t_arr, dtype=work_dtype)
 
 
@@ -648,6 +655,132 @@ def seismic_envelope_misfit(  # noqa: DOC502  # shape mismatch raised by _prepar
     return jnp.mean(jnp.square(env_p - env_t))
 
 
+def _pow2_exponent(scale: jax.Array) -> jax.Array:
+    """Return exact integer ``k`` for power-of-two ``scale = 2**k`` under ``stop_gradient``."""
+    return jax.lax.stop_gradient(jnp.frexp(scale)[1] - jnp.int32(1))
+
+
+def _awi_unit_energy(
+    p_unit: jax.Array,
+    d_unit: jax.Array,
+    *,
+    dt: float,
+    reg: float,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+    """Evaluate unit-scaled AWI matching-filter lag energy ``sum((tau_u * v_u)^2)``."""
+    dtype = p_unit.dtype
+    n_time = p_unit.shape[-1]
+    fft_len = 1 << max(2 * n_time - 2, 0).bit_length()
+    zero = jnp.zeros((), dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    tiny = jnp.asarray(float(jnp.finfo(dtype).tiny), dtype=dtype)
+    reg_arr = jnp.asarray(reg, dtype=dtype)
+
+    p_hat = jnp.fft.rfft(p_unit, n=fft_len, axis=-1)
+    d_hat = jnp.fft.rfft(d_unit, n=fft_len, axis=-1)
+    p_pow = jnp.real(p_hat) ** 2 + jnp.imag(p_hat) ** 2
+    p_max = jnp.max(p_pow, axis=-1, keepdims=True)
+    has_signal = p_max[:, 0] > zero
+    mu = jnp.maximum(reg_arr * p_max, tiny)
+    denom = jnp.where(has_signal[:, None], p_pow + mu, one)
+    v_hat = jnp.where(
+        has_signal[:, None],
+        jnp.conj(p_hat) * d_hat / denom.astype(p_hat.dtype),
+        jnp.zeros_like(p_hat),
+    )
+    v_time = jnp.fft.irfft(v_hat, n=fft_len, axis=-1)
+    v_scale = _per_sample_pow2_divisor(v_time)
+    v_unit = v_time / v_scale[:, None]
+
+    idx = jnp.arange(fft_len, dtype=jnp.int32)
+    signed_lags = jnp.where(idx <= fft_len // 2, idx, idx - fft_len).astype(dtype)
+    tau = signed_lags * jnp.asarray(dt, dtype=dtype)
+    tau_scale = pow2_divisor(jnp.max(jnp.abs(tau)))
+    tau_unit = tau / tau_scale
+    weighted_unit = jnp.sum(jnp.square(tau_unit[None, :] * v_unit), axis=-1)
+    return weighted_unit, (v_unit, v_scale, tau_scale, has_signal)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2, 3))
+def _awi_unnormalized_per_trace(
+    pred: jax.Array,
+    target: jax.Array,
+    dt: float,
+    reg: float,
+) -> jax.Array:
+    """Scale-safe unnormalized per-trace AWI misfit ``0.5 * ||tau * v||_2^2`` via ``ldexp``."""
+    dtype = pred.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
+    p_scale = _per_sample_pow2_divisor(pred)
+    d_scale = _per_sample_pow2_divisor(target)
+    weighted_unit, (_, v_scale, tau_scale, has_signal) = _awi_unit_energy(
+        pred / p_scale[:, None], target / d_scale[:, None], dt=dt, reg=reg
+    )
+    e_total = jnp.where(
+        has_signal,
+        _pow2_exponent(d_scale)
+        - _pow2_exponent(p_scale)
+        + _pow2_exponent(tau_scale)
+        + _pow2_exponent(v_scale),
+        jnp.int32(0),
+    )
+    amp = jnp.ldexp(safe_sqrt(weighted_unit), e_total)
+    return jnp.where(has_signal, half * jnp.square(amp), zero)
+
+
+@functools.partial(_awi_unnormalized_per_trace.defjvp, symbolic_zeros=True)
+def _awi_unnormalized_per_trace_jvp(
+    dt: float,
+    reg: float,
+    primals: tuple[jax.Array, jax.Array],
+    tangents: tuple[jax.Array | SymbolicZero, jax.Array | SymbolicZero],
+) -> tuple[jax.Array, jax.Array]:
+    """Compute unit-scale partials and rescale by exact powers of two via ``jnp.ldexp``."""
+    pred, target = primals
+    pred_dot, target_dot = tangents
+    dtype = pred.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
+    p_scale = _per_sample_pow2_divisor(pred)
+    d_scale = _per_sample_pow2_divisor(target)
+    p_unit = pred / p_scale[:, None]
+    d_unit = target / d_scale[:, None]
+
+    weighted_unit, vjp_fn, (_, v_scale, tau_scale, has_signal) = jax.vjp(
+        lambda pu, du: _awi_unit_energy(pu, du, dt=dt, reg=reg),
+        p_unit,
+        d_unit,
+        has_aux=True,
+    )
+    e_p = _pow2_exponent(p_scale)
+    e_d = _pow2_exponent(d_scale)
+    e_total = jnp.where(
+        has_signal,
+        e_d - e_p + _pow2_exponent(tau_scale) + _pow2_exponent(v_scale),
+        jnp.int32(0),
+    )
+    amp = jnp.ldexp(safe_sqrt(weighted_unit), e_total)
+    primal_out = jnp.where(has_signal, half * jnp.square(amp), zero)
+
+    need_p = not isinstance(pred_dot, SymbolicZero)
+    need_d = not isinstance(target_dot, SymbolicZero)
+    if not need_p and not need_d:
+        return primal_out, jnp.zeros_like(primal_out)
+
+    g_p_unit, g_d_unit = vjp_fn(jnp.ones_like(weighted_unit))
+    tangent_out = jnp.zeros_like(primal_out)
+    if need_p:
+        exp_p = jnp.where(has_signal, jnp.int32(2) * e_total - e_p, jnp.int32(0))
+        g_p = jnp.ldexp(half * g_p_unit, exp_p[:, None])
+        tangent_out = tangent_out + jnp.sum(g_p * pred_dot, axis=-1)
+    if need_d:
+        exp_d = jnp.where(has_signal, jnp.int32(2) * e_total - e_d, jnp.int32(0))
+        g_d = jnp.ldexp(half * g_d_unit, exp_d[:, None])
+        tangent_out = tangent_out + jnp.sum(g_d * target_dot, axis=-1)
+    return primal_out, jnp.where(has_signal, tangent_out, zero)
+
+
 def seismic_awi_misfit(  # noqa: DOC502  # shape mismatch raised by _prepare_arrays
     predictions: ArrayLike,
     targets: ArrayLike,
@@ -659,12 +792,19 @@ def seismic_awi_misfit(  # noqa: DOC502  # shape mismatch raised by _prepare_arr
     """Adaptive Waveform Inversion (AWI) Wiener matching-filter misfit.
 
     Implements Warner & Guasch (2016, *Geophysics* 81(6), R429-R445) and Symes (2024):
-    for each trace pair ``(p, d)``, solves the frequency-domain regularized Wiener
-    deconvolution ``V(w) = conj(P(w)) D(w) / (|P(w)|^2 + reg * max|P|^2)`` on a
-    zero-padded grid ``L >= 2 * n_time - 1`` (preventing circular wrap-around), transforms
-    to time-lag filter ``v(tau)``, and penalizes energy away from zero lag via
+    for each trace pair ``(p, d)``, solves the circulant (FFT) Tikhonov deconvolution
+    ``V(w) = conj(P(w)) D(w) / (|P(w)|^2 + reg * max|P|^2)`` on a zero-padded grid
+    ``L >= 2 * n_time - 1`` (preventing circular wrap-around), transforms to time-lag
+    filter ``v(tau)``, and penalizes energy away from zero lag via
     ``0.5 * sum((tau * v)^2) / sum(v^2)`` (when ``normalized=True``) or
-    ``0.5 * sum((tau * v)^2)``.
+    ``0.5 * sum((tau * v)^2)``. Traces where ``predictions`` or ``targets`` is identically
+    zero score ``0.0`` and remain included in the batch mean.
+
+    All traces, time lags, and matching filters are rescaled by exact powers of two before
+    FFT and rescaled back via ``jnp.ldexp`` inside a ``custom_jvp`` rule for the
+    unnormalized branch, keeping values and gradients accurate across extreme amplitude
+    ratios down to the working dtype's normal-number representability limit (in ``float32``,
+    exact gradient entries smaller than ``~1.18e-38`` flush to subnormal/zero).
 
     Note:
         Direction: LOWER (0.0 = delta matching filter at zero lag).
@@ -694,40 +834,29 @@ def seismic_awi_misfit(  # noqa: DOC502  # shape mismatch raised by _prepare_arr
 
     pred, target = _inexact_traces(predictions, targets)
     dtype = pred.dtype
-    n_time = pred.shape[-1]
-    fft_len = 1 << max(2 * n_time - 2, 0).bit_length()
     zero = jnp.zeros((), dtype=dtype)
     half = jnp.asarray(0.5, dtype=dtype)
     one = jnp.ones((), dtype=dtype)
     tiny = jnp.asarray(float(jnp.finfo(dtype).tiny), dtype=dtype)
-    reg_arr = jnp.asarray(reg, dtype=dtype)
 
     finite_trace = jnp.all(jnp.isfinite(pred), axis=-1) & jnp.all(jnp.isfinite(target), axis=-1)
-    p_hat = jnp.fft.rfft(pred, n=fft_len, axis=-1)
-    d_hat = jnp.fft.rfft(target, n=fft_len, axis=-1)
-    p_pow = jnp.real(p_hat) ** 2 + jnp.imag(p_hat) ** 2
-    p_max = jnp.max(p_pow, axis=-1, keepdims=True)
-    has_signal = finite_trace & (p_max[:, 0] > zero)
-    mu = jnp.maximum(reg_arr * p_max, tiny)
-    denom = jnp.where(has_signal[:, None], p_pow + mu, one)
-    v_hat = jnp.where(
-        has_signal[:, None],
-        jnp.conj(p_hat) * d_hat / denom.astype(p_hat.dtype),
-        jnp.zeros_like(p_hat),
-    )
-    v_time = jnp.fft.irfft(v_hat, n=fft_len, axis=-1)
+    safe_pred = jnp.where(finite_trace[:, None], pred, zero)
+    safe_target = jnp.where(finite_trace[:, None], target, zero)
 
-    idx = jnp.arange(fft_len, dtype=jnp.int32)
-    signed_lags = jnp.where(idx <= fft_len // 2, idx, idx - fft_len).astype(dtype)
-    tau = signed_lags * jnp.asarray(dt, dtype=dtype)
-    weighted_energy = jnp.sum(jnp.square(tau[None, :] * v_time), axis=-1)
     if not normalized:
-        per_trace = jnp.where(has_signal, half * weighted_energy, zero)
+        per_trace = _awi_unnormalized_per_trace(safe_pred, safe_target, float(dt), float(reg))
         return jnp.mean(nan_when_false(finite_trace, per_trace))
-    v_energy = jnp.sum(jnp.square(v_time), axis=-1)
-    active = has_signal & (v_energy > tiny)
-    safe_energy = jnp.where(active, v_energy, one)
-    per_trace = jnp.where(active, half * weighted_energy / safe_energy, zero)
+
+    p_scale = _per_sample_pow2_divisor(safe_pred)[:, None]
+    d_scale = _per_sample_pow2_divisor(safe_target)[:, None]
+    weighted_unit, (v_unit, _, tau_scale, has_signal) = _awi_unit_energy(
+        safe_pred / p_scale, safe_target / d_scale, dt=float(dt), reg=float(reg)
+    )
+    v_unit_norm = scaled_norm(v_unit, axis=-1)
+    active = finite_trace & has_signal & (v_unit_norm > tiny)
+    safe_v_norm = jnp.where(active, v_unit_norm, one)
+    ratio_unit = safe_sqrt(weighted_unit) / safe_v_norm
+    per_trace = jnp.where(active, half * jnp.square(tau_scale * ratio_unit), zero)
     return jnp.mean(nan_when_false(finite_trace, per_trace))
 
 
