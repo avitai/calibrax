@@ -324,8 +324,10 @@ python_classes = "Test*"
 python_files = "test_*.py"
 python_functions = "test_*"
 testpaths = ["docs", "tests"]
+xfail_strict = true
 
 [tool.pytest_env]
+JAX_NUM_CPU_DEVICES = {skip_if_set = true, value = "8"}
 JAX_PLATFORMS = {skip_if_set = true, value = "cpu"}
 MPLBACKEND = {skip_if_set = true, value = "Agg"}
 TF_CPP_MIN_LOG_LEVEL = {skip_if_set = true, value = "1"}
