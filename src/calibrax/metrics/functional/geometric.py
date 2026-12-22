@@ -19,10 +19,9 @@ import numpy as np
 from jax.typing import ArrayLike
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
-from substrax.math import safe_norm
+from substrax.math import as_bool_mask, safe_norm, sanitize_masked_nonfinite, scaled_norm
 
 from calibrax.metrics._utils import (
-    _EPSILON,
     _promote_working_float,
     safe_root,
     substitute_excluded,
@@ -54,18 +53,17 @@ def chamfer_distance(set_a: ArrayLike, set_b: ArrayLike) -> jax.Array:
         >>> chamfer_distance(pts, pts)
         0.0
     """
-    a = jnp.asarray(set_a, dtype=jnp.float32)
-    b = jnp.asarray(set_b, dtype=jnp.float32)
+    a, b = _promote_working_float(jnp.asarray(set_a), jnp.asarray(set_b))
 
     # Pairwise distances (n, m)
     diff = a[:, None, :] - b[None, :, :]
-    dists = jnp.sqrt(jnp.sum(diff**2, axis=-1) + _EPSILON)
+    dists = scaled_norm(diff, axis=-1)
 
     # Mean of min distances in both directions
     mean_a_to_b = jnp.mean(jnp.min(dists, axis=1))
     mean_b_to_a = jnp.mean(jnp.min(dists, axis=0))
 
-    return (mean_a_to_b + mean_b_to_a) / 2.0
+    return jnp.asarray(0.5, dtype=a.dtype) * (mean_a_to_b + mean_b_to_a)
 
 
 def earth_movers_distance_1d(a: ArrayLike, b: ArrayLike) -> jax.Array:
@@ -165,7 +163,7 @@ def earth_movers_distance(x: ArrayLike, y: ArrayLike, *, p: float = 2.0) -> jax.
     if p == _SQUARED_ORDER:
         cost = jnp.sum(jnp.square(difference), axis=-1)
     else:
-        cost = safe_norm(difference, axis=-1) ** p
+        cost = safe_norm(difference, axis=-1) ** jnp.asarray(p, dtype=x_arr.dtype)
     return safe_root(jnp.mean(cost), order=p)
 
 
@@ -191,11 +189,10 @@ def directed_hausdorff(set_a: ArrayLike, set_b: ArrayLike) -> jax.Array:
         >>> directed_hausdorff(a, b)  # 1.0 (point [1,0] is 1.0 from [0,0])
         ...
     """
-    a = jnp.asarray(set_a, dtype=jnp.float32)
-    b = jnp.asarray(set_b, dtype=jnp.float32)
+    a, b = _promote_working_float(jnp.asarray(set_a), jnp.asarray(set_b))
 
     diff = a[:, None, :] - b[None, :, :]
-    dists = jnp.sqrt(jnp.sum(diff**2, axis=-1) + _EPSILON)
+    dists = scaled_norm(diff, axis=-1)
 
     # For each point in A, find min distance to B, then take max
     min_dists = jnp.min(dists, axis=1)
@@ -256,32 +253,29 @@ def rmsd(
     Returns:
         Scalar deviation as a JAX array.
     """
-    a = jnp.asarray(coords_a, dtype=jnp.float32)
-    b = jnp.asarray(coords_b, dtype=jnp.float32)
-    present_a = (
-        jnp.ones(a.shape[0], dtype=bool) if mask_a is None else jnp.asarray(mask_a, dtype=bool)
-    )
-    present_b = (
-        jnp.ones(b.shape[0], dtype=bool) if mask_b is None else jnp.asarray(mask_b, dtype=bool)
-    )
-    weights = (present_a & present_b).astype(jnp.float32)[:, None]
+    raw_a = coords_a if isinstance(coords_a, jax.Array) else jnp.asarray(coords_a)
+    raw_b = coords_b if isinstance(coords_b, jax.Array) else jnp.asarray(coords_b)
+    present_a = jnp.ones(raw_a.shape[0], dtype=bool) if mask_a is None else as_bool_mask(mask_a)
+    present_b = jnp.ones(raw_b.shape[0], dtype=bool) if mask_b is None else as_bool_mask(mask_b)
+    present_1d = present_a & present_b
     if mask_a is not None or mask_b is not None:
-        # The centroid sums over every atom, so `0 * nan -> nan` at an absent atom
-        # poisons both centroids and every squared term after them, and the reported RMSD
-        # is `NaN` for a pair whose present atoms superpose perfectly well. A `jnp.where`
-        # after the sums would repair the value and leave the gradient `NaN`, since `where`
-        # differentiates the branch it did not take. Neutralise the coordinates before the
-        # first sum reads them.
-        present = (present_a & present_b)[:, None]
-        # The weights here are the presence mask itself, so the mask says everything.
-        a = substitute_excluded(a, present)
-        b = substitute_excluded(b, present)
+        # Neutralize excluded atoms in their original dtype before any dtype cast so
+        # convert_element_type never touches absent-atom NaN/Inf under jax.debug_nans(True)
+        # and finite masked outliers cannot overflow centroids or squared differences.
+        present_col = present_1d[:, None]
+        raw_a = substitute_excluded(raw_a, present_col)
+        raw_b = substitute_excluded(raw_b, present_col)
+    a, b = _promote_working_float(raw_a, raw_b)
+    dtype = a.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    one = jnp.ones((), dtype=dtype)
+    weights = present_1d.astype(dtype)[:, None]
     count = jnp.sum(weights)
-    safe_count = jnp.where(count > 0.0, count, 1.0)
-    centred_a = a - jnp.sum(a * weights, axis=0) / safe_count
-    centred_b = b - jnp.sum(b * weights, axis=0) / safe_count
-    squared = jnp.sum(weights[:, 0] * jnp.sum((centred_a - centred_b) ** 2, axis=-1)) / safe_count
-    return jnp.where(count > 0.0, safe_root(squared), jnp.inf)
+    safe_count = jnp.where(count > zero, count, one)
+    centred_a = a - jnp.sum(a * weights, axis=0, keepdims=True) / safe_count
+    centred_b = b - jnp.sum(b * weights, axis=0, keepdims=True) / safe_count
+    rms = scaled_norm((centred_a - centred_b) * weights) / safe_root(safe_count)
+    return jnp.where(count > zero, rms, jnp.inf)
 
 
 def pairwise_rmsd(coordinates: ArrayLike, mask: ArrayLike) -> jax.Array:
@@ -294,8 +288,12 @@ def pairwise_rmsd(coordinates: ArrayLike, mask: ArrayLike) -> jax.Array:
     Returns:
         Deviations with shape ``(n_conformations, n_conformations)`` and a zero diagonal.
     """
-    coords = jnp.asarray(coordinates, dtype=jnp.float32)
-    masks = jnp.asarray(mask, dtype=bool)
+    raw_coords = coordinates if isinstance(coordinates, jax.Array) else jnp.asarray(coordinates)
+    masks = as_bool_mask(mask)
+    # Sanitize absent-atom non-finite entries in original dtype before casting so
+    # convert_element_type never materializes masked NaN/Inf under jax.debug_nans(True).
+    clean_coords = sanitize_masked_nonfinite(raw_coords, masks[..., None])
+    (coords,) = _promote_working_float(clean_coords)
 
     def against_all(coords_i: ArrayLike, mask_i: ArrayLike) -> jax.Array:
         return jax.vmap(

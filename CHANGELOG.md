@@ -7,6 +7,26 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated sibling dependency pin to `substrax>=0.1.51,<0.1.52` and delegated
+  `calibrax.metrics._utils._promote_working_float` and mask conversion in
+  `sample_keep_mask` / `excluded_difference` to `substrax.math.working_float_dtype`
+  and `substrax.math.as_bool_mask`.
+
+### Fixed
+
+- `calibrax.metrics._utils`: typed zero constants in `substitute_excluded`, `sample_keep_mask`,
+  and `excluded_difference` so masked exclusion works cleanly across `bfloat16`, `float16`,
+  `float32`, and `float64` under `jax.numpy_dtype_promotion("strict")` and
+  `jax.numpy_rank_promotion("raise")`.
+- `calibrax.metrics.functional.geometric`: `chamfer_distance`, `directed_hausdorff`,
+  `hausdorff_distance`, `rmsd`, `pairwise_rmsd`, and `earth_movers_distance` (`p != 2`) now
+  preserve `float64` precision under `jax.enable_x64(True)`, avoid overflow/underflow via
+  `substrax.math.scaled_norm`, hit exact `0.0` with finite zero gradients on identical sets,
+  and sanitize masked non-finite coordinates before dtype casts so eager and jitted AD stay
+  clean under `jax.debug_nans(True)` and `jax.debug_infs(True)`.
+
 ## [0.1.37] - 2026-12-21
 
 ### Changed
