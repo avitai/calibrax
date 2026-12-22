@@ -13,6 +13,15 @@ and uses semantic versioning while the public API stabilizes.
   order-2 `safe_root` eager-dispatch test now owned by `substrax`, and upgraded transitive
   `sqlparse` to `0.6.1` (`CVE-2026-112307`).
 
+### Fixed
+
+- `calibrax.metrics.functional.seismic`: rescaled `seismic_awi_misfit` traces, lags, and
+  matching filters by exact powers of two and added a `custom_jvp` rule with `jnp.ldexp`
+  scale-back for the unnormalized branch, keeping values and both gradients accurate across
+  extreme `float32` amplitude ratios (`1e-20` to `1e20`) and sample spacings (`1e-3` to
+  `1e3`) down to float32's normal-number limit; clarified circulant FFT Tikhonov solve and
+  inactive-trace mean semantics in the docstring.
+
 ## [0.1.38] - 2026-12-22
 
 ### Changed
