@@ -325,25 +325,6 @@ def _prepare_multivariate_ensemble_arrays(
     return pred, target
 
 
-def matrix_sqrtm(matrix: ArrayLike, *, eps: float = _EPSILON) -> jax.Array:
-    """Square root of a symmetric positive semi-definite matrix by eigendecomposition.
-
-    Eigenvalues are floored at ``eps`` before the square root, which keeps the
-    result real and finite for covariance matrices that are only semi-definite in
-    floating point. Stays on backends where ``jax.scipy.linalg.sqrtm`` has no kernel.
-
-    Args:
-        matrix: Symmetric positive semi-definite matrix with shape ``(d, d)``.
-        eps: Floor applied to the eigenvalues.
-
-    Returns:
-        The matrix square root with shape ``(d, d)``.
-    """
-    eigenvalues, eigenvectors = jnp.linalg.eigh(jnp.asarray(matrix))
-    sqrt_eigenvalues = jnp.sqrt(jnp.maximum(eigenvalues, eps))
-    return eigenvectors @ jnp.diag(sqrt_eigenvalues) @ eigenvectors.T
-
-
 _REDUCTIONS = ("none", "mean", "sum", "batch_sum")
 
 

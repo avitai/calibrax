@@ -19,7 +19,8 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
-from calibrax.metrics._utils import _EPSILON, _FEATURE_MATRIX_NDIM, matrix_sqrtm
+from calibrax.metrics._spd import matrix_sqrtm
+from calibrax.metrics._utils import _EPSILON, _FEATURE_MATRIX_NDIM
 
 
 # A sample covariance needs at least two samples; with one, the estimate divides by zero.
@@ -273,7 +274,7 @@ def frechet_distance(
 
     ``|mu_a - mu_b|^2 + Tr(S_a + S_b - 2 (S_a^{1/2} S_b S_a^{1/2})^{1/2})``. The
     cross term is computed through the symmetric sandwich and the
-    eigendecomposition-based :func:`calibrax.metrics._utils.matrix_sqrtm`, which
+    eigendecomposition-based :func:`calibrax.metrics._spd.matrix_sqrtm`, which
     stays on backends where ``jax.scipy.linalg.sqrtm`` has no kernel. This is the
     core of the Fréchet Inception Distance once features have been extracted.
     In float32 this form loses digits when the covariances are ill-conditioned;
