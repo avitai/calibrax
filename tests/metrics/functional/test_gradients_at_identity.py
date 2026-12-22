@@ -24,6 +24,7 @@ from calibrax.metrics.functional.geometric import rmsd
 from calibrax.metrics.functional.graph import graph_edit_distance_approx, spectral_distance
 from calibrax.metrics.functional.manifold import (
     grassmann_distance,
+    spd_affine_invariant_distance,
     spd_log_euclidean_distance,
     stiefel_distance,
 )
@@ -90,6 +91,11 @@ CASES: dict[str, tuple[Callable[[jax.Array], jax.Array], jax.Array, jax.Array]] 
     "relative_error": (lambda a: relative_error(a, _VEC), _VEC, _VEC + _pattern(_VEC)),
     "euclidean_distance": (lambda a: euclidean_distance(a, _VEC), _VEC, _VEC + _pattern(_VEC)),
     "spectral_distance": (lambda a: spectral_distance(a, _ADJ), _ADJ, _ADJ + _pattern(_ADJ)),
+    "spd_affine_invariant_distance": (
+        lambda a: spd_affine_invariant_distance(a, _SPD),
+        _SPD,
+        _SPD + jnp.array([[0.2, 0.05], [0.05, 0.1]]),
+    ),
     "spd_log_euclidean_distance": (
         lambda a: spd_log_euclidean_distance(a, _SPD),
         _SPD,

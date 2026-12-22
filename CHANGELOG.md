@@ -19,6 +19,9 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `calibrax.metrics.functional.manifold`: `spd_affine_invariant_distance` and
+  `spd_log_euclidean_distance` now compute in the inputs' working floating dtype instead
+  of casting unconditionally to `float32`.
 - `calibrax.metrics.functional.divergence`: delegated default KL/JS elementwise terms to
   `jax.scipy.special.rel_entr` — `q = 0` with `p > 0` now returns `+inf` (instead of a
   finite/negative value), terms with `p <= 1e-8` are no longer dropped, negative
@@ -37,6 +40,16 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics._spd`: added arbitrary-order `jax.lax.custom_linear_solve`
+  Daleckii-Krein / Lyapunov `custom_jvp` rules composed with Kato's differentiable Riesz
+  spectral projector ``P_+(A)`` (``P f(M) P + f(eps) Q`` with well-conditioned
+  ``M = P A P + alpha Q`` and a three-region logarithm kernel for wide eigenvalue ratios)
+  to `matrix_sqrtm`, `matrix_inv_sqrtm`, and `matrix_log_spd`, supporting batched
+  `(..., d, d)` inputs, single-`eigh` compiled graphs, exact first-, second-, and
+  higher-order AD away from the ``lambda == eps`` kink (including repeated active,
+  repeated floored, and mixed active/floored covariances in `spd_affine_invariant_distance`,
+  `spd_log_euclidean_distance`, and `frechet_distance`), and float32 conditioning
+  independent of `eps`.
 - `calibrax.metrics` and `calibrax.statistics`: replaced raw boolean mask casts with
   `substrax.math.as_bool_mask` (including `r_squared_adjusted`, `false_discovery_proportion`,
   and `empirical_power`) so `NaN` mask entries evaluate to `False`; hardened `weighted_mean`,

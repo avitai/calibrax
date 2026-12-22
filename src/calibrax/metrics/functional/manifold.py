@@ -32,8 +32,10 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.math import working_float_dtype
 from substrax.solver import nan_when_false
 
+from calibrax.metrics._spd import matrix_inv_sqrtm, matrix_log_spd
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_asinh, safe_norm, safe_root
 from calibrax.metrics.functional._hyperboloid import hyperboloid_haversine_distance
 
@@ -78,23 +80,18 @@ def spd_affine_invariant_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
         >>> spd_affine_invariant_distance(a, a)
         0.0
     """
-    a = jnp.asarray(a, dtype=jnp.float32)
-    b = jnp.asarray(b, dtype=jnp.float32)
+    a_raw = jnp.asarray(a)
+    b_raw = jnp.asarray(b)
+    dtype = working_float_dtype(a_raw, b_raw)
+    a_arr = a_raw.astype(dtype)
+    b_arr = b_raw.astype(dtype)
 
-    # Compute A^{-1/2} via eigendecomposition: A = Q Lambda Q^T
-    eig_vals, eig_vecs = jnp.linalg.eigh(a)
-    eig_vals = jnp.maximum(eig_vals, _EPSILON)
-    a_inv_sqrt = eig_vecs @ jnp.diag(1.0 / jnp.sqrt(eig_vals)) @ eig_vecs.T
-
-    # M = A^{-1/2} B A^{-1/2} -- symmetric, has same eigenvalues as
-    # the generalized problem B v = lambda A v
-    m = a_inv_sqrt @ b @ a_inv_sqrt
-
-    # Eigenvalues of M are the generalized eigenvalues
-    eigenvalues = jnp.linalg.eigvalsh(m)
-    eigenvalues = jnp.maximum(eigenvalues, _EPSILON)
-
-    return jnp.sqrt(jnp.sum(jnp.log(eigenvalues) ** 2))
+    a_inv_sqrt = matrix_inv_sqrtm(a_arr, eps=_EPSILON)
+    # M = A^{-1/2} B A^{-1/2} is SPD with eigenvalues equal to the generalized
+    # eigenvalues of (B, A); ||log(M)||_F == sqrt(sum(log(lambda_i)^2)) while
+    # preserving finite degenerate-eigenvalue and a == b derivatives.
+    m = a_inv_sqrt @ b_arr @ a_inv_sqrt
+    return safe_norm(matrix_log_spd(m, eps=_EPSILON))
 
 
 def spd_log_euclidean_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
@@ -121,28 +118,12 @@ def spd_log_euclidean_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
         >>> spd_log_euclidean_distance(a, a)
         0.0
     """
-    a = jnp.asarray(a, dtype=jnp.float32)
-    b = jnp.asarray(b, dtype=jnp.float32)
-
-    # Matrix log via eigendecomposition: A = Q Lambda Q^T -> log(A) = Q log(Lambda) Q^T
-    log_a = _matrix_log_spd(a)
-    log_b = _matrix_log_spd(b)
-
+    a_raw = jnp.asarray(a)
+    b_raw = jnp.asarray(b)
+    dtype = working_float_dtype(a_raw, b_raw)
+    log_a = matrix_log_spd(a_raw.astype(dtype), eps=_EPSILON)
+    log_b = matrix_log_spd(b_raw.astype(dtype), eps=_EPSILON)
     return safe_norm(log_a - log_b)
-
-
-def _matrix_log_spd(m: jnp.ndarray) -> jnp.ndarray:
-    """Matrix logarithm for SPD matrices via eigendecomposition.
-
-    Args:
-        m: SPD matrix, shape (n, n).
-
-    Returns:
-        Matrix logarithm, shape (n, n).
-    """
-    eigenvalues, eigenvectors = jnp.linalg.eigh(m)
-    log_eigenvalues = jnp.log(jnp.maximum(eigenvalues, _EPSILON))
-    return eigenvectors @ jnp.diag(log_eigenvalues) @ eigenvectors.T
 
 
 def _principal_angles(u: jax.Array, v: jax.Array) -> jax.Array:
