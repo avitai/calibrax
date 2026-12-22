@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.stats import rankdata
 from jax.typing import ArrayLike
+from substrax.math import as_bool_mask, working_float_dtype
 
 from calibrax.metrics._utils import (
     _EPSILON,
@@ -78,13 +79,17 @@ def pearson_correlation(
         1.0
     """
     a_raw = jnp.asarray(a)
-    a_arr = a_raw.ravel()
-    b_arr = jnp.asarray(b).ravel()
+    b_raw = jnp.asarray(b)
+    out_dtype = working_float_dtype(a_raw.dtype, b_raw.dtype)
+    a_flat = a_raw.ravel()
+    b_flat = b_raw.ravel()
+    a_arr = a_flat if a_flat.dtype == out_dtype else a_flat.astype(out_dtype)
+    b_arr = b_flat if b_flat.dtype == out_dtype else b_flat.astype(out_dtype)
     if a_arr.size != b_arr.size:
         raise ValueError(f"Shape mismatch: a has {a_arr.size} elements, b has {b_arr.size}")
     if mask is None and weights is None:
         if a_arr.size == 0:
-            return jnp.array(jnp.nan, dtype=jnp.result_type(a_arr.dtype, b_arr.dtype, jnp.float32))
+            return jnp.array(jnp.nan, dtype=out_dtype)
         # The unweighted path expresses "no weights" by not having any, rather than by
         # multiplying through a vector of ones. Both the cost and the answer turn on that:
         # routing it through `sample_weights` and `weighted_mean` moved the result by up to
@@ -95,18 +100,15 @@ def pearson_correlation(
         b_centered = b_arr - jnp.mean(b_arr)
         cov = jnp.sum(a_centered * b_centered)
         return cov / (
-            safe_root(jnp.sum(a_centered**2)) * safe_root(jnp.sum(b_centered**2)) + _EPSILON
+            safe_root(jnp.sum(jnp.square(a_centered))) * safe_root(jnp.sum(jnp.square(b_centered)))
+            + _EPSILON
         )
 
     # Fold the mask and weights at the input's own shape, then flatten alongside the data.
     # Broadcasting against the raveled shape instead would refuse a mask shaped like a
     # multi-dimensional input, which is the shape a caller naturally has.
-    w = sample_weights(mask, weights, a_raw.shape).ravel()
-    flat_mask = (
-        None
-        if mask is None
-        else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), a_raw.shape).ravel()
-    )
+    w = sample_weights(mask, weights, a_raw.shape, dtype=out_dtype).ravel()
+    flat_mask = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), a_raw.shape).ravel()
     # Before any arithmetic, so an excluded NaN reaches neither the moments nor the
     # gradient. The unweighted path returned above, so this always has work to do.
     given = None if weights is None else w
@@ -126,16 +128,20 @@ def _weighted_pearson(a: jax.Array, b: jax.Array, w: jax.Array) -> jax.Array:
     Returns:
         Pearson r; ``NaN`` for a selection with no weight.
     """
-    a_centered = a - weighted_mean(a, w)
-    b_centered = b - weighted_mean(b, w)
-    cov = jnp.sum(w * a_centered * b_centered)
+    out_dtype = working_float_dtype(a.dtype, b.dtype, w.dtype)
+    a_f = a if a.dtype == out_dtype else a.astype(out_dtype)
+    b_f = b if b.dtype == out_dtype else b.astype(out_dtype)
+    w_f = w if w.dtype == out_dtype else w.astype(out_dtype)
+    a_centered = a_f - weighted_mean(a_f, w_f)
+    b_centered = b_f - weighted_mean(b_f, w_f)
+    cov = jnp.sum(w_f * a_centered * b_centered)
     # The guarded root, because an empty selection or a constant input drives these sums
     # to zero, where the plain root's derivative is infinite and `d/dw` comes back non-finite
     # in every entry -- including the elements that were not the problem. The value is the
     # same number at every input; only the derivative at zero differs.
-    std_a = safe_root(jnp.sum(w * a_centered**2))
-    std_b = safe_root(jnp.sum(w * b_centered**2))
-    return nan_when_empty(cov / (std_a * std_b + _EPSILON), w)
+    std_a = safe_root(jnp.sum(w_f * jnp.square(a_centered)))
+    std_b = safe_root(jnp.sum(w_f * jnp.square(b_centered)))
+    return nan_when_empty(cov / (std_a * std_b + _EPSILON), w_f)
 
 
 def spearman_rank_correlation(
@@ -198,15 +204,11 @@ def spearman_rank_correlation(
         raise ValueError(f"Shape mismatch: a has {a_arr.size} elements, b has {b_arr.size}")
     if mask is None and weights is None:
         if a_arr.size == 0:
-            return jnp.array(jnp.nan, dtype=jnp.result_type(a_arr.dtype, b_arr.dtype, jnp.float32))
+            return jnp.array(jnp.nan, dtype=working_float_dtype(a_arr.dtype, b_arr.dtype))
         return pearson_correlation(rankdata(a_arr), rankdata(b_arr))
     # Fold at the input's shape and flatten alongside the data, as the other statistics do.
     w = sample_weights(mask, weights, a_raw.shape).ravel()
-    flat_mask = (
-        None
-        if mask is None
-        else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), a_raw.shape).ravel()
-    )
+    flat_mask = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), a_raw.shape).ravel()
     # An excluded element is replaced before ranking, so a NaN there reaches no rank. Its
     # weight is zero, so it adds nothing to any group and no rank moves.
     given = None if weights is None else w
@@ -278,13 +280,17 @@ def kendall_tau(
         1.0
     """
     a_raw = jnp.asarray(a)
-    a_arr = a_raw.ravel()
-    b_arr = jnp.asarray(b).ravel()
+    b_raw = jnp.asarray(b)
+    out_dtype = working_float_dtype(a_raw.dtype, b_raw.dtype)
+    a_flat = a_raw.ravel()
+    b_flat = b_raw.ravel()
+    a_arr = a_flat if a_flat.dtype == out_dtype else a_flat.astype(out_dtype)
+    b_arr = b_flat if b_flat.dtype == out_dtype else b_flat.astype(out_dtype)
     if a_arr.size != b_arr.size:
         raise ValueError(f"Shape mismatch: a has {a_arr.size} elements, b has {b_arr.size}")
     n = a_arr.shape[0]
     if mask is None and weights is None and n == 0:
-        return jnp.array(jnp.nan, dtype=jnp.result_type(a_arr.dtype, b_arr.dtype, jnp.float32))
+        return jnp.array(jnp.nan, dtype=out_dtype)
 
     # Fold the mask and weights first, where there are any, and neutralise the excluded
     # elements before the differences are formed. Doing it afterwards would mean every
@@ -293,13 +299,11 @@ def kendall_tau(
     pair_scale = (
         None
         if mask is None and weights is None
-        else sample_weights(mask, weights, a_raw.shape).ravel()
+        else sample_weights(mask, weights, a_raw.shape, dtype=out_dtype).ravel()
     )
     if pair_scale is not None:
         flat_mask = (
-            None
-            if mask is None
-            else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), a_raw.shape).ravel()
+            None if mask is None else jnp.broadcast_to(as_bool_mask(mask), a_raw.shape).ravel()
         )
         given = None if weights is None else pair_scale
         a_arr = substitute_excluded(a_arr, flat_mask, given)
@@ -316,8 +320,8 @@ def kendall_tau(
     if pair_scale is None:
         concordant_minus_discordant = jnp.sum(jnp.where(upper, agreement, 0.0))
         total_pairs = n * (n - 1) / 2
-        tied_in_a = jnp.sum(upper & (a_diff == 0))
-        tied_in_b = jnp.sum(upper & (b_diff == 0))
+        tied_in_a = jnp.sum(upper & (a_diff == 0)).astype(out_dtype)
+        tied_in_b = jnp.sum(upper & (b_diff == 0)).astype(out_dtype)
         # Spelled exactly as it was before the weighted path existed, and kept in this
         # branch rather than shared below, so the unweighted compiled graph does not move.
         # Nothing here can reach the root's singularity: `total_pairs` is a positive
@@ -399,7 +403,7 @@ def concordance_correlation(
         raise ValueError(f"Shape mismatch: a has {a_arr.size} elements, b has {b_arr.size}")
     if mask is None and weights is None:
         if a_arr.size == 0:
-            return jnp.array(jnp.nan, dtype=jnp.result_type(a_arr.dtype, b_arr.dtype, jnp.float32))
+            return jnp.array(jnp.nan, dtype=working_float_dtype(a_arr.dtype, b_arr.dtype))
         # As in `pearson_correlation`: the ones vector is neither free nor bit-neutral.
         # Measured against the pre-weights implementation, routing this path through it
         # moved the result by up to 2 float32 ULP and took an eager call from 424
@@ -411,11 +415,7 @@ def concordance_correlation(
         return 2.0 * cov / (denom + _EPSILON)
 
     w = sample_weights(mask, weights, a_raw.shape).ravel()
-    flat_mask = (
-        None
-        if mask is None
-        else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), a_raw.shape).ravel()
-    )
+    flat_mask = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), a_raw.shape).ravel()
     # Before any arithmetic, so an excluded NaN reaches neither the moments nor the
     # gradient. The unweighted path returned above, so this always has work to do.
     given = None if weights is None else w

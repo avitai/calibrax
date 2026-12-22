@@ -37,6 +37,7 @@ import jax.numpy as jnp
 import jax.scipy.linalg as jsp_linalg
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.math import working_float_dtype
 from substrax.solver import guard_unconverged_tangents, nan_when_false, Status
 
 from calibrax.core._validation import validate_scalar_numeric
@@ -553,8 +554,7 @@ def _validate_uot_hyperparams(
 def _resolve_uot_dtype(*arrays: jax.Array | None) -> jnp.dtype:
     """Promote all present UOT input arrays to a common floating dtype at least ``float32``."""
     present = [arr for arr in arrays if arr is not None]
-    with jax.numpy_dtype_promotion("standard"):
-        return jnp.promote_types(jnp.result_type(*present), jnp.float32)
+    return working_float_dtype(*present)
 
 
 def unbalanced_sinkhorn_plan(  # noqa: DOC502, DOC503, PLR0913

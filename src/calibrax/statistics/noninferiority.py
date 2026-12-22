@@ -19,8 +19,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
+import jax
 import jax.numpy as jnp
-import numpy as np
 from scipy.optimize import brentq
 from scipy.stats import binomtest, norm
 
@@ -319,12 +319,13 @@ def evaluate_promotion_policy(
     adjusted_map: dict[str, float] = {}
     rollback: list[str] = []
     if reg_pvals:
-        adjusted_arr = np.asarray(
-            holm_bonferroni_adjust(jnp.asarray(reg_pvals, dtype=jnp.float32)), dtype=np.float64
-        )
-        for pop_id, adj_p in zip(reg_ids, adjusted_arr.tolist(), strict=True):
-            adjusted_map[pop_id] = float(adj_p)
-            if float(adj_p) <= alpha_rollback:
+        # Run the shared Holm-Bonferroni kernel under scoped float64 so rollback
+        # boundaries near alpha_rollback (e.g. 0.05 / 3) are never quantized in float32.
+        with jax.enable_x64(True):
+            adjusted_arr = holm_bonferroni_adjust(jnp.asarray(reg_pvals, dtype=jnp.float64))
+        for pop_id, adj_p in zip(reg_ids, [float(v) for v in adjusted_arr], strict=True):
+            adjusted_map[pop_id] = adj_p
+            if adj_p <= alpha_rollback:
                 rollback.append(pop_id)
 
     if rollback:

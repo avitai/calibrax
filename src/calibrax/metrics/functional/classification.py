@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
@@ -372,9 +373,7 @@ def softmax_cross_entropy(
         # shape and restore the trailing axis -- an excluded element zeroes its own row
         # and no other, leaving the kept rows bit-identical.
         row_mask = (
-            None
-            if mask is None
-            else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), targets.shape)[..., None]
+            None if mask is None else jnp.broadcast_to(as_bool_mask(mask), targets.shape)[..., None]
         )
         scores = substitute_excluded(
             scores,
@@ -405,7 +404,8 @@ def _tied_runs(
         The labels in descending score order, and per record the true positives and false
         positives at the end of its run and the positives within its run.
     """
-    scores = jnp.asarray(predictions).ravel()
+    scores_raw = jnp.asarray(predictions).ravel()
+    scores = scores_raw.astype(jnp.int8) if scores_raw.dtype == jnp.bool_ else scores_raw
     labels = jnp.asarray(targets).astype(jnp.int32).ravel()
     keys, ordered = lax.sort_key_val(-scores, labels)
     size = keys.size
@@ -440,10 +440,18 @@ def roc_auc(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
         AUC-ROC as a scalar value.
     """
     ordered, true_positives, _, run_positives = _tied_runs(predictions, targets)
+    out_dtype = working_float_dtype(jnp.asarray(predictions).dtype)
+    ordered_f = ordered.astype(out_dtype)
+    tp_f = true_positives.astype(out_dtype)
+    rp_f = run_positives.astype(out_dtype)
     positives = jnp.sum(ordered)
     negatives = ordered.size - positives
-    above_or_tied = (true_positives - 0.5 * run_positives) / jnp.maximum(positives, 1)
-    area = jnp.sum((1 - ordered) * above_or_tied) / jnp.maximum(negatives, 1)
+    pos_f = jnp.maximum(positives, 1).astype(out_dtype)
+    neg_f = jnp.maximum(negatives, 1).astype(out_dtype)
+    half = jnp.asarray(0.5, dtype=out_dtype)
+    one = jnp.asarray(1.0, dtype=out_dtype)
+    above_or_tied = (tp_f - half * rp_f) / pos_f
+    area = jnp.sum((one - ordered_f) * above_or_tied) / neg_f
     return nan_when_false((positives > 0) & (negatives > 0), area)
 
 
@@ -466,9 +474,14 @@ def average_precision(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
         Average precision as a scalar value.
     """
     ordered, true_positives, false_positives, _ = _tied_runs(predictions, targets)
+    out_dtype = working_float_dtype(jnp.asarray(predictions).dtype)
+    ordered_f = ordered.astype(out_dtype)
+    tp_f = true_positives.astype(out_dtype)
+    fp_f = false_positives.astype(out_dtype)
     positives = jnp.sum(ordered)
-    precision_at_run_end = true_positives / (true_positives + false_positives)
-    return jnp.sum(ordered * precision_at_run_end) / jnp.maximum(positives, 1)
+    pos_f = jnp.maximum(positives, 1).astype(out_dtype)
+    precision_at_run_end = tp_f / (tp_f + fp_f)
+    return jnp.sum(ordered_f * precision_at_run_end) / pos_f
 
 
 def log_loss(
@@ -675,7 +688,7 @@ def delta_auprc(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
     if s_raw.ndim != 1 or y_raw.ndim != 1 or s_raw.shape != y_raw.shape:
         msg = f"predictions and targets must share 1D shape; got {s_raw.shape} and {y_raw.shape}."
         raise ValueError(msg)
-    dtype = jnp.result_type(s_raw.dtype, y_raw.dtype, jnp.float32)
+    dtype = working_float_dtype(s_raw.dtype, y_raw.dtype)
     if s_raw.shape[0] == 0:
         return jnp.asarray(jnp.nan, dtype=dtype)
 

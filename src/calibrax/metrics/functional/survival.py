@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
@@ -38,7 +39,7 @@ def _validate_binary_events(event_indicator: ArrayLike) -> tuple[jax.Array, jax.
         return raw, jnp.array(True)
     if jnp.issubdtype(raw.dtype, jnp.integer):
         return raw == 1, jnp.all((raw == 0) | (raw == 1))
-    ev_f = raw.astype(jnp.result_type(raw.dtype, jnp.float32))
+    ev_f = raw.astype(working_float_dtype(raw.dtype))
     return ev_f == 1.0, jnp.all((ev_f == 0.0) | (ev_f == 1.0))
 
 
@@ -95,13 +96,13 @@ def harrell_c_index(
             raise ValueError(
                 f"Shape mismatch: lower has {lo_raw.size} elements, upper has {hi_raw.size}"
             )
-        out_dtype = jnp.result_type(pred_raw.dtype, lo_raw.dtype, hi_raw.dtype, jnp.float32)
+        out_dtype = working_float_dtype(pred_raw.dtype, lo_raw.dtype, hi_raw.dtype)
         pred = pred_raw.astype(out_dtype)
         lo = lo_raw.astype(out_dtype)
         hi = hi_raw.astype(out_dtype)
         valid_ev = jnp.array(True)
     elif event_indicator is not None:
-        out_dtype = jnp.result_type(pred_raw.dtype, lo_raw.dtype, jnp.float32)
+        out_dtype = working_float_dtype(pred_raw.dtype, lo_raw.dtype)
         pred = pred_raw.astype(out_dtype)
         lo = lo_raw.astype(out_dtype)
         ev, valid_ev = _validate_binary_events(event_indicator)
@@ -111,7 +112,7 @@ def harrell_c_index(
             )
         hi = jnp.where(ev, lo, jnp.asarray(jnp.inf, dtype=out_dtype))
     else:
-        out_dtype = jnp.result_type(pred_raw.dtype, lo_raw.dtype, jnp.float32)
+        out_dtype = working_float_dtype(pred_raw.dtype, lo_raw.dtype)
         pred = pred_raw.astype(out_dtype)
         lo = lo_raw.astype(out_dtype)
         hi = lo
@@ -214,16 +215,16 @@ def reverse_kaplan_meier(
 
     obs_f_dtype = obs_raw.dtype if jnp.issubdtype(obs_raw.dtype, jnp.floating) else jnp.float32
     if eval_times is None:
-        out_dtype = jnp.result_type(obs_f_dtype, jnp.float32)
+        out_dtype = working_float_dtype(obs_f_dtype)
         q_raw = obs_raw.astype(out_dtype)
     else:
         q_check = jnp.asarray(eval_times)
         if isinstance(eval_times, int | float):
-            out_dtype = jnp.result_type(obs_f_dtype, eval_times, jnp.float32)
+            out_dtype = working_float_dtype(obs_f_dtype, eval_times)
         elif jnp.issubdtype(q_check.dtype, jnp.floating):
-            out_dtype = jnp.result_type(obs_f_dtype, q_check.dtype, jnp.float32)
+            out_dtype = working_float_dtype(obs_f_dtype, q_check.dtype)
         else:
-            out_dtype = jnp.result_type(obs_f_dtype, jnp.float32)
+            out_dtype = working_float_dtype(obs_f_dtype)
         q_raw = q_check.astype(out_dtype)
 
     if obs_flat.size == 0:
@@ -281,13 +282,13 @@ def uno_c_index(
     pred_raw = jnp.asarray(scores).ravel()
     time_raw = jnp.asarray(observed_time).ravel()
     if horizon is None:
-        out_dtype = jnp.result_type(pred_raw.dtype, time_raw.dtype, jnp.float32)
+        out_dtype = working_float_dtype(pred_raw.dtype, time_raw.dtype)
         tau = None
     else:
         eager_horizon, tau_raw = validate_scalar_numeric(horizon, name="horizon")
         if eager_horizon is not None and eager_horizon <= 0.0:
             raise ValueError(f"horizon must be positive, got {horizon}")
-        out_dtype = jnp.result_type(pred_raw.dtype, time_raw.dtype, tau_raw, jnp.float32)
+        out_dtype = working_float_dtype(pred_raw.dtype, time_raw.dtype, tau_raw)
         tau = tau_raw.astype(out_dtype)
 
     pred = pred_raw.astype(out_dtype)
@@ -358,7 +359,7 @@ def censored_coverage_bounds(
     """
     lo_raw = jnp.asarray(lower_pred).ravel()
     obs_raw = jnp.asarray(observed_time).ravel()
-    out_dtype = jnp.result_type(lo_raw.dtype, obs_raw.dtype, jnp.float32)
+    out_dtype = working_float_dtype(lo_raw.dtype, obs_raw.dtype)
     lo = lo_raw.astype(out_dtype)
     obs = obs_raw.astype(out_dtype)
     ev, valid_ev = _validate_binary_events(event_indicator)
@@ -430,9 +431,7 @@ def interval_censored_coverage_bounds(
             f"Shape mismatch: pred_lower={p_lo_raw.shape}, pred_upper={p_hi_raw.shape}, "
             f"obs_lower={o_lo_raw.shape}, obs_upper={o_hi_raw.shape}"
         )
-    out_dtype = jnp.result_type(
-        p_lo_raw.dtype, p_hi_raw.dtype, o_lo_raw.dtype, o_hi_raw.dtype, jnp.float32
-    )
+    out_dtype = working_float_dtype(p_lo_raw.dtype, p_hi_raw.dtype, o_lo_raw.dtype, o_hi_raw.dtype)
     p_lo = p_lo_raw.astype(out_dtype).ravel()
     p_hi = p_hi_raw.astype(out_dtype).ravel()
     o_lo = o_lo_raw.astype(out_dtype).ravel()
@@ -445,7 +444,7 @@ def interval_censored_coverage_bounds(
     if mask is None:
         keep = jnp.ones(p_lo.shape, dtype=bool)
     else:
-        mask_arr = jnp.asarray(mask, dtype=bool)
+        mask_arr = as_bool_mask(mask)
         if mask_arr.shape != p_lo_raw.shape:
             raise ValueError(f"Shape mismatch: mask={mask_arr.shape}, pred_lower={p_lo_raw.shape}")
         keep = mask_arr.ravel()

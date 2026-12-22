@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import image as jax_image, lax
 from jax.typing import ArrayLike, DTypeLike
+from substrax.math import working_float_dtype
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays
 
@@ -212,8 +213,7 @@ def ssim(
     """
     pred_arr = jnp.asarray(predictions)
     tgt_arr = jnp.asarray(targets)
-    with jax.numpy_dtype_promotion("standard"):
-        work_dtype = jnp.result_type(pred_arr, tgt_arr, jnp.float32)
+    work_dtype = working_float_dtype(pred_arr, tgt_arr)
     predictions = pred_arr.astype(work_dtype)
     targets = tgt_arr.astype(work_dtype)
 

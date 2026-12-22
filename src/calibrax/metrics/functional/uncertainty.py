@@ -23,6 +23,7 @@ import jax.numpy as jnp
 from jax.scipy.stats.norm import cdf as _norm_cdf
 from jax.typing import ArrayLike
 from scipy import stats
+from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays
@@ -389,7 +390,7 @@ def risk_coverage_curve(
             f"got {conf_raw.shape} and {err_raw.shape}."
         )
         raise ValueError(msg)
-    dtype = jnp.result_type(conf_raw, err_raw, jnp.float32)
+    dtype = working_float_dtype(conf_raw, err_raw)
     conf_f = conf_raw.astype(dtype)
     err_f = err_raw.astype(dtype)
     n = conf_f.shape[0]
@@ -505,14 +506,14 @@ def interval_violation_rate(  # noqa: DOC502  # raised by _prepare_interval_arra
         ValueError: If ``predictions``, ``lower``, and ``upper`` differ in shape.
     """
     lo_raw, hi_raw, pred_raw = _prepare_interval_arrays(lower, upper, predictions)
-    dtype = jnp.result_type(lo_raw.dtype, hi_raw.dtype, pred_raw.dtype, jnp.float32)
+    dtype = working_float_dtype(lo_raw.dtype, hi_raw.dtype, pred_raw.dtype)
     lo = lo_raw.astype(dtype)
     hi = hi_raw.astype(dtype)
     pred = pred_raw.astype(dtype)
     keep = (
         jnp.ones(pred.shape, dtype=bool)
         if mask is None
-        else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), pred.shape)
+        else jnp.broadcast_to(as_bool_mask(mask), pred.shape)
     )
     has_nan = jnp.any(keep & (jnp.isnan(pred) | jnp.isnan(lo) | jnp.isnan(hi)))
     inverted = jnp.any(keep & (lo > hi))

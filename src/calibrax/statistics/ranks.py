@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax.typing import ArrayLike
+from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.core._validation import validate_scalar_numeric
@@ -382,7 +383,7 @@ def _midranks_kernel(
 ) -> jax.Array:
     """Weighted average mid-ranks (R Hmisc ``wtd.rank`` / ``scipy.stats.rankdata``)."""
     size = values.size
-    out_dtype = jnp.result_type(values.dtype, weights.dtype, jnp.float32)
+    out_dtype = working_float_dtype(values.dtype, weights.dtype)
     if size == 0:
         return jnp.empty((0,), dtype=out_dtype)
 
@@ -393,7 +394,7 @@ def _midranks_kernel(
         effective_included = None
     else:
         base_included = (
-            jnp.ones((size,), dtype=bool) if included is None else jnp.asarray(included, dtype=bool)
+            jnp.ones((size,), dtype=bool) if included is None else as_bool_mask(included)
         )
         effective_included = (
             base_included & ~jnp.isnan(values) if nan_policy == "omit" else base_included
@@ -471,19 +472,16 @@ def midranks(
         raise ValueError(f"nan_policy must be 'propagate' or 'omit', got {nan_policy!r}")
     arr = jnp.asarray(values)
     flat_values = arr.ravel()
-    w_dtype = jnp.result_type(
+    w_dtype = working_float_dtype(
         arr.dtype,
         jnp.float32 if weights is None else jnp.asarray(weights).dtype,
-        jnp.float32,
     )
     flat_weights = (
         jnp.ones(flat_values.shape, dtype=w_dtype)
         if weights is None
         else jnp.broadcast_to(jnp.asarray(weights, dtype=w_dtype), arr.shape).ravel()
     )
-    flat_mask = (
-        None if mask is None else jnp.broadcast_to(jnp.asarray(mask, dtype=bool), arr.shape).ravel()
-    )
+    flat_mask = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), arr.shape).ravel()
     ranks = _midranks_kernel(
         flat_values,
         flat_weights,
