@@ -31,17 +31,21 @@ from calibrax.metrics.functional._unbalanced_sinkhorn import (
 from calibrax.metrics.functional.image import ssim
 
 
-def _traces(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
-    """Both gathers as float32 ``(n_traces, n_time)`` arrays of the same shape.
+def _inexact_pair(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
+    """Prepare matched-shape arrays preserving float64 when provided."""
+    p_arr = jnp.asarray(predictions)
+    t_arr = jnp.asarray(targets)
+    with jax.numpy_dtype_promotion("standard"):
+        work_dtype = jnp.result_type(p_arr, t_arr, jnp.float32)
+    return _prepare_arrays(p_arr, t_arr, dtype=work_dtype)
 
-    Args:
-        predictions: Predicted gather, shape ``(..., n_time)``.
-        targets: Observed gather, the same shape.
 
-    Returns:
-        The two gathers, one trace per row.
-    """
-    pred, target = _prepare_arrays(predictions, targets, dtype=jnp.float32)
+def _inexact_traces(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
+    """Prepare ``(n_traces, n_time)`` gathers preserving float64 when provided."""
+    pred, target = _inexact_pair(predictions, targets)
+    if pred.ndim < 1 or pred.shape[-1] < 1:
+        msg = f"Seismic gathers require at least 1 time sample, got shape {pred.shape}"
+        raise ValueError(msg)
     return pred.reshape(-1, pred.shape[-1]), target.reshape(-1, target.shape[-1])
 
 
@@ -71,7 +75,7 @@ def seismic_l2_misfit(predictions: ArrayLike, targets: ArrayLike) -> jax.Array: 
         >>> float(seismic_l2_misfit(d, d))
         0.0
     """
-    pred, target = _prepare_arrays(predictions, targets, dtype=jnp.float32)
+    pred, target = _inexact_pair(predictions, targets)
     return jnp.mean(jnp.square(pred - target))
 
 
@@ -102,7 +106,7 @@ def seismic_l2_misfit_normalized(predictions: ArrayLike, targets: ArrayLike) -> 
         >>> float(seismic_l2_misfit_normalized(d, d))
         0.0
     """
-    pred, target = _prepare_arrays(predictions, targets, dtype=jnp.float32)
+    pred, target = _inexact_pair(predictions, targets)
     return safe_divide(jnp.mean(jnp.square(pred - target)), jnp.mean(jnp.square(target)))
 
 
@@ -134,7 +138,7 @@ def seismic_relative_model_misfit(predictions: ArrayLike, targets: ArrayLike) ->
         >>> float(seismic_relative_model_misfit(m, m))
         0.0
     """
-    pred, target = _prepare_arrays(predictions, targets, dtype=jnp.float32)
+    pred, target = _inexact_pair(predictions, targets)
     return safe_divide(safe_norm(pred - target), safe_norm(target))
 
 
@@ -195,7 +199,7 @@ def seismic_cross_correlation_misfit(predictions: ArrayLike, targets: ArrayLike)
         >>> float(seismic_cross_correlation_misfit(d, d))
         0.0
     """
-    pred, target = _traces(predictions, targets)
+    pred, target = _inexact_traces(predictions, targets)
     return jnp.mean(jax.vmap(_ncc_misfit_trace)(target, pred))
 
 
@@ -232,8 +236,7 @@ def seismic_velocity_ssim_misfit(
         >>> float(seismic_velocity_ssim_misfit(m, m))
         0.0
     """
-    pred = jnp.asarray(predictions, dtype=jnp.float32)
-    target = jnp.asarray(targets, dtype=jnp.float32)
+    pred, target = _inexact_pair(predictions, targets)
     if max_val is None:
         max_val = jnp.maximum(jnp.max(target) - jnp.min(target), _EPSILON)
     return 1.0 - ssim(pred, target, max_val=max_val)
@@ -460,7 +463,7 @@ def seismic_wasserstein2_misfit(
     if not dt > 0:
         msg = f"the sample spacing dt must be positive, got {dt!r}"
         raise ValueError(msg)
-    pred, target = _traces(predictions, targets)
+    pred, target = _inexact_traces(predictions, targets)
     if c is None:
         buffer = lax.stop_gradient(jnp.sum(jnp.abs(target))) if normalization == "linear" else 0.0
     else:
@@ -560,26 +563,13 @@ def seismic_soft_dtw_misfit(  # noqa: DOC502  # the shape refusal is raised by _
     if not gamma > 0:
         msg = f"seismic_soft_dtw_misfit needs a positive temperature gamma, got {gamma!r}"
         raise ValueError(msg)
-    pred, target = _traces(predictions, targets)
+    pred, target = _inexact_traces(predictions, targets)
 
     def divergence(p: jax.Array, t: jax.Array) -> jax.Array:
         own = 0.5 * (_soft_dtw(p, p, gamma) + _soft_dtw(t, t, gamma))
         return jnp.maximum(_soft_dtw(p, t, gamma) - own, 0.0)
 
     return jnp.mean(jax.vmap(divergence)(pred, target))
-
-
-def _inexact_traces(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
-    """Prepare ``(n_traces, n_time)`` gathers preserving float64 when provided."""
-    p_arr = jnp.asarray(predictions)
-    t_arr = jnp.asarray(targets)
-    with jax.numpy_dtype_promotion("standard"):
-        work_dtype = jnp.result_type(p_arr, t_arr, jnp.float32)
-    pred, target = _prepare_arrays(p_arr, t_arr, dtype=work_dtype)
-    if pred.ndim < 1 or pred.shape[-1] < 1:
-        msg = f"Seismic gathers require at least 1 time sample, got shape {pred.shape}"
-        raise ValueError(msg)
-    return pred.reshape(-1, pred.shape[-1]), target.reshape(-1, target.shape[-1])
 
 
 def _hilbert_analytic_signal(traces: jax.Array) -> jax.Array:

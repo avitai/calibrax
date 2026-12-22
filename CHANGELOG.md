@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `calibrax.metrics.functional.seismic` and `calibrax.metrics.functional.image.ssim`: preserve
+  `float64` precision (under `jax.enable_x64(True)` and `jax.numpy_dtype_promotion("strict")`)
+  across `seismic_l2_misfit`, `seismic_l2_misfit_normalized`, `seismic_relative_model_misfit`,
+  `seismic_cross_correlation_misfit`, `seismic_velocity_ssim_misfit`,
+  `seismic_wasserstein2_misfit`, `seismic_soft_dtw_misfit`, and `ssim` instead of downcasting
+  to `float32`.
+
 ## [0.1.36] - 2026-12-21
 
 ### Added
