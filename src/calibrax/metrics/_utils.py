@@ -10,8 +10,10 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike, DTypeLike
 from substrax.math import (
+    as_bool_mask,
     floor_at,
     pow2_divisor,
+    promote_dtypes,
     safe_asinh,
     safe_divide,
     safe_hypot,
@@ -19,6 +21,7 @@ from substrax.math import (
     safe_norm,
     safe_root,
     scaled_norm,
+    working_float_dtype,
 )
 from substrax.solver import nan_when_false
 
@@ -205,9 +208,11 @@ _MULTIVARIATE_ENSEMBLE_NDIM = 3
 def _promote_working_float(*arrays: jax.Array) -> tuple[jax.Array, ...]:
     """Promote converted JAX arrays to a common floating dtype of at least ``float32``.
 
-    Upcasts half-precision (``float16``, ``bfloat16``) and integer arrays to at least ``float32``
-    so reductions and pairwise scores do not overflow or lose mantissa precision in half precision,
-    while keeping explicit ``float32`` inputs in ``float32`` and preserving ``float64`` (including
+    Delegates to :func:`substrax.math.promote_dtypes` and
+    :func:`substrax.math.working_float_dtype`: narrow floating-point (``float16``,
+    ``bfloat16``) and integer arrays upcast to at least ``float32`` so reductions and
+    pairwise scores do not overflow or lose mantissa precision in half precision, while
+    keeping explicit ``float32`` inputs in ``float32`` and preserving ``float64`` (including
     weakly typed floats and integers when ``jax.enable_x64(True)`` is active).
 
     Args:
@@ -216,8 +221,7 @@ def _promote_working_float(*arrays: jax.Array) -> tuple[jax.Array, ...]:
     Returns:
         Tuple of JAX arrays cast to their promoted working floating dtype.
     """
-    with jax.numpy_dtype_promotion("standard"):
-        dtype = jnp.promote_types(jnp.result_type(*arrays, 0.0), jnp.float32)
+    dtype = working_float_dtype(promote_dtypes(*arrays, 0.0))
     return tuple(arr if arr.dtype == dtype else arr.astype(dtype) for arr in arrays)
 
 
@@ -598,14 +602,14 @@ def substitute_excluded(
         ``values`` with the excluded elements set to zero.
     """
     if weights is None:
-        return values if mask is None else jnp.where(mask, values, 0.0)
+        return values if mask is None else jnp.where(mask, values, values.dtype.type(0))
     # A zero weight alone is no reason to substitute: the element is an observation
     # carrying weight zero, and `d/dw_i` there is its contribution. Only a value that
     # would survive the multiply as a NaN has to go.
-    drop = (weights == 0.0) & ~jnp.isfinite(values)
+    drop = (weights == weights.dtype.type(0)) & ~jnp.isfinite(values)
     if mask is not None:
         drop = drop | ~mask
-    return jnp.where(drop, 0.0, values)
+    return jnp.where(drop, values.dtype.type(0), values)
 
 
 def _validate_per_sample_shape(
@@ -662,7 +666,7 @@ def sample_keep_mask(  # noqa: DOC502  # raised by _validate_per_sample_shape
     """
     resolved_shape = (arrays[0].shape[0],) if sample_shape is None else sample_shape
     field_shape = arrays[0].shape
-    keep = None if mask is None else jnp.asarray(mask, dtype=bool)
+    keep = None if mask is None else as_bool_mask(mask)
     if keep is not None:
         _validate_per_sample_shape(
             keep, label="mask", sample_shape=resolved_shape, field_shape=field_shape
@@ -682,7 +686,7 @@ def sample_keep_mask(  # noqa: DOC502  # raised by _validate_per_sample_shape
     rows_finite = jnp.ones((n_flat,), dtype=bool)
     for arr in arrays:
         rows_finite = rows_finite & jnp.all(jnp.isfinite(arr.reshape(n_flat, -1)), axis=1)
-    keep_samples = (folded_w != 0.0) | rows_finite.reshape(resolved_shape)
+    keep_samples = (folded_w != folded_w.dtype.type(0)) | rows_finite.reshape(resolved_shape)
     if keep is not None:
         keep_samples = keep_samples & jnp.broadcast_to(keep, resolved_shape)
     return keep_samples
@@ -786,13 +790,14 @@ def excluded_difference(
     if weights is None:
         if mask is None:
             return difference
-        keep = jnp.broadcast_to(jnp.asarray(mask, dtype=bool), difference.shape)
-        return jnp.where(keep, difference, 0.0)
-    zero_weight = jnp.broadcast_to(jnp.asarray(weights), difference.shape) == 0.0
+        keep = jnp.broadcast_to(as_bool_mask(mask), difference.shape)
+        return jnp.where(keep, difference, difference.dtype.type(0))
+    w_arr = jnp.broadcast_to(jnp.asarray(weights), difference.shape)
+    zero_weight = w_arr == w_arr.dtype.type(0)
     drop = zero_weight & ~jnp.isfinite(difference)
     if mask is not None:
-        drop = drop | ~jnp.broadcast_to(jnp.asarray(mask, dtype=bool), difference.shape)
-    return jnp.where(drop, 0.0, difference)
+        drop = drop | ~jnp.broadcast_to(as_bool_mask(mask), difference.shape)
+    return jnp.where(drop, difference.dtype.type(0), difference)
 
 
 def reduce_values(

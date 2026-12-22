@@ -12,7 +12,7 @@ from flax import nnx
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 from substrax.testing import TraceCounter
-from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics import MetricRegistry
 from calibrax.metrics.functional.divergence import wasserstein_1d
@@ -413,3 +413,254 @@ class TestRmsd:
         assert bool(jnp.allclose(matrix, matrix.T, atol=1e-5))
         assert bool(jnp.allclose(jnp.diag(matrix), 0.0, atol=1e-5))
         assert matrix[0, 1] == pytest.approx(float(rmsd(coords[0], coords[1])), abs=1e-5)
+
+
+class TestGeometricStrictDtypeAndPrecision:
+    """Strict-promotion, float64 precision, overflow, and masked-NaN tests for geometric metrics."""
+
+    @staticmethod
+    def _ref_rmsd(x_in: jax.Array, y_in: jax.Array) -> jax.Array:
+        cx = x_in - jnp.mean(x_in, axis=0, keepdims=True)
+        cy = y_in - jnp.mean(y_in, axis=0, keepdims=True)
+        return jnp.sqrt(jnp.mean(jnp.sum((cx - cy) ** 2, axis=-1)))
+
+    def test_chamfer_and_hausdorff_exact_zero_float64_scale_and_finite_grad(self) -> None:
+        """Chamfer and Hausdorff preserve float64, hit exact 0.0, scale cleanly, and have 0 grad."""
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+            jax.debug_nans(True),
+            jax.debug_infs(True),
+        ):
+            base = jnp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=jnp.float64)
+            pert = base + jnp.array(
+                [[1e-9, 0.0, 0.0], [0.0, 1e-9, 0.0], [0.0, 0.0, 1e-9]], dtype=jnp.float64
+            )
+            # Identical point sets give exact 0.0 with finite zero gradient (no sqrt(eps) bias).
+            assert chamfer_distance(base, base).dtype == jnp.float64
+            assert float(chamfer_distance(base, base)) == 0.0
+            assert float(directed_hausdorff(base, base)) == 0.0
+            assert float(hausdorff_distance(base, base)) == 0.0
+            grad_cd = jax.grad(chamfer_distance)(base, base)
+            grad_hd = jax.grad(hausdorff_distance)(base, base)
+            assert grad_cd.dtype == jnp.float64
+            assert grad_hd.dtype == jnp.float64
+            assert bool(jnp.all(grad_cd == 0.0))
+            assert bool(jnp.all(grad_hd == 0.0))
+
+            # 1e-9 perturbation vanishes under float32 truncation but is resolved in float64.
+            expected = jnp.asarray(1e-9, dtype=jnp.float64)
+            cd_val = chamfer_distance(base, pert)
+            dh_val = directed_hausdorff(base, pert)
+            hd_val = hausdorff_distance(base, pert)
+            assert cd_val.dtype == jnp.float64
+            assert dh_val.dtype == jnp.float64
+            assert hd_val.dtype == jnp.float64
+
+            def ref_cd(a_in: jax.Array, b_in: jax.Array) -> jax.Array:
+                diff = a_in[:, None, :] - b_in[None, :, :]
+                d = jnp.sqrt(jnp.sum(diff * diff, axis=-1))
+                return jnp.asarray(0.5, dtype=a_in.dtype) * (
+                    jnp.mean(jnp.min(d, axis=1)) + jnp.mean(jnp.min(d, axis=0))
+                )
+
+            def ref_dh(a_in: jax.Array, b_in: jax.Array) -> jax.Array:
+                diff = a_in[:, None, :] - b_in[None, :, :]
+                return jnp.max(jnp.min(jnp.sqrt(jnp.sum(diff * diff, axis=-1)), axis=1))
+
+            def ref_hd(a_in: jax.Array, b_in: jax.Array) -> jax.Array:
+                return jnp.maximum(ref_dh(a_in, b_in), ref_dh(b_in, a_in))
+
+            assert_forward_error(
+                cd_val,
+                expected,
+                condition=mixed_condition_number(ref_cd, base, pert),
+                what="chamfer float64",
+            )
+            assert_forward_error(
+                dh_val,
+                expected,
+                condition=mixed_condition_number(ref_dh, base, pert),
+                what="directed_hausdorff f64",
+            )
+            assert_forward_error(
+                hd_val,
+                expected,
+                condition=mixed_condition_number(ref_hd, base, pert),
+                what="hausdorff float64",
+            )
+
+            # Extreme float32 scales (1e25 and 1e-25) neither overflow nor underflow via scaled_norm.
+            for scale_lit in (1e25, 1e-25):
+                s32 = jnp.asarray(scale_lit, dtype=jnp.float32)
+                a_s = jnp.array([[0.0, 0.0], [1.0, 0.0]], dtype=jnp.float32) * s32
+                b_s = jnp.array([[0.5, 0.0], [2.0, 0.0]], dtype=jnp.float32) * s32
+                a_s64, b_s64 = a_s.astype(jnp.float64), b_s.astype(jnp.float64)
+                assert_forward_error(
+                    chamfer_distance(a_s, b_s),
+                    ref_cd(a_s64, b_s64),
+                    condition=mixed_condition_number(ref_cd, a_s64, b_s64),
+                    what=f"chamfer scale {scale_lit}",
+                )
+                assert_forward_error(
+                    hausdorff_distance(a_s, b_s),
+                    ref_hd(a_s64, b_s64),
+                    condition=mixed_condition_number(ref_hd, a_s64, b_s64),
+                    what=f"hausdorff scale {scale_lit}",
+                )
+
+            # Narrow floats upcast cleanly to float32 under strict promotion.
+            for narrow in (jnp.bfloat16, jnp.float16):
+                a_n = jnp.array([[0.0, 0.0], [1.0, 0.0]], dtype=narrow)
+                b_n = jnp.array([[0.0, 0.0], [2.0, 0.0]], dtype=narrow)
+                assert chamfer_distance(a_n, b_n).dtype == jnp.float32
+                assert directed_hausdorff(a_n, b_n).dtype == jnp.float32
+                assert hausdorff_distance(a_n, b_n).dtype == jnp.float32
+
+    def test_rmsd_preserves_float64_and_avoids_large_scale_overflow(self) -> None:
+        """``rmsd`` preserves float64 precision and stays finite on 1e25 float32 coordinates."""
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+            jax.debug_nans(True),
+            jax.debug_infs(True),
+        ):
+            a64 = jnp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64)
+            b64 = jnp.array([[0.0, 0.0, 0.0], [1.0 + 2e-9, 0.0, 0.0]], dtype=jnp.float64)
+            val64 = rmsd(a64, b64)
+            assert val64.dtype == jnp.float64
+            cond64 = mixed_condition_number(self._ref_rmsd, a64, b64)
+            assert_forward_error(
+                val64, jnp.asarray(1e-9, dtype=jnp.float64), condition=cond64, what="rmsd float64"
+            )
+
+            # Large scale (1e25 in float32): squaring directly overflows 1e50 -> inf, scaled_norm does not.
+            scale = jnp.asarray(1e25, dtype=jnp.float32)
+            a_big = jnp.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=jnp.float32) * scale
+            b_big = jnp.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]], dtype=jnp.float32) * scale
+            val_big, grad_big = jax.value_and_grad(rmsd)(a_big, b_big)
+            assert val_big.dtype == jnp.float32
+            assert bool(jnp.isfinite(val_big))
+            assert bool(jnp.all(jnp.isfinite(grad_big)))
+            a_big64, b_big64 = a_big.astype(jnp.float64), b_big.astype(jnp.float64)
+            assert_forward_error(
+                val_big,
+                self._ref_rmsd(a_big64, b_big64),
+                condition=mixed_condition_number(self._ref_rmsd, a_big64, b_big64),
+                what="rmsd large-scale float32",
+            )
+
+        # Empty overlap returns inf in the matching working dtype (debug_infs off for expected inf).
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+            jax.debug_nans(True),
+        ):
+            a64_empty = jnp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64)
+            empty64 = rmsd(
+                a64_empty,
+                a64_empty,
+                mask_a=jnp.array([True, False]),
+                mask_b=jnp.array([False, True]),
+            )
+            assert empty64.dtype == jnp.float64
+            assert bool(jnp.isinf(empty64))
+
+    @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64])
+    def test_rmsd_and_pairwise_rmsd_masked_nonfinite_and_outlier_under_strict(
+        self, dtype: jnp.dtype
+    ) -> None:
+        """Masked NaN, Inf, and huge finite outliers sanitize before casting under debug_nans."""
+        with jax.enable_x64(True):
+            # Construct fixtures outside debug_nans so NaN/Inf literals do not fault before call.
+            outlier = 1e4 if dtype == jnp.float16 else 1e30
+            a_raw = jnp.array(
+                [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [jnp.nan, jnp.inf, 0.0], [outlier, 0.0, 0.0]],
+                dtype=dtype,
+            )
+            b_raw = jnp.array(
+                [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, jnp.nan, 0.0], [-outlier, 0.0, 0.0]],
+                dtype=dtype,
+            )
+            mask_bool = jnp.array([True, True, False, False])
+            mask_float_with_nan = jnp.array([1.0, 1.0, jnp.nan, 0.0], dtype=jnp.float32)
+            confs = jnp.stack([a_raw, b_raw], axis=0)
+            masks = jnp.stack([mask_bool, mask_bool], axis=0)
+            expected_dtype = jnp.float64 if dtype == jnp.float64 else jnp.float32
+            a_clean64 = a_raw[:2].astype(jnp.float64)
+            b_clean64 = b_raw[:2].astype(jnp.float64)
+            ref_val = self._ref_rmsd(a_clean64, b_clean64)
+            cond_masked = mixed_condition_number(self._ref_rmsd, a_clean64, b_clean64)
+
+            with (
+                jax.numpy_dtype_promotion("strict"),
+                jax.numpy_rank_promotion("raise"),
+                jax.debug_nans(True),
+                jax.debug_infs(True),
+            ):
+                # Both eager and jitted value_and_grad must stay free of convert_element_type faults.
+                rmsd_vag = jax.value_and_grad(
+                    lambda x: rmsd(x, b_raw, mask_a=mask_bool, mask_b=mask_bool)
+                )
+                for mode, fn in (("eager", rmsd_vag), ("jit", jax.jit(rmsd_vag))):
+                    val, grad_a = fn(a_raw)
+                    assert val.dtype == expected_dtype
+                    assert bool(jnp.isfinite(val))
+                    assert bool(jnp.all(jnp.isfinite(grad_a)))
+                    assert bool(jnp.all(grad_a[2:] == jnp.zeros((), dtype=dtype)))
+                    assert_forward_error(
+                        val, ref_val, condition=cond_masked, what=f"rmsd masked {mode} {dtype}"
+                    )
+
+                # Float mask containing NaN treats NaN as False (excluded), not True.
+                val_fmask = rmsd(a_raw, b_raw, mask_a=mask_float_with_nan, mask_b=mask_bool)
+                assert bool(jnp.isfinite(val_fmask))
+                assert_forward_error(
+                    val_fmask, ref_val, condition=cond_masked, what=f"rmsd float-nan mask {dtype}"
+                )
+
+                # pairwise_rmsd sanitizes masked NaN/Inf before casting in both eager and jit AD.
+                pw_vag = jax.value_and_grad(lambda c: pairwise_rmsd(c, masks)[0, 1])
+                for mode, fn in (("eager", pw_vag), ("jit", jax.jit(pw_vag))):
+                    mat, grad_c = fn(confs)
+                    assert mat.dtype == expected_dtype
+                    assert bool(jnp.isfinite(mat))
+                    assert bool(jnp.all(jnp.isfinite(grad_c)))
+                    assert bool(jnp.all(grad_c[:, 2:] == jnp.zeros((), dtype=dtype)))
+                    assert_forward_error(
+                        mat,
+                        ref_val,
+                        condition=cond_masked,
+                        what=f"pairwise_rmsd masked {mode} {dtype}",
+                    )
+
+    def test_earth_movers_distance_p3_strict_under_x64(self) -> None:
+        """``earth_movers_distance`` with ``p != 2`` traces and differentiates under x64 + strict."""
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+            jax.debug_nans(True),
+            jax.debug_infs(True),
+        ):
+            x = jnp.array([[0.0, 0.0], [2.0, 0.0]], dtype=jnp.float32)
+            y = jnp.array([[1.0, 0.0], [3.0, 0.0]], dtype=jnp.float32)
+            val, grad_x = jax.value_and_grad(lambda a: earth_movers_distance(a, y, p=3.0))(x)
+            assert val.dtype == jnp.float32
+            assert grad_x.dtype == jnp.float32
+            assert bool(jnp.all(jnp.isfinite(grad_x)))
+
+            def ref_emd3(a_in: jax.Array, b_in: jax.Array) -> jax.Array:
+                d = jnp.sqrt(jnp.sum((a_in - b_in) ** 2, axis=-1))
+                return jnp.mean(d**3) ** (1.0 / 3.0)
+
+            x64, y64 = x.astype(jnp.float64), y.astype(jnp.float64)
+            assert_forward_error(
+                val,
+                ref_emd3(x64, y64),
+                condition=mixed_condition_number(ref_emd3, x64, y64),
+                what="emd p=3 strict",
+            )

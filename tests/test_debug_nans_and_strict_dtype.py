@@ -8,7 +8,13 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from calibrax.metrics._utils import nan_when_empty, safe_log
+from calibrax.metrics._utils import (
+    excluded_difference,
+    nan_when_empty,
+    safe_log,
+    sample_keep_mask,
+    substitute_excluded,
+)
 from calibrax.metrics.functional import (
     average_fold_error,
     bedroc,
@@ -228,3 +234,66 @@ def test_safe_log_float16_preserves_nonzero_penalty() -> None:
     assert out.dtype == jnp.float16
     assert float(out[0]) == float(expected_floor_log)
     assert float(out[1]) == 0.0
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64])
+def test_substitute_excluded_and_excluded_difference_strict_promotion(dtype: jnp.dtype) -> None:
+    """Masked exclusion helpers trace cleanly under x64 + strict + rank_promotion + debug_nans."""
+    with jax.enable_x64(True):
+        vals = jnp.array([1.0, 2.0, jnp.nan, 4.0], dtype=dtype)
+        other = jnp.array([0.5, 1.0, 0.0, 1.0], dtype=dtype)
+        mask = jnp.array([True, True, False, False])
+        weights = jnp.array([1.0, 0.0, 0.0, 0.0], dtype=dtype)
+
+        with (
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+            jax.debug_nans(True),
+        ):
+            sub_mask = substitute_excluded(vals, mask)
+            assert sub_mask.dtype == dtype
+            assert bool(jnp.all(jnp.isfinite(sub_mask)))
+            assert float(sub_mask[2]) == 0.0
+            assert float(sub_mask[3]) == 0.0
+
+            # Zero-weighted finite entry (index 1) stays intact for d/dw_i, while zero-weighted NaN goes.
+            sub_w = substitute_excluded(vals, None, weights)
+            assert sub_w.dtype == dtype
+            assert bool(jnp.all(jnp.isfinite(sub_w)))
+            assert float(sub_w[1]) == 2.0
+            assert float(sub_w[2]) == 0.0
+
+            # Finite inputs to excluded_difference stay debug_nans-clean too.
+            finite_vals = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=dtype)
+            diff_fin = excluded_difference(finite_vals, other, mask=mask, weights=weights)
+            assert diff_fin.dtype == dtype
+            assert float(diff_fin[1]) == 1.0
+            assert float(diff_fin[2]) == 0.0
+            assert float(diff_fin[3]) == 0.0
+
+        # excluded_difference intentionally subtracts before masking (so NaN - other
+        # requires debug_nans=False, while strict dtype and rank promotion still hold).
+        with jax.numpy_dtype_promotion("strict"), jax.numpy_rank_promotion("raise"):
+            diff_m = excluded_difference(vals, other, mask=mask, weights=None)
+            assert diff_m.dtype == dtype
+            assert bool(jnp.all(jnp.isfinite(diff_m)))
+            assert float(diff_m[2]) == 0.0
+            assert float(diff_m[3]) == 0.0
+
+            diff_w = excluded_difference(vals, other, mask=None, weights=weights)
+            assert diff_w.dtype == dtype
+            assert bool(jnp.all(jnp.isfinite(diff_w)))
+            assert float(diff_w[1]) == 1.0
+            assert float(diff_w[2]) == 0.0
+
+        # Float mask with NaN excludes the NaN entry in sample_keep_mask via as_bool_mask.
+        float_mask = jnp.array([1.0, jnp.nan, 0.0, 2.0], dtype=jnp.float32)
+        with (
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+            jax.debug_nans(True),
+        ):
+            kept = sample_keep_mask(vals, mask=float_mask, weights=None)
+            assert kept is not None
+            assert kept.dtype == jnp.bool_
+            assert [bool(v) for v in kept] == [True, False, False, True]
