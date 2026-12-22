@@ -7,6 +7,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-12-21
+
+### Changed
+
+- Updated sibling dependency pin to `substrax>=0.1.50,<0.1.51` and upgraded locked `docutils`
+  `0.22.4 -> 0.23.1` (`CVE-2026-144963`, `CVE-2026-144966`).
+
 ### Fixed
 
 - `calibrax.metrics.functional.seismic` and `calibrax.metrics.functional.image.ssim`: preserve
