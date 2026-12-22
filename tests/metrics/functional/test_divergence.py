@@ -12,6 +12,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
+from scipy import stats
+from scipy.spatial.distance import cdist
 from substrax.solver import is_successful, Status
 from substrax.testing import TraceCounter
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
@@ -27,6 +29,7 @@ from calibrax.metrics.functional.divergence import (
     _sinkhorn_plan_implicit_core,
     bregman_divergence,
     chi_squared_divergence,
+    energy_distance,
     f_divergence,
     hellinger_distance,
     js_divergence,
@@ -2029,6 +2032,7 @@ class TestDivergenceMetricRegistration:
             "renyi_divergence",
             "f_divergence",
             "wasserstein_1d",
+            "energy_distance",
             "kolmogorov_smirnov_distance",
             "mmd",
             "mmd_squared_unbiased",
@@ -2043,7 +2047,7 @@ class TestDivergenceMetricRegistration:
     def test_divergence_domain(self) -> None:
         registry = MetricRegistry()
         div_metrics = registry.list_by_domain("divergence")
-        assert len(div_metrics) == 16
+        assert len(div_metrics) == 17
 
     def test_the_registered_sliced_wasserstein_uses_a_fixed_projection_set(self) -> None:
         """The registry calls ``fn(predictions, targets)``, so its entry fixes the directions.
@@ -2089,9 +2093,376 @@ class TestKolmogorovSmirnovDistance:
         ) == pytest.approx(1.0, abs=1e-6)
 
     def test_matches_scipy(self) -> None:
-        stats = pytest.importorskip("scipy.stats")
         rng = np.random.default_rng(0)
         a, b = rng.standard_normal(40), rng.standard_normal(55) + 0.3
         assert kolmogorov_smirnov_distance(jnp.asarray(a), jnp.asarray(b)) == pytest.approx(
             stats.ks_2samp(a, b).statistic, abs=1e-6
         )
+
+
+class TestExpandedDivergencesAndEnergyDistance:
+    """Tests for rel_entr KL/JS boundaries, axis/reduction/weights, W_p, and energy_distance."""
+
+    def test_kl_rel_entr_boundaries_log_inputs_and_axis_reductions(self) -> None:
+        with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"), jax.debug_nans(True):
+            # Exact rel_entr boundary: p=0 -> 0, p>0 & q=0 -> +inf, finite gradients at p=0.
+            p_zero = jnp.array([0.0, 1.0], dtype=jnp.float64)
+            q_half = jnp.array([0.5, 0.5], dtype=jnp.float64)
+            assert_forward_error(
+                kl_divergence(p_zero, q_half),
+                jnp.log(jnp.float64(2.0)),
+                condition=5.0,
+                what="KL(delta || uniform)",
+            )
+            assert jnp.all(jnp.isfinite(jax.grad(lambda x: kl_divergence(x, q_half))(p_zero)))
+            assert bool(jnp.isposinf(kl_divergence(jnp.array([1.0, 0.0]), jnp.array([0.0, 1.0]))))
+
+            # Batched axis=-1 with reduction="none", weighted reduction, and pre-computed logs.
+            p_batch = jnp.array([[0.5, 0.5], [0.2, 0.8]], dtype=jnp.float64)
+            q_batch = jnp.array([[0.25, 0.75], [0.5, 0.5]], dtype=jnp.float64)
+            per_row = kl_divergence(p_batch, q_batch, axis=-1, reduction="none")
+            assert per_row.shape == (2,)
+            ref_rows = jnp.stack(
+                [kl_divergence(p_batch[0], q_batch[0]), kl_divergence(p_batch[1], q_batch[1])]
+            )
+            assert_forward_error(per_row, ref_rows, condition=5.0, what="batched KL")
+            per_row_log = kl_divergence(
+                p_batch,
+                q_batch,
+                log_p=jnp.log(p_batch),
+                log_q=jnp.log(q_batch),
+                axis=-1,
+                reduction="none",
+            )
+            assert_forward_error(per_row_log, ref_rows, condition=5.0, what="log-input KL")
+
+            w = jnp.array([1.0, 3.0], dtype=jnp.float64)
+            weighted = kl_divergence(p_batch, q_batch, axis=-1, reduction="mean", weights=w)
+            assert_forward_error(
+                weighted, (ref_rows[0] + 3.0 * ref_rows[1]) / 4.0, condition=5.0, what="weighted KL"
+            )
+            rev_rows = reverse_kl_divergence(p_batch, q_batch, axis=-1, reduction="none")
+            assert_forward_error(
+                rev_rows,
+                kl_divergence(q_batch, p_batch, axis=-1, reduction="none"),
+                condition=5.0,
+                what="reverse KL",
+            )
+            js_rows = js_divergence(p_batch, q_batch, axis=-1, reduction="none")
+            m = 0.5 * (p_batch + q_batch)
+            js_ref = 0.5 * (
+                kl_divergence(p_batch, m, axis=-1, reduction="none")
+                + kl_divergence(q_batch, m, axis=-1, reduction="none")
+            )
+            assert_forward_error(js_rows, js_ref, condition=5.0, what="batched JS")
+
+    def test_wasserstein_1d_higher_order_batched_scale_and_zero_grad(self) -> None:
+        def _quantile_wp_oracle_np(p_np: np.ndarray, q_np: np.ndarray, order: float) -> float:
+            p_s = np.sort(p_np.astype(np.float64))
+            q_s = np.sort(q_np.astype(np.float64))
+            n, m = len(p_s), len(q_s)
+            grid = np.unique(
+                np.concatenate(([0.0], np.arange(1, n) / n, np.arange(1, m) / m, [1.0]))
+            )
+            du = np.diff(grid)
+            mid = 0.5 * (grid[:-1] + grid[1:])
+            ip = np.minimum(np.floor(mid * n).astype(np.int64), n - 1)
+            iq = np.minimum(np.floor(mid * m).astype(np.int64), m - 1)
+            return float(np.sum(du * np.abs(p_s[ip] - q_s[iq]) ** order) ** (1.0 / order))
+
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.debug_nans(True),
+            jax.debug_infs(True),
+        ):
+            # Unequal per-pair differences so order-1, 1.5, 2, 3 produce distinct values.
+            p_np = np.array([0.0, 1.0, 2.5, 6.0, 6.0], dtype=np.float64)
+            q_np = np.array([0.5, 3.0, 2.5, 9.0, 11.0], dtype=np.float64)
+            p64 = jnp.asarray(p_np, dtype=jnp.float64)
+            q64 = jnp.asarray(q_np, dtype=jnp.float64)
+
+            assert_forward_error(
+                wasserstein_1d(p64, q64, order=1.0),
+                jnp.float64(stats.wasserstein_distance(p_np, q_np)),
+                condition=10.0,
+                what="W1 equal-len vs scipy",
+            )
+            for order in (1.0, 1.5, 2.0, 3.0):
+                ref_wp = _quantile_wp_oracle_np(p_np, q_np, order)
+                assert_forward_error(
+                    wasserstein_1d(p64, q64, order=order),
+                    jnp.float64(ref_wp),
+                    condition=10.0,
+                    what=f"W_{order} equal-len vs quantile oracle",
+                )
+                assert_forward_error(
+                    wasserstein_1d(
+                        jnp.asarray(p_np, dtype=jnp.float32),
+                        jnp.asarray(q_np, dtype=jnp.float32),
+                        order=order,
+                    ),
+                    jnp.float64(ref_wp),
+                    condition=10.0,
+                    what=f"W_{order} float32 vs float64 oracle",
+                )
+
+            # Unequal sample sizes (with ties) match scipy and quantile oracle.
+            u_np = np.array([1.0, 1.0, 3.0, 5.0, 5.0], dtype=np.float64)
+            v_np = np.array([1.0, 2.0, 2.0, 4.0, 5.0, 5.0, 6.0], dtype=np.float64)
+            assert_forward_error(
+                wasserstein_1d(jnp.asarray(u_np), jnp.asarray(v_np), order=1.0),
+                jnp.float64(stats.wasserstein_distance(u_np, v_np)),
+                condition=10.0,
+                what="W1 unequal-len vs scipy",
+            )
+            for order in (1.5, 2.0, 3.0):
+                assert_forward_error(
+                    wasserstein_1d(jnp.asarray(u_np), jnp.asarray(v_np), order=order),
+                    jnp.float64(_quantile_wp_oracle_np(u_np, v_np, order)),
+                    condition=10.0,
+                    what=f"W_{order} unequal-len vs quantile oracle",
+                )
+
+            # Batched axis=-1 with reduction="none".
+            p_b = jnp.stack([p64, p64])
+            q_b = jnp.stack([q64, p64])
+            w2_rows = wasserstein_1d(p_b, q_b, order=2.0, axis=-1, reduction="none")
+            assert_forward_error(
+                w2_rows,
+                jnp.array([_quantile_wp_oracle_np(p_np, q_np, 2.0), 0.0], dtype=jnp.float64),
+                condition=10.0,
+                what="W2 batched rows",
+            )
+
+            # Zero gradient at identical samples across ALL orders including order=1.0.
+            for order in (1.0, 1.5, 2.0, 3.0):
+                g_id = jax.grad(lambda a, o=order: wasserstein_1d(a, p64, order=o))(p64)
+                assert float(jnp.max(jnp.abs(g_id))) == 0.0
+
+            # Extreme float32 scale: order=1.0 must not overflow on [2e38, 2e38] vs [0, 0].
+            huge = jnp.array([2e38, 2e38], dtype=jnp.float32)
+            zeros = jnp.array([0.0, 0.0], dtype=jnp.float32)
+            assert_forward_error(
+                wasserstein_1d(huge, zeros, order=1.0),
+                jnp.float64(2e38),
+                condition=5.0,
+                what="W1 float32 2e38",
+            )
+            scale = jnp.float32(1e20)
+            w2_huge = wasserstein_1d(
+                jnp.asarray(p_np, dtype=jnp.float32) * scale,
+                jnp.asarray(q_np, dtype=jnp.float32) * scale,
+                order=2.0,
+            )
+            assert_forward_error(
+                w2_huge,
+                jnp.float64(_quantile_wp_oracle_np(p_np, q_np, 2.0) * 1e20),
+                condition=10.0,
+                what="W2 at 1e20",
+            )
+
+            with pytest.raises(ValueError, match="at least one sample"):
+                wasserstein_1d(jnp.zeros((0,), dtype=jnp.float32), zeros)
+
+    def test_energy_distance_exact_beta2_batched_scale_and_ad(self) -> None:
+        def _cdist_vstat_oracle(x_np: np.ndarray, y_np: np.ndarray, beta: float) -> float:
+            d_xy = float(np.mean(cdist(x_np, y_np) ** beta))
+            d_xx = float(np.mean(cdist(x_np, x_np) ** beta))
+            d_yy = float(np.mean(cdist(y_np, y_np) ** beta))
+            return 2.0 * d_xy - d_xx - d_yy
+
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.debug_nans(True),
+            jax.debug_infs(True),
+        ):
+            rng = np.random.default_rng(11)
+            # 1D against scipy.stats.energy_distance**2 (with n != m).
+            u_1d = rng.normal(size=13)
+            v_1d = rng.normal(loc=0.6, scale=1.3, size=19)
+            assert_forward_error(
+                energy_distance(jnp.asarray(u_1d), jnp.asarray(v_1d), beta=1.0),
+                jnp.float64(stats.energy_distance(u_1d, v_1d) ** 2),
+                condition=20.0,
+                what="1D energy_distance vs scipy**2",
+            )
+
+            # Multivariate n != m against independent cdist V-statistic oracle across betas.
+            x_np = rng.normal(size=(7, 4))
+            y_np = rng.normal(loc=0.4, scale=1.2, size=(11, 4))
+            x = jnp.asarray(x_np, dtype=jnp.float64)
+            y = jnp.asarray(y_np, dtype=jnp.float64)
+            for beta in (0.3, 0.5, 1.0, 1.5, 2.0):
+                ref = _cdist_vstat_oracle(x_np, y_np, beta)
+                val = energy_distance(x, y, beta=beta)
+                assert_forward_error(
+                    val,
+                    jnp.float64(ref),
+                    condition=25.0,
+                    what=f"energy_distance beta={beta} vs cdist",
+                )
+                # Tiled chunk_size matches untiled in value and gradient.
+                tiled = energy_distance(x, y, beta=beta, chunk_size=3)
+                assert_forward_error(
+                    tiled,
+                    val,
+                    condition=10.0,
+                    what=f"energy_distance tiled beta={beta}",
+                )
+                g_untiled = jax.grad(lambda a, b_exp=beta: energy_distance(a, y, beta=b_exp))(x)
+                g_tiled = jax.grad(
+                    lambda a, b_exp=beta: energy_distance(a, y, beta=b_exp, chunk_size=3)
+                )(x)
+                assert_forward_error(
+                    g_tiled,
+                    g_untiled,
+                    condition=10.0,
+                    what=f"energy_distance tiled grad beta={beta}",
+                )
+
+            # At beta=2, energy distance equals exactly 2 * ||mean(X) - mean(Y)||_2^2.
+            mean_diff_sq = jnp.sum((jnp.mean(x, axis=0) - jnp.mean(y, axis=0)) ** 2)
+            assert_forward_error(
+                energy_distance(x, y, beta=2.0),
+                2.0 * mean_diff_sq,
+                condition=20.0,
+                what="energy_distance beta=2 exact identity",
+            )
+            assert float(energy_distance(x, x, beta=1.0)) == 0.0
+            assert_forward_error(
+                energy_distance(x, y, beta=1.0),
+                energy_distance(y, x, beta=1.0),
+                condition=5.0,
+                what="energy_distance symmetry",
+            )
+            # Batched 3D with chunk_size + jit + finite zero gradient at identical samples.
+            xb = jnp.stack([x, x])
+            yb = jnp.stack([y[:7], x])
+            per_b = jax.jit(
+                lambda a, b: energy_distance(a, b, beta=1.0, chunk_size=3, reduction="none")
+            )(xb, yb)
+            assert per_b.shape == (2,)
+            u_64 = 0.5 * float(jnp.finfo(jnp.float64).eps)
+            assert abs(float(per_b[1])) <= 30.0 * float(jnp.max(jnp.abs(x))) * u_64
+            assert_forward_error(
+                per_b[0], energy_distance(x, y[:7], beta=1.0), condition=10.0, what="batched energy"
+            )
+            g_zero = jax.grad(lambda a: energy_distance(a, x, beta=1.5))(x)
+            assert jnp.all(jnp.isfinite(g_zero))
+
+            # Extreme 1e20 float32 scale invariance without overflow.
+            x32 = x.astype(jnp.float32)
+            y32 = y.astype(jnp.float32)
+            s = jnp.float32(1e20)
+            assert_forward_error(
+                energy_distance(x32 * s, y32 * s, beta=1.0),
+                jnp.float64(_cdist_vstat_oracle(x_np, y_np, 1.0) * 1e20),
+                condition=20.0,
+                what="energy_distance float32 1e20",
+            )
+
+            # Validation on 1D/2D reduction, weights, and chunk_size.
+            with pytest.raises(ValueError, match="Unknown reduction"):
+                energy_distance(x, y, reduction="bogus")
+            with pytest.raises(ValueError, match="weights is only supported"):
+                energy_distance(x, y, weights=jnp.ones(1))
+            with pytest.raises(ValueError, match="chunk_size"):
+                energy_distance(x, y, chunk_size=0)
+
+    def test_divergence_registry_true_metric_triangle_inequality(self) -> None:
+        """Every divergence registered with is_true_metric=True satisfies the triangle inequality."""
+        registry = MetricRegistry()
+        assert registry.get("energy_distance").properties.is_true_metric is False
+        assert registry.get("js_divergence").properties.is_true_metric is False
+        assert "Wasserstein-p" in registry.get("wasserstein_1d").description
+
+        # Point masses and half-half mixture catch squared metrics (JS, energy_distance).
+        p0 = jnp.array([1.0, 0.0], dtype=jnp.float32)
+        p1 = jnp.array([0.0, 1.0], dtype=jnp.float32)
+        pmix = jnp.array([0.5, 0.5], dtype=jnp.float32)
+
+        s0 = jnp.array([0.0, 0.0, 0.0, 0.0], dtype=jnp.float32)
+        s1 = jnp.array([1.0, 1.0, 1.0, 1.0], dtype=jnp.float32)
+        smix = jnp.array([0.0, 0.0, 1.0, 1.0], dtype=jnp.float32)
+
+        checked = 0
+        for entry in registry.list_by_domain("divergence"):
+            if not entry.properties.is_true_metric:
+                continue
+            assert entry.fn is not None
+            checked += 1
+            if entry.signature.value == "predictions_targets":
+                a, b, c = p0, pmix, p1
+            else:
+                a, b, c = s0, smix, s1
+            d_ac = float(entry.fn(a, c))
+            d_ab = float(entry.fn(a, b))
+            d_bc = float(entry.fn(b, c))
+            assert d_ac <= d_ab + d_bc + 1e-5, (
+                f"{entry.name} is marked is_true_metric=True but violates triangle inequality: "
+                f"d(a,c)={d_ac} > d(a,b)+d(b,c)={d_ab + d_bc}"
+            )
+        assert checked >= 4
+
+    def test_kl_log_input_boundary_semantics_eps_parity_and_grad(self) -> None:
+        with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"):
+            # p > 0 with q = 0 and eps=None must yield +inf (not negative -ln 2) when log_p is given.
+            p_pos = jnp.array([0.5, 0.5], dtype=jnp.float64)
+            q_zero = jnp.array([0.0, 1.0], dtype=jnp.float64)
+            assert bool(jnp.isposinf(kl_divergence(p_pos, q_zero, log_p=jnp.log(p_pos))))
+            assert bool(jnp.isposinf(kl_divergence(p_pos, q_zero)))
+
+            # p = 0 with log_p = -inf must not trigger 0 * (-inf) NaN in primal or grad.
+            p_zero = jnp.array([0.0, 1.0], dtype=jnp.float64)
+            q_half = jnp.array([0.5, 0.5], dtype=jnp.float64)
+            log_p_zero = jnp.log(p_zero)
+            log_q_half = jnp.log(q_half)
+            with jax.debug_nans(True):
+                val = kl_divergence(p_zero, q_half, log_p=log_p_zero, log_q=log_q_half)
+                assert_forward_error(
+                    val,
+                    jnp.log(jnp.float64(2.0)),
+                    condition=5.0,
+                    what="kl log_p=-inf at p=0",
+                )
+                g_p = jax.grad(
+                    lambda a: kl_divergence(a, q_half, log_p=log_p_zero, log_q=log_q_half)
+                )(p_zero)
+                assert jnp.all(jnp.isfinite(g_p))
+                # Both p=0 and q=0 with log_p=-inf, log_q=-inf.
+                q_also_zero = jnp.array([0.0, 1.0], dtype=jnp.float64)
+                val_both = kl_divergence(
+                    p_zero, q_also_zero, log_p=log_p_zero, log_q=jnp.log(q_also_zero)
+                )
+                assert float(val_both) == 0.0
+                g_both = jax.grad(
+                    lambda a: kl_divergence(
+                        a, q_also_zero, log_p=log_p_zero, log_q=jnp.log(q_also_zero)
+                    )
+                )(p_zero)
+                assert jnp.all(jnp.isfinite(g_both))
+
+                # eps clipping parity between probability path and log_q path, and non-negativity.
+                p_edge = jnp.array([0.0, 1.0], dtype=jnp.float64)
+                eps = 1e-4
+                prob_val = kl_divergence(p_edge, q_half, eps=eps)
+                log_q_val = kl_divergence(p_edge, q_half, log_q=log_q_half, eps=eps)
+                assert_forward_error(
+                    log_q_val, prob_val, condition=5.0, what="kl eps parity with log_q"
+                )
+                assert (
+                    float(
+                        kl_divergence(
+                            jnp.array([0.1, 0.9], dtype=jnp.float64),
+                            jnp.array([0.0, 1.0], dtype=jnp.float64),
+                            eps=0.1,
+                        )
+                    )
+                    >= 0.0
+                )
+                # Negative inputs yield +inf consistently across rel_entr and log-input paths.
+                neg_p = jnp.array([-0.1, 1.1], dtype=jnp.float64)
+                assert bool(jnp.isposinf(kl_divergence(neg_p, q_half)))
+                assert bool(jnp.isposinf(kl_divergence(neg_p, q_half, log_q=log_q_half)))

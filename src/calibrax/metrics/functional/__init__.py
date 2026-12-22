@@ -61,6 +61,7 @@ from calibrax.metrics.functional.distance import (
 from calibrax.metrics.functional.divergence import (
     bregman_divergence,
     chi_squared_divergence,
+    energy_distance,
     f_divergence,
     hellinger_distance,
     js_divergence,
@@ -298,6 +299,7 @@ __all__ = [
     "earth_movers_distance",
     "earth_movers_distance_1d",
     "empirical_power",
+    "energy_distance",
     "energy_score",
     "enrichment_factor",
     "ensemble_mutual_information",
