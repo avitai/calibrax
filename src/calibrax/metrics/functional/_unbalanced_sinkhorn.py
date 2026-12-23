@@ -40,7 +40,7 @@ from jax.typing import ArrayLike
 from substrax.math import working_float_dtype
 from substrax.solver import guard_unconverged_tangents, nan_when_false, Status
 
-from calibrax.core._validation import validate_scalar_numeric
+from calibrax.core._validation import validate_scalar_bound
 
 
 _UOT_CHECK_STRIDE: int = 10
@@ -522,9 +522,9 @@ def _unbalanced_sinkhorn_cost_divergence(  # noqa: PLR0913
 
 def _validate_positive_uot_scalar(name: str, val: ArrayLike) -> jax.Array:
     """Validate one scalar UOT hyperparameter and return its raw JAX array."""
-    eager, arr = validate_scalar_numeric(val, name=name, allow_traced=True)
-    if eager is not None and (not math.isfinite(eager) or eager <= 0.0):
-        raise ValueError(f"{name} must be finite and positive, got {val}")
+    _, arr = validate_scalar_bound(
+        val, name=name, lower=0.0, inclusive=(False, True), require_finite=True, allow_traced=True
+    )
     return arr
 
 

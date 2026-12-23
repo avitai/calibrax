@@ -33,7 +33,7 @@ from substrax.solver import (
     Status,
 )
 
-from calibrax.core._validation import validate_scalar_numeric
+from calibrax.core._validation import validate_scalar_bound
 from calibrax.metrics._utils import (
     _EPSILON,
     _promote_working_float,
@@ -1281,25 +1281,37 @@ def _validate_sinkhorn_hyperparameters(
     threshold: float | None,
 ) -> tuple[jax.Array | None, int, float | None]:
     """Validate Sinkhorn scalar hyperparameters, permitting traced 0-D ``regularization``."""
-    eager_max_iter, _ = validate_scalar_numeric(max_iter, name="max_iter", allow_traced=False)
-    if eager_max_iter is None or not math.isfinite(eager_max_iter) or eager_max_iter <= 0.0:
-        msg = f"max_iter must be positive, got {max_iter}"
-        raise ValueError(msg)
+    eager_max_iter, _ = validate_scalar_bound(
+        max_iter,
+        name="max_iter",
+        lower=0.0,
+        inclusive=(False, True),
+        allow_traced=False,
+    )
+    if eager_max_iter is None or not math.isfinite(eager_max_iter):
+        raise ValueError(f"max_iter must be positive, got {max_iter}")
     resolved_thresh: float | None = None
     if threshold is not None:
-        eager_thresh, _ = validate_scalar_numeric(threshold, name="threshold", allow_traced=False)
-        if eager_thresh is None or not math.isfinite(eager_thresh) or eager_thresh < 0.0:
-            msg = f"threshold must be non-negative, got {threshold}"
-            raise ValueError(msg)
+        eager_thresh, _ = validate_scalar_bound(
+            threshold,
+            name="threshold",
+            lower=0.0,
+            inclusive=(True, True),
+            allow_traced=False,
+        )
+        if eager_thresh is None or not math.isfinite(eager_thresh):
+            raise ValueError(f"threshold must be non-negative, got {threshold}")
         resolved_thresh = float(eager_thresh)
     raw_reg: jax.Array | None = None
     if regularization is not None:
-        eager_reg, raw_reg = validate_scalar_numeric(
-            regularization, name="regularization", allow_traced=True
+        _, raw_reg = validate_scalar_bound(
+            regularization,
+            name="regularization",
+            lower=0.0,
+            inclusive=(False, True),
+            require_finite=True,
+            allow_traced=True,
         )
-        if eager_reg is not None and (not math.isfinite(eager_reg) or eager_reg <= 0.0):
-            msg = f"regularization must be finite and positive, got {regularization}"
-            raise ValueError(msg)
     return raw_reg, int(eager_max_iter), resolved_thresh
 
 
@@ -1524,7 +1536,7 @@ def sinkhorn_plan(  # noqa: DOC503  # TypeError raised via _validate_sinkhorn_hy
     raise ValueError(msg)
 
 
-def sinkhorn_divergence(  # noqa: DOC503  # TypeError raised via validate_scalar_numeric
+def sinkhorn_divergence(  # noqa: DOC502  # TypeError/ValueError raised via validate_scalar_bound
     x: ArrayLike,
     y: ArrayLike,
     *,
@@ -1562,12 +1574,14 @@ def sinkhorn_divergence(  # noqa: DOC503  # TypeError raised via validate_scalar
         TypeError: If ``regularization`` is non-numeric or boolean.
         ValueError: If concrete ``regularization <= 0``.
     """
-    eager_reg, raw_reg = validate_scalar_numeric(
-        regularization, name="regularization", allow_traced=True
+    _, raw_reg = validate_scalar_bound(
+        regularization,
+        name="regularization",
+        lower=0.0,
+        inclusive=(False, True),
+        require_finite=True,
+        allow_traced=True,
     )
-    if eager_reg is not None and (not math.isfinite(eager_reg) or eager_reg <= 0.0):
-        msg = f"regularization must be finite and positive, got {regularization}"
-        raise ValueError(msg)
     raw_x = jnp.atleast_1d(jnp.asarray(x))
     raw_y = jnp.atleast_1d(jnp.asarray(y))
     dtype_inputs: list[jax.Array] = [raw_x, raw_y]

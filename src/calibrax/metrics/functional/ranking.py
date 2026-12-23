@@ -22,7 +22,7 @@ from jax.typing import ArrayLike
 from substrax.math import working_float_dtype
 from substrax.solver import nan_when_false
 
-from calibrax.core._validation import validate_scalar_numeric
+from calibrax.core._validation import validate_scalar_bound
 from calibrax.metrics._utils import _EPSILON
 from calibrax.statistics.ranks import decimal_fraction, screening_cutoff_count
 
@@ -381,9 +381,9 @@ def bedroc(
     Raises:
         ValueError: If ``scores`` and ``relevance`` differ in size or eager ``alpha <= 0``.
     """
-    eager_alpha, alpha_raw = validate_scalar_numeric(alpha, name="alpha")
-    if eager_alpha is not None and eager_alpha <= 0.0:
-        raise ValueError(f"alpha must be positive, got {alpha}")
+    _, alpha_raw = validate_scalar_bound(
+        alpha, name="alpha", lower=0.0, inclusive=(False, True), allow_nan=True
+    )
     s = jnp.asarray(scores).ravel()
     r = jnp.asarray(relevance).ravel()
     if s.size != r.size:

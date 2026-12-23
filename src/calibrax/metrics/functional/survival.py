@@ -17,7 +17,7 @@ from jax.typing import ArrayLike
 from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
-from calibrax.core._validation import validate_scalar_numeric
+from calibrax.core._validation import validate_scalar_bound
 
 
 def _concordance_score_matrix(predictions: jax.Array) -> jax.Array:
@@ -285,9 +285,9 @@ def uno_c_index(
         out_dtype = working_float_dtype(pred_raw.dtype, time_raw.dtype)
         tau = None
     else:
-        eager_horizon, tau_raw = validate_scalar_numeric(horizon, name="horizon")
-        if eager_horizon is not None and eager_horizon <= 0.0:
-            raise ValueError(f"horizon must be positive, got {horizon}")
+        _, tau_raw = validate_scalar_bound(
+            horizon, name="horizon", lower=0.0, inclusive=(False, True), allow_nan=True
+        )
         out_dtype = working_float_dtype(pred_raw.dtype, time_raw.dtype, tau_raw)
         tau = tau_raw.astype(out_dtype)
 
