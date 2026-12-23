@@ -16,7 +16,6 @@ sliced_wasserstein, bregman_divergence.
 from __future__ import annotations
 
 import functools
-import math
 from collections.abc import Callable
 from typing import cast, NamedTuple
 
@@ -1286,10 +1285,11 @@ def _validate_sinkhorn_hyperparameters(
         name="max_iter",
         lower=0.0,
         inclusive=(False, True),
+        require_finite=True,
         allow_traced=False,
     )
-    if eager_max_iter is None or not math.isfinite(eager_max_iter):
-        raise ValueError(f"max_iter must be positive, got {max_iter}")
+    if eager_max_iter is None:  # Unreachable with allow_traced=False; narrows float | None.
+        raise TypeError("max_iter must be a concrete static scalar")
     resolved_thresh: float | None = None
     if threshold is not None:
         eager_thresh, _ = validate_scalar_bound(
@@ -1297,10 +1297,11 @@ def _validate_sinkhorn_hyperparameters(
             name="threshold",
             lower=0.0,
             inclusive=(True, True),
+            require_finite=True,
             allow_traced=False,
         )
-        if eager_thresh is None or not math.isfinite(eager_thresh):
-            raise ValueError(f"threshold must be non-negative, got {threshold}")
+        if eager_thresh is None:  # Unreachable with allow_traced=False; narrows float | None.
+            raise TypeError("threshold must be a concrete static scalar")
         resolved_thresh = float(eager_thresh)
     raw_reg: jax.Array | None = None
     if regularization is not None:

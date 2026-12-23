@@ -50,7 +50,7 @@ def _validate_positive_int(value: int, *, name: str) -> int:
     return out
 
 
-def decimal_fraction(value: ArrayLike, *, name: str = "value") -> Fraction:
+def decimal_fraction(value: ArrayLike, *, name: str = "value") -> Fraction:  # noqa: DOC503  # ValueError raised via validate_scalar_bound
     """Convert a concrete numeric scalar to its shortest round-trip decimal ``Fraction``.
 
     Formats accepted IEEE-754 binary floating-point scalars (Python ``float``,
@@ -74,8 +74,8 @@ def decimal_fraction(value: ArrayLike, *, name: str = "value") -> Fraction:
         ValueError: If ``value`` is non-finite or not a 0-D scalar.
     """
     eager, _ = validate_scalar_bound(value, name=name, require_finite=True, allow_traced=False)
-    if eager is None:
-        raise ValueError(f"{name} must be finite, got {value}")
+    if eager is None:  # Unreachable with allow_traced=False; narrows float | None.
+        raise TypeError(f"{name} must be a concrete static scalar")
     raw_dtype = getattr(value, "dtype", None)
     if isinstance(value, int | np.integer) or (
         raw_dtype is not None and jnp.issubdtype(raw_dtype, jnp.integer)

@@ -97,6 +97,7 @@ def _format_bound_error(
     name: str,
     value: ArrayLike,
     *,
+    is_traced: bool = False,
     lower: float | None,
     lower_inclusive: bool,
     upper: float | None,
@@ -121,6 +122,8 @@ def _format_bound_error(
         op = "<=" if upper_inclusive else "<"
         parts.append(f"{op} {upper}")
     requirement = " and ".join(parts) if parts else "valid"
+    if is_traced:
+        return f"{name} must be {requirement}, got a value that violates the bound under an eager transform"
     return f"{name} must be {requirement}, got {value!r}"
 
 
@@ -174,7 +177,7 @@ def _violates_traced_bound(
     checks: list[jax.Array] = []
     if require_finite:
         checks.append(~jnp.isfinite(cmp_val))
-    if not allow_nan and (lower is not None or upper is not None):
+    elif not allow_nan and (lower is not None or upper is not None):
         checks.append(jnp.isnan(cmp_val))
     if lower is not None:
         lo = jnp.asarray(lower, dtype=cmp_val.dtype)
@@ -182,13 +185,11 @@ def _violates_traced_bound(
     if upper is not None:
         hi = jnp.asarray(upper, dtype=cmp_val.dtype)
         checks.append(cmp_val > hi if upper_inc else cmp_val >= hi)
-    for expr in checks:
-        verdict = _eval_concrete_bool(expr)
-        if verdict is None:
-            return False
-        if verdict:
-            return True
-    return False
+    if not checks:
+        return False
+    combined = checks[0] if len(checks) == 1 else jnp.any(jnp.stack(checks))
+    verdict = _eval_concrete_bool(combined)
+    return bool(verdict) if verdict is not None else False
 
 
 def validate_scalar_bound(  # noqa: DOC503  # TypeError raised via validate_scalar_numeric
@@ -205,10 +206,12 @@ def validate_scalar_bound(  # noqa: DOC503  # TypeError raised via validate_scal
     """Validate that ``value`` is a 0-D numeric scalar satisfying concrete bounds.
 
     Enforces bounds on Python/NumPy scalars, concrete JAX arrays, and eager AD tracers
-    (under :func:`jax.grad` and :func:`jax.jvp`) via a ``bool(...)`` /
+    (under :func:`jax.grad`, :func:`jax.jvp`, :func:`jax.vjp`, :func:`jax.linearize`,
+    :func:`jax.hessian`, :func:`jax.jacfwd`, and :func:`jax.jacrev`) via a ``bool(...)`` /
     :class:`jax.errors.TracerBoolConversionError` fallback, while leaving abstract tracers
-    (under :func:`jax.jit` and :func:`jax.vmap`) to trace without host-sync errors when
-    ``allow_traced=True``.
+    (under :func:`jax.jit`, :func:`jax.vmap`, and :func:`jax.lax.scan`) to trace without
+    host-sync errors when ``allow_traced=True``. Follows the bound-pair convention of
+    ``sklearn.utils.validation.check_scalar``.
 
     Args:
         value: Candidate scalar hyperparameter.
@@ -254,6 +257,7 @@ def validate_scalar_bound(  # noqa: DOC503  # TypeError raised via validate_scal
             _format_bound_error(
                 name,
                 value,
+                is_traced=eager is None,
                 lower=lower,
                 lower_inclusive=lower_inc,
                 upper=upper,
