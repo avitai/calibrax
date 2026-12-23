@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.core`: added `validate_scalar_bound` alongside `eager_scalar_float` and
+  `validate_scalar_numeric`, enforcing scalar finite/range bounds on concrete values and eager
+  `jax.grad` / `jax.jvp` tracers via a `TracerBoolConversionError` fallback while letting
+  `jax.jit` and `jax.vmap` trace cleanly; migrated Calibrax's Sinkhorn, unbalanced Sinkhorn,
+  ranking, survival, rank-fraction, and significance scalar validators onto it.
+
 ## [0.1.39] - 2026-12-22
 
 ### Added

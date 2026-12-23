@@ -2,6 +2,7 @@
 
 from ._validation import (
     eager_scalar_float as eager_scalar_float,
+    validate_scalar_bound as validate_scalar_bound,
     validate_scalar_numeric as validate_scalar_numeric,
 )
 from .adapters import (
@@ -106,5 +107,6 @@ __all__ = [
     "BenchmarkResult",
     # validation
     "eager_scalar_float",
+    "validate_scalar_bound",
     "validate_scalar_numeric",
 ]

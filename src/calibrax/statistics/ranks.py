@@ -15,7 +15,6 @@ ranks and count thresholds via exact integer arithmetic.
 
 from __future__ import annotations
 
-import math
 from fractions import Fraction
 from functools import partial
 from typing import Literal
@@ -28,7 +27,7 @@ from jax.typing import ArrayLike
 from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
-from calibrax.core._validation import validate_scalar_numeric
+from calibrax.core._validation import validate_scalar_bound
 
 
 _I32_LIMIT = 1 << 31
@@ -74,8 +73,8 @@ def decimal_fraction(value: ArrayLike, *, name: str = "value") -> Fraction:
             unsupported floating-point dtype such as ``bfloat16``.
         ValueError: If ``value`` is non-finite or not a 0-D scalar.
     """
-    eager, _ = validate_scalar_numeric(value, name=name, allow_traced=False)
-    if eager is None or not math.isfinite(eager):
+    eager, _ = validate_scalar_bound(value, name=name, require_finite=True, allow_traced=False)
+    if eager is None:
         raise ValueError(f"{name} must be finite, got {value}")
     raw_dtype = getattr(value, "dtype", None)
     if isinstance(value, int | np.integer) or (

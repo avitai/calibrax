@@ -7,7 +7,18 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from calibrax.core import eager_scalar_float, validate_scalar_numeric
+from calibrax.core import (
+    eager_scalar_float,
+    validate_scalar_bound,
+    validate_scalar_numeric,
+)
+from calibrax.metrics.functional import (
+    bedroc,
+    sinkhorn_divergence,
+    unbalanced_sinkhorn_plan,
+    uno_c_index,
+)
+from calibrax.statistics import alpha_investing, target_decoy_qvalues
 
 
 class TestEagerScalarValidation:
@@ -74,4 +85,149 @@ class TestEagerScalarValidation:
         with pytest.raises(TypeError, match="static_argnames"):
             jax.jit(lambda x: validate_scalar_numeric(x, name="alpha", allow_traced=False)[1])(
                 jnp.array(0.1, dtype=jnp.float32)
+            )
+
+    def test_validate_scalar_bound_enforces_under_eager_grad_jvp_and_skips_jit_vmap(
+        self,
+    ) -> None:
+        """Bound checks reject bad scalars under eager, grad, and jvp, while tracing in jit/vmap."""
+        # Valid concrete value passes and preserves derivatives.
+        g_ok = jax.grad(
+            lambda x: (
+                validate_scalar_bound(
+                    x, name="dt", lower=0.0, inclusive=(False, True), require_finite=True
+                )[1]
+                ** 2
+            )
+        )(jnp.asarray(2.0, dtype=jnp.float32))
+        assert float(g_ok) == 4.0
+
+        primal_ok, tangent_ok = jax.jvp(
+            lambda x: (
+                validate_scalar_bound(
+                    x, name="dt", lower=0.0, inclusive=(False, True), require_finite=True
+                )[1]
+                ** 2
+            ),
+            (jnp.asarray(2.0, dtype=jnp.float32),),
+            (jnp.asarray(1.0, dtype=jnp.float32),),
+        )
+        assert float(primal_ok) == 4.0
+        assert float(tangent_ok) == 4.0
+
+        # Invalid scalar raises ValueError under eager, eager grad, and eager jvp (incl. x64+strict).
+        with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"):
+            for bad in (
+                jnp.asarray(-1.0, dtype=jnp.float32),
+                jnp.asarray(0.0, dtype=jnp.float32),
+                jnp.asarray(jnp.nan, dtype=jnp.float32),
+                jnp.asarray(jnp.inf, dtype=jnp.float64),
+            ):
+                with pytest.raises(ValueError, match="dt"):
+                    validate_scalar_bound(
+                        bad, name="dt", lower=0.0, inclusive=(False, True), require_finite=True
+                    )
+                with pytest.raises(ValueError, match="dt"):
+                    jax.grad(
+                        lambda x: (
+                            validate_scalar_bound(
+                                x,
+                                name="dt",
+                                lower=0.0,
+                                inclusive=(False, True),
+                                require_finite=True,
+                            )[1]
+                            ** 2
+                        )
+                    )(bad)
+                with pytest.raises(ValueError, match="dt"):
+                    jax.jvp(
+                        lambda x: (
+                            validate_scalar_bound(
+                                x,
+                                name="dt",
+                                lower=0.0,
+                                inclusive=(False, True),
+                                require_finite=True,
+                            )[1]
+                            ** 2
+                        ),
+                        (bad,),
+                        (jnp.ones_like(bad),),
+                    )
+
+            # Upper-bound check under eager grad/jvp.
+            with pytest.raises(ValueError, match="gamma"):
+                jax.grad(
+                    lambda x: validate_scalar_bound(
+                        x,
+                        name="gamma",
+                        lower=0.0,
+                        upper=1.0,
+                        inclusive=(False, False),
+                    )[1]
+                )(jnp.asarray(1.0, dtype=jnp.float32))
+
+            # allow_nan=True permits NaN while rejecting <= lower under eager grad.
+            nan_f32 = jnp.asarray(jnp.nan, dtype=jnp.float32)
+            _, nan_out = validate_scalar_bound(
+                nan_f32, name="alpha", lower=0.0, inclusive=(False, True), allow_nan=True
+            )
+            assert bool(jnp.isnan(nan_out))
+            with pytest.raises(ValueError, match="alpha"):
+                jax.grad(
+                    lambda x: validate_scalar_bound(
+                        x, name="alpha", lower=0.0, inclusive=(False, True), allow_nan=True
+                    )[1]
+                )(jnp.asarray(0.0, dtype=jnp.float32))
+
+        # Under jit and vmap, abstract tracers do not raise TracerBoolConversionError.
+        jitted = jax.jit(
+            lambda x: validate_scalar_bound(
+                x, name="dt", lower=0.0, inclusive=(False, True), require_finite=True
+            )[1]
+        )
+        assert float(jitted(jnp.asarray(-1.0, dtype=jnp.float32))) == -1.0
+
+        vmapped = jax.vmap(
+            lambda x: validate_scalar_bound(
+                x, name="dt", lower=0.0, inclusive=(False, True), require_finite=True
+            )[1]
+        )(jnp.asarray([-1.0, 2.0], dtype=jnp.float32))
+        np.testing.assert_array_equal(
+            np.asarray(vmapped), np.asarray([-1.0, 2.0], dtype=np.float32)
+        )
+
+    def test_calibrax_validators_reject_invalid_scalars_under_eager_grad(self) -> None:
+        """Calibrax metric and statistics validators reject out-of-range eager AD tracers."""
+        pts = jnp.asarray([[0.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)
+        cost = jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=jnp.float32)
+        scores = jnp.asarray([0.9, 0.2, 0.7, 0.1], dtype=jnp.float32)
+        rel = jnp.asarray([1.0, 0.0, 1.0, 0.0], dtype=jnp.float32)
+        times = jnp.asarray([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
+        events = jnp.asarray([1, 1, 0, 1], dtype=jnp.int32)
+        decoys = jnp.asarray([False, True, False, True])
+        pvals = jnp.asarray([0.01, 0.2, 0.5], dtype=jnp.float32)
+
+        with pytest.raises(ValueError, match="regularization"):
+            jax.grad(lambda r: sinkhorn_divergence(pts, pts, regularization=r))(
+                jnp.asarray(-0.1, dtype=jnp.float32)
+            )
+        with pytest.raises(ValueError, match="epsilon"):
+            jax.grad(lambda e: jnp.sum(unbalanced_sinkhorn_plan(cost, epsilon=e, rho=1.0)))(
+                jnp.asarray(-0.1, dtype=jnp.float32)
+            )
+        with pytest.raises(ValueError, match="alpha"):
+            jax.grad(lambda a: bedroc(scores, rel, alpha=a))(jnp.asarray(-1.0, dtype=jnp.float32))
+        with pytest.raises(ValueError, match="horizon"):
+            jax.grad(lambda h: uno_c_index(scores, times, events, horizon=h))(
+                jnp.asarray(-1.0, dtype=jnp.float32)
+            )
+        with pytest.raises(ValueError, match="pi0"):
+            jax.grad(lambda p: jnp.sum(target_decoy_qvalues(scores, decoys, pi0=p)))(
+                jnp.asarray(-0.5, dtype=jnp.float32)
+            )
+        with pytest.raises(ValueError, match="invest_fraction"):
+            jax.grad(lambda g: jnp.sum(alpha_investing(pvals, invest_fraction=g).thresholds))(
+                jnp.asarray(1.5, dtype=jnp.float32)
             )

@@ -32,7 +32,7 @@ from scipy.stats import (
 from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
 
-from calibrax.core._validation import validate_scalar_numeric
+from calibrax.core._validation import validate_scalar_bound
 from calibrax.core.models import SignificanceResult
 from calibrax.statistics.diebold_mariano import diebold_mariano_test, DieboldMarianoResult
 from calibrax.statistics.nadeau_bengio import nadeau_bengio_t_test, NadeauBengioResult
@@ -313,12 +313,10 @@ def target_decoy_qvalues(  # noqa: DOC503
         ValueError: If ``scores`` and ``is_decoy`` shapes mismatch, or eager ``pi0 <= 0``
             or ``pseudo_count < 0``.
     """
-    eager_pi0, pi0_raw = validate_scalar_numeric(pi0, name="pi0")
-    if eager_pi0 is not None and not (eager_pi0 > 0.0):
-        raise ValueError(f"pi0 must be positive, got {pi0}")
-    eager_pc, pc_raw = validate_scalar_numeric(pseudo_count, name="pseudo_count")
-    if eager_pc is not None and eager_pc < 0.0:
-        raise ValueError(f"pseudo_count must be non-negative, got {pseudo_count}")
+    _, pi0_raw = validate_scalar_bound(pi0, name="pi0", lower=0.0, inclusive=(False, True))
+    _, pc_raw = validate_scalar_bound(
+        pseudo_count, name="pseudo_count", lower=0.0, inclusive=(True, True), allow_nan=True
+    )
 
     s_raw = jnp.asarray(scores)
     decoy_arr = as_bool_mask(is_decoy)
@@ -401,7 +399,7 @@ def holm_bonferroni_adjust(p_values: ArrayLike) -> jax.Array:
     return nan_when_false(~invalid, adjusted).reshape(p.shape)
 
 
-def alpha_investing(  # noqa: DOC503
+def alpha_investing(  # noqa: DOC502  # TypeError/ValueError raised via validate_scalar_bound  # noqa: DOC503
     p_values: ArrayLike,
     *,
     wealth: ArrayLike = 0.05,
@@ -431,15 +429,15 @@ def alpha_investing(  # noqa: DOC503
         ValueError: If eager ``wealth <= 0``, ``pay_out <= 0``, or ``invest_fraction``
             lies outside ``(0, 1)``.
     """
-    eager_wealth, w_raw = validate_scalar_numeric(wealth, name="wealth")
-    if eager_wealth is not None and not (eager_wealth > 0.0):
-        raise ValueError(f"wealth must be positive, got {wealth}")
-    eager_pay_out, po_raw = validate_scalar_numeric(pay_out, name="pay_out")
-    if eager_pay_out is not None and not (eager_pay_out > 0.0):
-        raise ValueError(f"pay_out must be positive, got {pay_out}")
-    eager_invest, gamma_raw = validate_scalar_numeric(invest_fraction, name="invest_fraction")
-    if eager_invest is not None and not (0.0 < eager_invest < 1.0):
-        raise ValueError(f"invest_fraction must be in (0, 1), got {invest_fraction}")
+    _, w_raw = validate_scalar_bound(wealth, name="wealth", lower=0.0, inclusive=(False, True))
+    _, po_raw = validate_scalar_bound(pay_out, name="pay_out", lower=0.0, inclusive=(False, True))
+    _, gamma_raw = validate_scalar_bound(
+        invest_fraction,
+        name="invest_fraction",
+        lower=0.0,
+        upper=1.0,
+        inclusive=(False, False),
+    )
 
     p_raw = jnp.asarray(p_values).ravel()
     out_dtype = working_float_dtype(p_raw.dtype, w_raw, po_raw, gamma_raw)
