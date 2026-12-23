@@ -198,6 +198,42 @@ class TestEagerScalarValidation:
             np.asarray(vmapped), np.asarray([-1.0, 2.0], dtype=np.float32)
         )
 
+        # Additional eager AD transforms reject invalid scalars with tracer-free error messages.
+        bad_f32 = jnp.asarray(-1.0, dtype=jnp.float32)
+
+        def _bounded_sq(x: jax.Array) -> jax.Array:
+            return (
+                validate_scalar_bound(
+                    x, name="dt", lower=0.0, inclusive=(False, True), require_finite=True
+                )[1]
+                ** 2
+            )
+
+        for transform_call in (
+            lambda: jax.vjp(_bounded_sq, bad_f32),
+            lambda: jax.linearize(_bounded_sq, bad_f32),
+            lambda: jax.hessian(_bounded_sq)(bad_f32),
+            lambda: jax.jacfwd(_bounded_sq)(bad_f32),
+            lambda: jax.jacrev(_bounded_sq)(bad_f32),
+        ):
+            with pytest.raises(ValueError, match="violates the bound under an eager transform"):
+                transform_call()
+
+        # Composed abstract transforms (jit(grad), vmap(grad), lax.scan) trace without raising.
+        assert float(jax.jit(jax.grad(_bounded_sq))(bad_f32)) == -2.0
+        vm_grad = jax.vmap(jax.grad(_bounded_sq))(jnp.asarray([-1.0, 2.0], dtype=jnp.float32))
+        np.testing.assert_array_equal(
+            np.asarray(vm_grad), np.asarray([-2.0, 4.0], dtype=jnp.float32)
+        )
+        _, scan_out = jax.lax.scan(
+            lambda c, x: (c, _bounded_sq(x)),
+            jnp.int32(0),
+            jnp.asarray([-1.0, 2.0], dtype=jnp.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(scan_out), np.asarray([1.0, 4.0], dtype=jnp.float32)
+        )
+
     def test_calibrax_validators_reject_invalid_scalars_under_eager_grad(self) -> None:
         """Calibrax metric and statistics validators reject out-of-range eager AD tracers."""
         pts = jnp.asarray([[0.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)

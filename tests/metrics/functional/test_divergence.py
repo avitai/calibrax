@@ -1493,9 +1493,9 @@ class TestSinkhornPlan:
             sinkhorn_plan(c2, regularization=0.0)
         with pytest.raises(TypeError, match="regularization must be a numeric scalar"):
             sinkhorn_plan(c2, regularization=True)
-        with pytest.raises(ValueError, match="max_iter must be positive"):
+        with pytest.raises(ValueError, match="max_iter must be finite and positive"):
             sinkhorn_plan(c2, max_iter=0)
-        with pytest.raises(ValueError, match="threshold must be non-negative"):
+        with pytest.raises(ValueError, match="threshold must be finite and non-negative"):
             sinkhorn_plan(c2, threshold=-1e-6)
         with pytest.raises(ValueError, match="cost must be 2D"):
             sinkhorn_plan(jnp.ones((4,), dtype=jnp.float32))
