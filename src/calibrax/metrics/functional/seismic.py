@@ -23,7 +23,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
-from substrax.math import pow2_divisor, safe_sqrt, scaled_norm, working_float_dtype
+from substrax.math import frexp, pow2_divisor, safe_sqrt, scaled_norm, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
@@ -671,7 +671,7 @@ def seismic_envelope_misfit(  # noqa: DOC502  # shape mismatch raised by _prepar
 
 def _pow2_exponent(scale: jax.Array) -> jax.Array:
     """Return exact integer ``k`` for power-of-two ``scale = 2**k`` under ``stop_gradient``."""
-    return jax.lax.stop_gradient(jnp.frexp(scale)[1] - jnp.int32(1))
+    return jax.lax.stop_gradient(frexp(scale)[1] - jnp.int32(1))
 
 
 def _awi_unit_energy(

@@ -10,6 +10,7 @@ from substrax.testing.accuracy import assert_forward_error, mixed_condition_numb
 
 from calibrax.metrics import MetricRegistry
 from calibrax.metrics.functional.seismic import (
+    _pow2_exponent,
     seismic_awi_misfit,
     seismic_envelope_misfit,
     seismic_unbalanced_ot_misfit,
@@ -428,6 +429,49 @@ class TestSeismicEnvelopeAwiAndUnbalancedOT:
                 gp, gd = jax.grad(fn_un, argnums=(0, 1))(pa, da)
                 assert jnp.all(jnp.isfinite(gp))
                 assert jnp.all(jnp.isfinite(gd))
+
+    def test_pow2_exponent_matches_numpy_frexp_on_normal_and_subnormal_powers(self) -> None:
+        """_pow2_exponent matches np.frexp(x)[1] - 1 on normal and subnormal powers of two."""
+        f32_vals = np.array(
+            [
+                np.ldexp(np.float32(1.0), -149),
+                np.ldexp(np.float32(8.0), -149),
+                np.ldexp(np.float32(1.0), -127),
+                np.ldexp(np.float32(1.0), -126),
+                np.float32(1.0),
+                np.ldexp(np.float32(1.0), 127),
+            ],
+            dtype=np.float32,
+        )
+        f32_expected = (np.frexp(f32_vals)[1] - 1).astype(np.int32)
+        with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+            x32 = jnp.asarray(f32_vals)
+            np.testing.assert_array_equal(np.asarray(_pow2_exponent(x32)), f32_expected)
+            np.testing.assert_array_equal(np.asarray(jax.jit(_pow2_exponent)(x32)), f32_expected)
+            np.testing.assert_array_equal(np.asarray(jax.vmap(_pow2_exponent)(x32)), f32_expected)
+
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.debug_nans(True),
+            jax.debug_infs(True),
+        ):
+            f64_vals = np.array(
+                [
+                    np.ldexp(np.float64(1.0), -1074),
+                    np.ldexp(np.float64(8.0), -1074),
+                    np.ldexp(np.float64(1.0), -1023),
+                    np.ldexp(np.float64(1.0), -1022),
+                    np.float64(1.0),
+                    np.ldexp(np.float64(1.0), 1023),
+                ],
+                dtype=np.float64,
+            )
+            f64_expected = (np.frexp(f64_vals)[1] - 1).astype(np.int32)
+            x64 = jnp.asarray(f64_vals)
+            np.testing.assert_array_equal(np.asarray(_pow2_exponent(x64)), f64_expected)
+            np.testing.assert_array_equal(np.asarray(jax.jit(_pow2_exponent)(x64)), f64_expected)
+            np.testing.assert_array_equal(np.asarray(jax.vmap(_pow2_exponent)(x64)), f64_expected)
 
     def test_unbalanced_ot_misfit_zero_identity_shift_monotonicity_and_ad(self) -> None:
         """Unbalanced OT seismic misfit is 0 at p==t, monotone in shift, and differentiable."""

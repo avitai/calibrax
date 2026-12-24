@@ -32,6 +32,8 @@ and uses semantic versioning while the public API stabilizes.
   private `calibrax.metrics._spd` module, and switched `frechet_distance`,
   `spd_affine_invariant_distance`, and `spd_log_euclidean_distance` onto
   `substrax.math.{matrix_sqrtm,matrix_inv_sqrtm,matrix_log_spd}`.
+- `calibrax.metrics.functional.seismic`: replaced `jnp.frexp` in `_pow2_exponent` with
+  subnormal-exact `substrax.math.frexp` (no `jnp.frexp` remains in `src/calibrax`).
 
 ### Fixed
 
