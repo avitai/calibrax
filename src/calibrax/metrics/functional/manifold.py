@@ -32,10 +32,9 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from substrax.math import working_float_dtype
+from substrax.math import matrix_inv_sqrtm, matrix_log_spd, working_float_dtype
 from substrax.solver import nan_when_false
 
-from calibrax.metrics._spd import matrix_inv_sqrtm, matrix_log_spd
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_asinh, safe_norm, safe_root
 from calibrax.metrics.functional._hyperboloid import hyperboloid_haversine_distance
 

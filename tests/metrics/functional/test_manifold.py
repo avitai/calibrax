@@ -15,7 +15,6 @@ from jax.test_util import check_grads
 from scipy.linalg import subspace_angles
 from substrax.testing.accuracy import assert_forward_error
 
-from calibrax.metrics._spd import matrix_inv_sqrtm, matrix_log_spd, matrix_sqrtm
 from calibrax.metrics.functional.distance import lorentz_distance
 from calibrax.metrics.functional.generative import frechet_distance
 from calibrax.metrics.functional.manifold import (
@@ -606,12 +605,10 @@ class TestUltrahyperbolicDistance:
 
 
 class TestSPDDegenerateEigenvalueAD:
-    """Verify degenerate-eigenvalue AD, floored tangents, and kernel regions for SPD operators."""
+    """Verify degenerate-eigenvalue, floored-spectrum, and transform AD on SPD metrics."""
 
-    def test_spd_spectral_operators_exact_through_third_order_at_degenerate_identity(self) -> None:
-        """``matrix_sqrtm``, ``matrix_inv_sqrtm``, and ``matrix_log_spd`` match exact Taylor jets
-        at well-conditioned spectra (kappa <= 4).
-        """
+    def test_spd_metrics_hessian_hvp_and_degenerate_gradients(self) -> None:
+        """``spd_affine_invariant_distance`` and ``spd_log_euclidean_distance`` match exact HVPs."""
         with (
             jax.enable_x64(True),
             jax.numpy_dtype_promotion("strict"),
@@ -620,68 +617,12 @@ class TestSPDDegenerateEigenvalueAD:
         ):
             a0 = 4.0 * jnp.eye(3, dtype=jnp.float64)
             v = jnp.array([[1.0, 0.3, -0.2], [0.3, -0.5, 0.4], [-0.2, 0.4, 0.7]], dtype=jnp.float64)
-            v2 = v @ v
-            v3 = v2 @ v
-            t0 = jnp.float64(0.0)
-
-            # At a0 = 4I, kappa(a0) = 1.0; k-th derivative of f(4I + tV) has condition factor
-            # <= 2^k from k nested Lyapunov / expm solves (1st: 2, 2nd: 4, 3rd: 8).
-            # sqrt(4I + tV) = 2I + (1/4) t V - (1/64) t^2 V^2 + (1/512) t^3 V^3
-            f_sqrt = lambda t: matrix_sqrtm(a0 + t * v)  # noqa: E731
-            assert_forward_error(jax.jacfwd(f_sqrt)(t0), 0.25 * v, condition=2.0, what="sqrt d1")
-            assert_forward_error(
-                jax.jacfwd(jax.jacfwd(f_sqrt))(t0),
-                -(1.0 / 32.0) * v2,
-                condition=4.0,
-                what="sqrt d2",
-            )
-            assert_forward_error(
-                jax.jacfwd(jax.jacfwd(jax.jacfwd(f_sqrt)))(t0),
-                (3.0 / 256.0) * v3,
-                condition=8.0,
-                what="sqrt d3",
-            )
-
-            # (4I + tV)^{-1/2} = (1/2)I - (1/16) t V + (3/256) t^2 V^2 - (5/2048) t^3 V^3
-            f_inv = lambda t: matrix_inv_sqrtm(a0 + t * v)  # noqa: E731
-            assert_forward_error(
-                jax.jacfwd(f_inv)(t0), -(1.0 / 16.0) * v, condition=2.0, what="inv_sqrt d1"
-            )
-            assert_forward_error(
-                jax.jacfwd(jax.jacfwd(f_inv))(t0),
-                (3.0 / 128.0) * v2,
-                condition=4.0,
-                what="inv_sqrt d2",
-            )
-            assert_forward_error(
-                jax.jacfwd(jax.jacfwd(jax.jacfwd(f_inv)))(t0),
-                -(15.0 / 1024.0) * v3,
-                condition=8.0,
-                what="inv_sqrt d3",
-            )
-
-            # log(4I + tV) = log(4)I + (1/4) t V - (1/32) t^2 V^2 + (1/192) t^3 V^3
-            f_log = lambda t: matrix_log_spd(a0 + t * v)  # noqa: E731
-            assert_forward_error(jax.jacfwd(f_log)(t0), 0.25 * v, condition=2.0, what="log d1")
-            assert_forward_error(
-                jax.jacfwd(jax.jacfwd(f_log))(t0), -(1.0 / 16.0) * v2, condition=4.0, what="log d2"
-            )
-            assert_forward_error(
-                jax.jacfwd(jax.jacfwd(jax.jacfwd(f_log)))(t0),
-                (1.0 / 32.0) * v3,
-                condition=8.0,
-                what="log d3",
-            )
-
-            # Reverse-mode gradients and Hessians at degenerate SPD matrices (a0 = 4I, b_deg = 2I)
-            # match the closed-form analytic Hessian of ||log(A) - log(2) I||_F:
-            #   g(t) = ||log(4I + tV) - log(2)I||_F
-            #   H(4I)[V] = ((1 - log 2) / (16 sqrt(3) log 2)) V - (tr(V) / (48 sqrt(3) log 2)) I
             b_deg = 2.0 * jnp.eye(3, dtype=jnp.float64)
-            aff_fn = lambda a: spd_affine_invariant_distance(a, b_deg)  # noqa: E731
-            log_fn = lambda a: spd_log_euclidean_distance(a, b_deg)  # noqa: E731
-            h_aff = jax.hessian(aff_fn)(a0)
-            h_log = jax.hessian(log_fn)(a0)
+
+            # Closed-form analytic Hessian of g(t) = ||log(4I + tV) - log(2)I||_F:
+            #   H(4I)[V] = ((1 - log 2) / (16 sqrt(3) log 2)) V - (tr(V) / (48 sqrt(3) log 2)) I
+            h_aff = jax.hessian(lambda a: spd_affine_invariant_distance(a, b_deg))(a0)
+            h_log = jax.hessian(lambda a: spd_log_euclidean_distance(a, b_deg))(a0)
             hvp_aff_ad = jnp.tensordot(h_aff, v, axes=([2, 3], [0, 1]))
             hvp_log_ad = jnp.tensordot(h_log, v, axes=([2, 3], [0, 1]))
             log2 = float(np.log(2.0))
@@ -695,14 +636,30 @@ class TestSPDDegenerateEigenvalueAD:
             assert_forward_error(
                 hvp_log_ad, hvp_exact, condition=8.0, what="spd_log_euclidean Hessian HVP"
             )
+
             eye3 = jnp.eye(3, dtype=jnp.float64)
             g_eye = jax.grad(lambda a: spd_affine_invariant_distance(a, eye3))(eye3)
             assert float(jnp.max(jnp.abs(g_eye))) == 0.0
             g_same = jax.grad(lambda a: spd_affine_invariant_distance(a, b_deg))(b_deg)
             assert jnp.all(jnp.isfinite(g_same))
 
-    def test_spd_floored_eigenvalue_gradients_match_finite_differences(self) -> None:
-        """First- and second-order AD at floored eigenvalues match f(max(lambda, eps))."""
+            check_grads(
+                lambda a: spd_affine_invariant_distance(a, b_deg),
+                (a0,),
+                order=2,
+                modes=("fwd", "rev"),
+                eps=1e-6,
+            )
+            check_grads(
+                lambda a: spd_log_euclidean_distance(a, b_deg),
+                (a0,),
+                order=2,
+                modes=("fwd", "rev"),
+                eps=1e-6,
+            )
+
+    def test_spd_metrics_rank_deficient_and_wide_spectrum_gradients(self) -> None:
+        """Rank-deficient and wide-spectrum covariance inputs yield finite, exact metric grads."""
         with (
             jax.enable_x64(True),
             jax.numpy_dtype_promotion("strict"),
@@ -710,55 +667,6 @@ class TestSPDDegenerateEigenvalueAD:
             jax.debug_infs(True),
         ):
             a_diag = jnp.diag(jnp.array([3.0, 2.0, 0.0], dtype=jnp.float64))
-            q_orth, _ = jnp.linalg.qr(
-                jnp.array([[1.0, 2.0, -1.0], [0.5, -1.0, 2.0], [1.5, 0.3, 0.7]], dtype=jnp.float64)
-            )
-            a_rot = q_orth @ a_diag @ q_orth.T
-            eps = 1e-4
-
-            for fn in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd):
-                for mat in (a_diag, a_rot):
-                    check_grads(
-                        lambda m, f=fn: f(m, eps=eps),
-                        (mat,),
-                        order=1,
-                        modes=("fwd", "rev"),
-                        eps=1e-6,
-                        atol=1e-5,
-                        rtol=1e-5,
-                    )
-
-            # Second-order AD across 1-floored, 2-floored, repeated-active+floored,
-            # active+repeated-floored, and all-floored spectra with eps=0.1 clear of the kink.
-            floored_cases = (
-                q_orth @ jnp.diag(jnp.array([3.0, 2.0, 0.01], dtype=jnp.float64)) @ q_orth.T,
-                q_orth @ jnp.diag(jnp.array([3.0, 0.02, 0.01], dtype=jnp.float64)) @ q_orth.T,
-                q_orth @ jnp.diag(jnp.array([2.0, 2.0, 0.01], dtype=jnp.float64)) @ q_orth.T,
-                q_orth @ jnp.diag(jnp.array([3.0, 0.01, 0.01], dtype=jnp.float64)) @ q_orth.T,
-                q_orth @ jnp.diag(jnp.array([0.02, 0.01, -0.05], dtype=jnp.float64)) @ q_orth.T,
-            )
-            eps_floor = 0.1
-            for fn in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd):
-                for mat in floored_cases:
-                    check_grads(
-                        lambda m, f=fn: f(m, eps=eps_floor),
-                        (mat,),
-                        order=2,
-                        modes=("fwd", "rev"),
-                        eps=1e-6,
-                        atol=1e-5,
-                        rtol=1e-5,
-                    )
-
-            # Exact kink (eigenvalues equal to eps) stays finite under debug_nans/debug_infs.
-            a_kink = q_orth @ jnp.diag(jnp.array([3.0, 0.1, 0.1], dtype=jnp.float64)) @ q_orth.T
-            for fn in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd):
-                g_kink = jax.grad(lambda m, f=fn: jnp.sum(f(m, eps=eps_floor)))(a_kink)
-                h_kink = jax.hessian(lambda m, f=fn: jnp.sum(f(m, eps=eps_floor)))(a_kink)
-                assert jnp.all(jnp.isfinite(g_kink))
-                assert jnp.all(jnp.isfinite(h_kink))
-
-            # Exact downstream rank-deficient covariance gradients (FID and SPD log-Euclidean).
             zero_mu = jnp.zeros((3,), dtype=jnp.float64)
             eye3 = jnp.eye(3, dtype=jnp.float64)
             g_fid = jax.grad(lambda ca: frechet_distance(zero_mu, ca, zero_mu, eye3))(a_diag)
@@ -768,100 +676,6 @@ class TestSPDDegenerateEigenvalueAD:
             g_le = jax.grad(lambda a: spd_log_euclidean_distance(a, eye3))(a_le)
             assert float(jnp.abs(g_le[2, 2])) == 0.0
 
-        # Float32 conditioning: floored mode at default eps=1e-8 must not amplify Q-subspace
-        # rounding noise by f'(eps) (~1e8 for log, ~5e11 for inv_sqrt).
-        with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
-            q32, _ = jnp.linalg.qr(
-                jnp.array([[1.0, 2.0, -1.0], [0.5, -1.0, 2.0], [1.5, 0.3, 0.7]], dtype=jnp.float32)
-            )
-            m32 = q32 @ jnp.diag(jnp.array([3.0, 2.0, -1e-4], dtype=jnp.float32)) @ q32.T
-            f32_results = {
-                fn.__name__: (
-                    jax.grad(lambda m, f=fn: jnp.sum(f(m, eps=1e-8)))(m32),
-                    jax.hessian(lambda m, f=fn: jnp.sum(f(m, eps=1e-8)))(m32),
-                )
-                for fn in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd)
-            }
-        with jax.enable_x64(True):
-            m64 = jnp.asarray(np.asarray(m32), dtype=jnp.float64)
-            for fn in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd):
-                g32, h32 = f32_results[fn.__name__]
-                g64 = jax.grad(lambda m, f=fn: jnp.sum(f(m, eps=1e-8)))(m64)
-                h64 = jax.hessian(lambda m, f=fn: jnp.sum(f(m, eps=1e-8)))(m64)
-                # Active spectrum [3, 2] has kappa = 1.5; Hessian scales by kappa^2 * ||f'||.
-                assert_forward_error(
-                    g32, g64, condition=4.0, what=f"f32 floored grad {fn.__name__}"
-                )
-                assert_forward_error(
-                    h32, h64, condition=16.0, what=f"f32 floored hess {fn.__name__}"
-                )
-
-    def test_matrix_log_spd_three_region_kernel_sweep(self) -> None:
-        """Sweep all three Daleckii-Krein log-kernel regions (series, arctanh, wide) on diag(a, b)."""
-        # Ratios spanning small (|t|<1e-3, including t~8e-4 sensitive to t^2/3), exact boundaries
-        # (1e-3, 0.5), mid arctanh (1e-3 <= |t| < 0.5), and wide (|t| >= 0.5).
-        t_targets = [1e-5, 5e-4, 8e-4, 1e-3, 0.05, 0.25, 0.499, 0.5, 0.8, 0.999]
-        for enable_x64, dtype in ((False, jnp.float32), (True, jnp.float64)):
-            with (
-                jax.enable_x64(enable_x64),
-                jax.numpy_dtype_promotion("strict"),
-                jax.debug_nans(True),
-                jax.debug_infs(True),
-            ):
-                tangent = jnp.array([[0.0, 1.0], [1.0, 0.0]], dtype=dtype)
-                for t_val in t_targets:
-                    a_val = 1.0 + t_val
-                    b_val = 1.0 - t_val
-                    # Exact float64 divided difference (log(a) - log(b)) / (a - b).
-                    ref_phi = float((np.log(a_val) - np.log(b_val)) / (a_val - b_val))
-                    mat = jnp.diag(jnp.array([a_val, b_val], dtype=dtype))
-                    _, dlog = jax.jvp(matrix_log_spd, (mat,), (tangent,))
-                    assert_forward_error(
-                        dlog[0, 1],
-                        np.float64(ref_phi),
-                        condition=1.0,
-                        what=f"log kernel {dtype} t={t_val}",
-                    )
-
-    def test_spd_single_eigh_compiled_and_batched_inputs(self) -> None:
-        """Compiled jvp/grad/hessian run at most one eigh; batched (..., d, d) inputs are supported."""
-        with (
-            jax.enable_x64(True),
-            jax.numpy_dtype_promotion("strict"),
-            jax.debug_nans(True),
-            jax.debug_infs(True),
-        ):
-            a = jnp.array([[3.0, 0.5, -0.2], [0.5, 2.0, 0.3], [-0.2, 0.3, 1.5]], dtype=jnp.float64)
-            v = jnp.array([[0.2, 0.3, -0.4], [0.3, -0.1, 0.5], [-0.4, 0.5, 0.6]], dtype=jnp.float64)
-            for fn in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd):
-                for compiled in (
-                    jax.jit(lambda m, dm, f=fn: jax.jvp(f, (m,), (dm,))).lower(a, v).compile(),
-                    jax.jit(jax.grad(lambda m, f=fn: jnp.sum(f(m)))).lower(a).compile(),
-                    jax.jit(jax.hessian(lambda m, f=fn: jnp.sum(f(m)))).lower(a).compile(),
-                ):
-                    hlo = compiled.as_text() or ""
-                    eigh_calls = len(re.findall(r"custom-call.*syevd", hlo))
-                    assert eigh_calls <= 1, f"{fn.__name__} compiled {eigh_calls} syevd calls"
-
-            # Batched (5, 4, 4) primal, jvp, and grad match vmap.
-            eye4 = jnp.eye(4, dtype=jnp.float64)
-            batch_a = jnp.stack([(i + 1.5) * eye4 + 0.1 * jnp.ones((4, 4)) for i in range(5)])
-            batch_v = jnp.stack([0.2 * eye4 for _ in range(5)])
-            for fn in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd):
-                val_b, dval_b = jax.jvp(fn, (batch_a,), (batch_v,))
-                val_v, dval_v = jax.vmap(lambda m, dm, f=fn: jax.jvp(f, (m,), (dm,)))(
-                    batch_a, batch_v
-                )
-                assert val_b.shape == (5, 4, 4)
-                assert_forward_error(val_b, val_v, condition=2.0, what=f"batched {fn.__name__}")
-                assert_forward_error(
-                    dval_b, dval_v, condition=2.0, what=f"batched jvp {fn.__name__}"
-                )
-                with pytest.raises(ValueError, match="square matrices"):
-                    fn(jnp.ones((3, 4), dtype=jnp.float64))
-
-    def test_matrix_log_spd_wide_spectrum_and_noncommuting_partial_degeneracy(self) -> None:
-        """Three-region Daleckii-Krein kernel handles wide ratios and non-commuting degeneracies."""
         with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
             theta = jnp.float32(0.4)
             rot32 = jnp.array(
@@ -871,68 +685,42 @@ class TestSPDDegenerateEigenvalueAD:
             eye2_32 = jnp.eye(2, dtype=jnp.float32)
             for lam in ([1.0, 1e-8], [100.0, 1e-6]):
                 mat = rot32 @ jnp.diag(jnp.array(lam, dtype=jnp.float32)) @ rot32.T
-                g_log = jax.grad(lambda m: jnp.sum(matrix_log_spd(m)))(mat)
                 g_aff = jax.grad(lambda m: spd_affine_invariant_distance(m, eye2_32))(mat)
                 g_le = jax.grad(lambda m: spd_log_euclidean_distance(m, eye2_32))(mat)
-                assert jnp.all(jnp.isfinite(g_log))
                 assert jnp.all(jnp.isfinite(g_aff))
                 assert jnp.all(jnp.isfinite(g_le))
 
+    def test_spd_metrics_jit_vmap_grad_and_single_syevd_per_operator(self) -> None:
+        """SPD metrics compose under jit/vmap/grad and compile one syevd per matrix_log_spd."""
         with (
             jax.enable_x64(True),
             jax.numpy_dtype_promotion("strict"),
             jax.debug_nans(True),
             jax.debug_infs(True),
         ):
-            # Wide spectrum strictly above default eps=1e-8 where t = (l1-l2)/(l1+l2) rounds to 1.0
-            # in float64 (kappa = 1e17), verifying the wide branch avoids arctanh(+-1) infinities.
-            wide64 = jnp.diag(jnp.array([1e10, 1e-7], dtype=jnp.float64))
-            g_wide64 = jax.grad(lambda m: jnp.sum(matrix_log_spd(m)))(wide64)
-            assert jnp.all(jnp.isfinite(g_wide64))
-            assert_forward_error(
-                jnp.diag(g_wide64),
-                jnp.array([1e-10, 1e7], dtype=jnp.float64),
-                condition=1.0,
-                what="wide64 diag(grad(sum(log)))",
+            a = jnp.array([[3.0, 0.5, -0.2], [0.5, 2.0, 0.3], [-0.2, 0.3, 1.5]], dtype=jnp.float64)
+            b = jnp.array(
+                [[2.2, -0.1, 0.2], [-0.1, 1.8, -0.3], [0.2, -0.3, 2.5]], dtype=jnp.float64
             )
 
-            # Non-commuting partially-degenerate 3x3 matrix (eigenvalues [4, 4, 1], kappa = 4):
-            # verify 1st, 2nd, 3rd directional derivatives of X(t)^2 = A(t) and exp(L(t)) = A(t)
-            # using problem-conditioned scales derived from kappa = 4 and ||V||_F.
-            a_part = jnp.diag(jnp.array([4.0, 4.0, 1.0], dtype=jnp.float64))
-            v = jnp.array(
-                [[0.3, 0.2, -0.5], [0.2, -0.4, 0.6], [-0.5, 0.6, 0.1]],
-                dtype=jnp.float64,
+            compiled = (
+                jax.jit(jax.grad(lambda m: spd_log_euclidean_distance(m, b))).lower(a).compile()
             )
-            t0 = jnp.float64(0.0)
-            kappa_a = 4.0
-            v_norm = float(jnp.linalg.norm(v))
-            u_64 = 0.5 * float(jnp.finfo(jnp.float64).eps)
+            hlo = compiled.as_text() or ""
+            # One syevd for log(a) (and its custom_jvp) + at most one for constant log(b).
+            assert len(re.findall(r"custom-call.*syevd", hlo)) <= 2
 
-            f_sqrt = lambda t: matrix_sqrtm(a_part + t * v)  # noqa: E731
-            sq_id = lambda t: f_sqrt(t) @ f_sqrt(t)  # noqa: E731
-            assert_forward_error(
-                jax.jacfwd(sq_id)(t0), v, condition=kappa_a, what="noncomm sqrt d1"
-            )
-            assert (
-                float(jnp.linalg.norm(jax.jacfwd(jax.jacfwd(sq_id))(t0)))
-                <= 30.0 * (kappa_a**2) * (v_norm**2) * u_64
-            )
-            assert (
-                float(jnp.linalg.norm(jax.jacfwd(jax.jacfwd(jax.jacfwd(sq_id)))(t0)))
-                <= 30.0 * (kappa_a**3) * (v_norm**3) * u_64
-            )
+            batch_a = jnp.stack([a, 1.5 * a, 2.0 * a], axis=0)
+            batch_b = jnp.stack([b, 0.8 * b, 1.2 * b], axis=0)
+            for fn in (spd_affine_invariant_distance, spd_log_euclidean_distance):
+                vmapped_val = jax.jit(jax.vmap(fn))(batch_a, batch_b)
+                loop_val = jnp.stack([fn(batch_a[i], batch_b[i]) for i in range(3)])
+                assert_forward_error(
+                    vmapped_val, loop_val, condition=4.0, what=f"vmap {fn.__name__}"
+                )
 
-            f_log = lambda t: matrix_log_spd(a_part + t * v)  # noqa: E731
-            exp_id = lambda t: jax.scipy.linalg.expm(f_log(t))  # noqa: E731
-            assert_forward_error(
-                jax.jacfwd(exp_id)(t0), v, condition=kappa_a**2, what="noncomm log d1"
-            )
-            assert (
-                float(jnp.linalg.norm(jax.jacfwd(jax.jacfwd(exp_id))(t0)))
-                <= 30.0 * (kappa_a**3) * (v_norm**2) * u_64
-            )
-            assert (
-                float(jnp.linalg.norm(jax.jacfwd(jax.jacfwd(jax.jacfwd(exp_id)))(t0)))
-                <= 30.0 * (kappa_a**4) * (v_norm**3) * u_64
-            )
+                vmapped_grad = jax.jit(jax.vmap(jax.grad(fn)))(batch_a, batch_b)
+                loop_grad = jnp.stack([jax.grad(fn)(batch_a[i], batch_b[i]) for i in range(3)])
+                assert_forward_error(
+                    vmapped_grad, loop_grad, condition=8.0, what=f"vmap grad {fn.__name__}"
+                )
