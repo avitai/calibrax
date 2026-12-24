@@ -203,19 +203,22 @@ perceptual similarity judgments. Unlike FID (Tier 1), the calibration
 weights are trainable.
 
 ```python
-import flax.nnx as nnx
 from calibrax.metrics.plugins.image import LPIPSMetric
 
-lpips = LPIPSMetric(rngs=nnx.Rngs(0))
+lpips = LPIPSMetric(backbone="vgg")
 
-# Per-layer VGG features: last dim must match feature_channels (64, 128, 256, 512, 512)
-layer1_a, layer1_b = jnp.ones((4, 64)), jnp.ones((4, 64)) * 0.9
-layer2_a, layer2_b = jnp.ones((4, 128)), jnp.ones((4, 128)) * 0.9
-layer3_a, layer3_b = jnp.ones((4, 256)), jnp.ones((4, 256)) * 0.9
-layer4_a, layer4_b = jnp.ones((4, 512)), jnp.ones((4, 512)) * 0.9
-layer5_a, layer5_b = jnp.ones((4, 512)), jnp.ones((4, 512)) * 0.9
+# Per-layer VGG features: (batch, height, width, channels) matching (64, 128, 256, 512, 512)
+layer1_a, layer1_b = jnp.ones((4, 8, 8, 64)), jnp.ones((4, 8, 8, 64)) * 0.9
+layer2_a, layer2_b = jnp.ones((4, 4, 4, 128)), jnp.ones((4, 4, 4, 128)) * 0.9
+layer3_a, layer3_b = jnp.ones((4, 4, 4, 256)), jnp.ones((4, 4, 4, 256)) * 0.9
+layer4_a, layer4_b = jnp.ones((4, 2, 2, 512)), jnp.ones((4, 2, 2, 512)) * 0.9
+layer5_a, layer5_b = jnp.ones((4, 2, 2, 512)), jnp.ones((4, 2, 2, 512)) * 0.9
 
-# Pass per-layer VGG feature differences
+# Pure-JAX per-sample distances (batch,) or stateful accumulation via update/compute
+per_sample = lpips.compute_per_sample(
+    [layer1_a, layer2_a, layer3_a, layer4_a, layer5_a],
+    [layer1_b, layer2_b, layer3_b, layer4_b, layer5_b],
+)
 lpips.update(
     features_a=[layer1_a, layer2_a, layer3_a, layer4_a, layer5_a],
     features_b=[layer1_b, layer2_b, layer3_b, layer4_b, layer5_b],

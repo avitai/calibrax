@@ -11,15 +11,135 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from importlib import resources
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import nnx
 from jax.typing import ArrayLike
+from substrax.math import safe_norm
 
 from calibrax.metrics._utils import _FEATURE_MATRIX_NDIM
 from calibrax.metrics.functional.generative import frechet_feature_distance, inception_score
 from calibrax.metrics.stateful._base import FrozenBackboneMetric, LearnedMetric
+
+
+LPIPSBackbone = Literal["alex", "vgg", "squeeze"]
+
+LPIPS_BACKBONE_CHANNELS: dict[LPIPSBackbone, tuple[int, ...]] = {
+    "alex": (64, 192, 384, 256, 256),
+    "vgg": (64, 128, 256, 512, 512),
+    "squeeze": (64, 128, 256, 384, 384, 512, 512),
+}
+
+_LPIPS_SCALING_SHIFT: tuple[float, float, float] = (-0.030, -0.088, -0.188)
+_LPIPS_SCALING_SCALE: tuple[float, float, float] = (0.458, 0.448, 0.450)
+_LPIPS_FEATURE_MIN_NDIM = 3
+_LPIPS_FEATURE_MAX_NDIM = 4
+_LPIPS_RGB_CHANNELS = 3
+
+
+def scale_lpips_images(images: ArrayLike, *, normalize: bool = False) -> jax.Array:
+    """Apply the LPIPS v0.1 input scaling layer before backbone feature extraction.
+
+    Matches ``ScalingLayer`` in Zhang et al. (CVPR 2018, ``lpips`` 0.1.4):
+    ``(x - shift) / scale`` with ``shift = (-0.030, -0.088, -0.188)`` and
+    ``scale = (0.458, 0.448, 0.450)`` on channels-last RGB images in ``[-1, 1]``.
+
+    Args:
+        images: Channels-last RGB image array of shape ``(..., 3)``.
+        normalize: If ``True``, map inputs from ``[0, 1]`` to ``[-1, 1]`` via
+            ``2 * images - 1`` before applying the v0.1 shift and scale.
+
+    Returns:
+        Scaled image array with the same shape and floating dtype as ``images``.
+
+    Raises:
+        ValueError: If the trailing dimension of ``images`` is not 3.
+    """
+    arr = jnp.asarray(images)
+    if not jnp.issubdtype(arr.dtype, jnp.floating):
+        arr = arr.astype(jnp.float32)
+    if arr.ndim == 0 or arr.shape[-1] != _LPIPS_RGB_CHANNELS:
+        raise ValueError(f"Expected channels-last RGB images with shape (..., 3), got {arr.shape}.")
+    if normalize:
+        two = jnp.asarray(2.0, dtype=arr.dtype)
+        one = jnp.asarray(1.0, dtype=arr.dtype)
+        arr = two * arr - one
+    shift = jnp.asarray(_LPIPS_SCALING_SHIFT, dtype=arr.dtype)
+    scale = jnp.asarray(_LPIPS_SCALING_SCALE, dtype=arr.dtype)
+    return (arr - shift) / scale
+
+
+def _resolve_lpips_channels(
+    backbone: LPIPSBackbone | None,
+    feature_channels: tuple[int, ...] | None,
+    *,
+    pretrained: bool,
+) -> tuple[int, ...]:
+    """Validate backbone/channel arguments and return per-layer channel counts."""
+    if backbone is not None and backbone not in LPIPS_BACKBONE_CHANNELS:
+        supported = ", ".join(sorted(LPIPS_BACKBONE_CHANNELS))
+        raise ValueError(f"Unknown LPIPS backbone {backbone!r}; expected one of: {supported}.")
+    if pretrained:
+        if backbone is None:
+            raise ValueError(
+                "pretrained=True requires a named backbone ('alex', 'vgg', 'squeeze')."
+            )
+        expected = LPIPS_BACKBONE_CHANNELS[backbone]
+        if feature_channels is not None and tuple(feature_channels) != expected:
+            raise ValueError(
+                f"feature_channels={feature_channels} does not match pretrained backbone "
+                f"{backbone!r} channels {expected}."
+            )
+        return expected
+    if feature_channels is not None:
+        channels = tuple(feature_channels)
+        if not channels or any(ch <= 0 for ch in channels):
+            raise ValueError(f"feature_channels must be non-empty positive ints, got {channels}.")
+        return channels
+    if backbone is not None:
+        return LPIPS_BACKBONE_CHANNELS[backbone]
+    raise ValueError("Specify backbone or feature_channels when pretrained=False.")
+
+
+def _load_pretrained_lpips_weights(backbone: LPIPSBackbone) -> tuple[np.ndarray, ...]:
+    """Load converted v0.1 calibration weights for ``backbone`` from package data."""
+    resource = resources.files("calibrax.metrics.plugins._lpips_weights").joinpath(
+        f"{backbone}_v0.1.npz"
+    )
+    channels = LPIPS_BACKBONE_CHANNELS[backbone]
+    with resources.as_file(resource) as path, np.load(path, allow_pickle=False) as archive:
+        return tuple(
+            np.asarray(archive[f"layer_{idx}"], dtype=np.float32) for idx in range(len(channels))
+        )
+
+
+def _validate_lpips_feature_pair(
+    feat_a: jax.Array,
+    feat_b: jax.Array,
+    *,
+    expected_channels: int,
+    layer_idx: int,
+) -> None:
+    """Validate rank, shape equality, and trailing channel count for one LPIPS layer."""
+    if feat_a.shape != feat_b.shape:
+        raise ValueError(
+            f"LPIPS layer {layer_idx} feature shapes do not match: "
+            f"{feat_a.shape} vs {feat_b.shape}."
+        )
+    if not (_LPIPS_FEATURE_MIN_NDIM <= feat_a.ndim <= _LPIPS_FEATURE_MAX_NDIM):
+        raise ValueError(
+            f"LPIPS layer {layer_idx} features must be 3D (H, W, C) or 4D (B, H, W, C), "
+            f"got shape {feat_a.shape}."
+        )
+    if feat_a.shape[-1] != expected_channels:
+        raise ValueError(
+            f"LPIPS layer {layer_idx} expected {expected_channels} channels, "
+            f"got {feat_a.shape[-1]}."
+        )
 
 
 # Feature inputs are (samples, features); anything deeper is raw images.
@@ -170,65 +290,219 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
 
 
 class LPIPSMetric(LearnedMetric):
-    """Learned Perceptual Image Patch Similarity.
+    """Learned Perceptual Image Patch Similarity (Zhang et al., CVPR 2018, Eq. 1).
 
-    Tier 2: Uses pretrained VGG features with LEARNED linear calibration
-    weights that were trained on human perceptual judgments.
+    Computes per-layer unit L2 channel-normalized squared feature differences,
+    weights each channel through a bias-free non-negative linear projection,
+    averages spatially over ``(H, W)``, and sums across feature layers.
 
-    The calibration weights are trainable -- unlike FID (Tier 1) which
-    uses only frozen features.
+    Bundled v0.1 linear calibration weights for the ``alex``, ``vgg``, and
+    ``squeeze`` torchvision backbones (converted from ``lpips`` 0.1.4,
+    BSD-2-Clause) are loaded automatically when ``pretrained=True``. These
+    weights are calibrated for features extracted after :func:`scale_lpips_images`
+    on the corresponding backbone.
 
     Examples:
-        >>> lpips = LPIPSMetric(rngs=nnx.Rngs(0))
-        >>> lpips.update(image_a=img1, image_b=img2)
-        >>> result = lpips.compute()  # {"lpips": 0.12}
+        >>> lpips = LPIPSMetric(backbone="vgg")
+        >>> scores = lpips.compute_per_sample(features_a, features_b)
     """
 
     def __init__(
         self,
         *,
-        feature_channels: tuple[int, ...] = (64, 128, 256, 512, 512),
-        rngs: nnx.Rngs,
+        backbone: LPIPSBackbone | None = "vgg",
+        feature_channels: tuple[int, ...] | None = None,
+        pretrained: bool = True,
+        rngs: nnx.Rngs | None = None,
+        eps: float = 1e-10,
     ) -> None:
         """Initialize LPIPS metric.
 
         Args:
-            feature_channels: Number of channels at each VGG layer.
-            rngs: RNG streams for parameter initialization.
+            backbone: Named pretrained backbone whose v0.1 calibration weights
+                and channel layout apply (``"alex"``, ``"vgg"``, or ``"squeeze"``),
+                or ``None`` when providing custom ``feature_channels`` with
+                ``pretrained=False``.
+            feature_channels: Explicit per-layer channel counts. Optional when
+                ``backbone`` is named.
+            pretrained: If ``True``, load bundled v0.1 calibration weights for
+                ``backbone`` and mark the metric calibrated for evaluation.
+            rngs: RNG streams for initializing uncalibrated layers when
+                ``pretrained=False``. Optional when ``pretrained=True``.
+            eps: Normalization denominator offset matching ``lpips`` 0.1.4
+                (``1e-10``).
+
+        Raises:
+            ValueError: If backbone/channel arguments are invalid, ``eps <= 0``,
+                or ``pretrained=False`` is requested without ``rngs``.
         """
         super().__init__(name="lpips")
+        if eps <= 0.0:
+            raise ValueError(f"eps must be positive, got {eps}.")
+        channels = _resolve_lpips_channels(backbone, feature_channels, pretrained=pretrained)
+        if not pretrained and rngs is None:
+            raise ValueError("rngs is required when pretrained=False.")
+
+        init_rngs = rngs if rngs is not None else nnx.Rngs(0)
+        self._backbone: LPIPSBackbone | None = backbone
+        self._feature_channels: tuple[int, ...] = channels
+        self._eps: float = float(eps)
+        self.deterministic: bool = True
+        self._calibrated: bool = False
         self._layer_weights = nnx.List(
-            [nnx.Linear(in_features=ch, out_features=1, rngs=rngs) for ch in feature_channels]
+            [
+                nnx.Linear(in_features=ch, out_features=1, use_bias=False, rngs=init_rngs)
+                for ch in channels
+            ]
         )
-        self._scores: list[float] = []
+        if pretrained and backbone is not None:
+            self.load_weights(_load_pretrained_lpips_weights(backbone))
+        self._scores: list[jax.Array] = []
 
-    def reset(self) -> None:
-        """Reset accumulated scores."""
-        self._scores = []
+    @property
+    def backbone(self) -> LPIPSBackbone | None:
+        """Named backbone whose v0.1 calibration layout this metric uses, or ``None``."""
+        return self._backbone
 
-    def update(self, *, features_a: Sequence[ArrayLike], features_b: Sequence[ArrayLike]) -> None:
-        """Compute LPIPS between two images from their pre-extracted per-layer VGG features.
+    @property
+    def feature_channels(self) -> tuple[int, ...]:
+        """Per-layer channel counts expected on the trailing axis of each feature map."""
+        return self._feature_channels
+
+    @property
+    def is_calibrated(self) -> bool:
+        """Whether calibrated non-negative channel weights have been loaded."""
+        return self._calibrated
+
+    def load_weights(self, weights: Sequence[ArrayLike]) -> None:
+        """Load non-negative per-channel calibration weights for all layers.
 
         Args:
-            features_a: Per-layer features of the first images, one array per layer.
-            features_b: Per-layer features of the second images, in the same layers.
+            weights: Sequence of 1D arrays of shape ``(C_l,)`` or 2D arrays of
+                shape ``(C_l, 1)``, one per layer, with finite non-negative entries.
+
+        Raises:
+            ValueError: If layer counts, channel shapes, finiteness, or
+                non-negativity constraints are violated.
         """
-        total = 0.0
-        for layer_feat_a, layer_feat_b, linear in zip(
-            features_a, features_b, self._layer_weights, strict=True
+        if len(weights) != len(self._layer_weights):
+            raise ValueError(
+                f"Expected {len(self._layer_weights)} weight arrays, got {len(weights)}."
+            )
+        kernels: list[jax.Array] = []
+        for idx, (weight, expected_ch) in enumerate(
+            zip(weights, self._feature_channels, strict=True)
         ):
-            diff = jnp.asarray(layer_feat_a) - jnp.asarray(layer_feat_b)
-            weighted = linear(diff)
-            total += float(jnp.mean(weighted**2))
+            arr = jnp.asarray(weight, dtype=jnp.float32)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            if arr.shape != (expected_ch, 1):
+                raise ValueError(
+                    f"Layer {idx} weight shape must be ({expected_ch},) or ({expected_ch}, 1), "
+                    f"got {arr.shape}."
+                )
+            if not bool(jnp.all(jnp.isfinite(arr))):
+                raise ValueError(f"Layer {idx} calibration weights must be finite.")
+            if bool(jnp.any(arr < 0.0)):
+                raise ValueError(f"Layer {idx} calibration weights must be non-negative.")
+            kernels.append(arr)
+        for linear, kernel in zip(self._layer_weights, kernels, strict=True):
+            linear.kernel[...] = kernel
+        self._calibrated = True
 
-        self._scores.append(total)
+    def clamp_weights(self) -> None:
+        """Clamp all channel calibration weights to be non-negative in place.
 
-    def compute(self) -> dict[str, float]:
-        """Compute mean LPIPS from accumulated scores.
+        Matches post-step non-negativity projection in ``lpips`` 0.1.4
+        (``lpips/trainer.py:104-107``).
+        """
+        for linear in self._layer_weights:
+            linear.kernel[...] = jnp.maximum(
+                linear.kernel[...], jnp.asarray(0.0, dtype=linear.kernel[...].dtype)
+            )
+
+    def reset(self) -> None:
+        """Reset accumulated per-sample scores."""
+        self._scores = []
+
+    def compute_per_sample(
+        self,
+        features_a: Sequence[ArrayLike],
+        features_b: Sequence[ArrayLike],
+    ) -> jax.Array:
+        """Compute pure-JAX per-sample LPIPS distances with zero host syncs.
+
+        Implements Zhang et al. (2018, Eq. 1) using channel-wise L2
+        normalization ``x / (safe_norm(x) + eps)``, elementwise squared
+        differences, bias-free per-channel linear weighting, spatial mean over
+        ``(H, W)``, and summation over layers.
+
+        Args:
+            features_a: Per-layer channels-last feature maps of the first input,
+                each of shape ``(B, H, W, C_l)`` or unbatched ``(H, W, C_l)``.
+            features_b: Per-layer channels-last feature maps of the second input,
+                matching ``features_a`` in length and shapes.
 
         Returns:
-            {"lpips": <value>} or {"lpips": 0.0} if no updates.
+            Pure-JAX distance array of shape ``(B,)`` for 4D inputs or scalar
+            ``()`` for 3D inputs.
+
+        Raises:
+            RuntimeError: If calibration weights are uninitialized outside
+                fitting mode (``train()``).
+            ValueError: If layer counts, feature ranks, shapes, or channel
+                counts do not match.
+        """
+        if not self._calibrated and self.deterministic:
+            raise RuntimeError(
+                "LPIPSMetric calibration weights are uninitialized; load pretrained "
+                "backbone weights (pretrained=True), call load_weights(...), or "
+                "switch to fitting mode via train()."
+            )
+        if len(features_a) != len(self._layer_weights) or len(features_b) != len(
+            self._layer_weights
+        ):
+            raise ValueError(
+                f"Expected {len(self._layer_weights)} feature layers, got "
+                f"{len(features_a)} and {len(features_b)}."
+            )
+
+        total: jax.Array | None = None
+        for idx, (layer_a, layer_b, linear, expected_ch) in enumerate(
+            zip(features_a, features_b, self._layer_weights, self._feature_channels, strict=True)
+        ):
+            fa = jnp.asarray(layer_a)
+            fb = jnp.asarray(layer_b)
+            _validate_lpips_feature_pair(fa, fb, expected_channels=expected_ch, layer_idx=idx)
+            eps = jnp.asarray(self._eps, dtype=fa.dtype)
+            ya = fa / (safe_norm(fa, axis=-1, keepdims=True) + eps)
+            yb = fb / (safe_norm(fb, axis=-1, keepdims=True) + eps)
+            diff_sq = jnp.square(ya - yb)
+            kernel = linear.kernel[...].astype(fa.dtype)
+            weighted = jnp.matmul(diff_sq, kernel)[..., 0]
+            layer_dist = jnp.mean(weighted, axis=(-2, -1))
+            total = layer_dist if total is None else total + layer_dist
+
+        if total is None:
+            raise ValueError("LPIPSMetric requires at least one feature layer.")
+        return total
+
+    def update(self, *, features_a: Sequence[ArrayLike], features_b: Sequence[ArrayLike]) -> None:
+        """Accumulate per-sample LPIPS scores from pre-extracted backbone features.
+
+        Args:
+            features_a: Per-layer channels-last feature maps of the first images.
+            features_b: Per-layer channels-last feature maps of the second images.
+        """
+        per_sample = jnp.atleast_1d(self.compute_per_sample(features_a, features_b))
+        self._scores.append(per_sample)
+
+    def compute(self) -> dict[str, float]:
+        """Compute mean LPIPS over all accumulated samples.
+
+        Returns:
+            ``{"lpips": <value>}`` or ``{"lpips": 0.0}`` if no updates occurred.
         """
         if not self._scores:
             return {"lpips": 0.0}
-        return {"lpips": sum(self._scores) / len(self._scores)}
+        return {"lpips": float(jnp.mean(jnp.concatenate(self._scores, axis=0)))}

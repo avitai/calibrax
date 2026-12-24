@@ -221,6 +221,8 @@ jax_cache/
 # ML Artifacts
 *.npy
 *.npz
+!src/calibrax/metrics/plugins/_lpips_weights/*.npz
+!tests/metrics/plugins/fixtures/*.npz
 *.hdf5
 *.h5
 checkpoints/
