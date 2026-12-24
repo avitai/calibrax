@@ -123,9 +123,9 @@ class TestDecimalRankAndCutoffHelpers:
                 minimum_conformal_calibration_size(bad_alpha)
             with pytest.raises(ValueError, match="alpha"):
                 conformal_plus_ranks(10, bad_alpha)
-        with pytest.raises(ValueError, match="n must be at least 1"):
+        with pytest.raises(ValueError, match="n must be"):
             conformal_quantile_rank(0, 0.1)
-        with pytest.raises(ValueError, match="n must be at least 1"):
+        with pytest.raises(ValueError, match="n must be"):
             conformal_plus_ranks(0, 0.1)
         with pytest.raises(ValueError, match="n_items"):
             screening_cutoff_count(0, 0.1)
@@ -134,6 +134,55 @@ class TestDecimalRankAndCutoffHelpers:
                 screening_cutoff_count(10, bad_frac)
         with pytest.raises(TypeError, match="static_argnames"):
             jax.jit(lambda a: conformal_quantile_rank(10, a))(jnp.float32(0.1))
+
+    def test_positive_int_parameters_follow_pep357_validation(self) -> None:
+        """Rank helpers accept PEP 357 integer scalars and reject bools, floats, arrays, tracers."""
+        assert conformal_quantile_rank(jnp.int32(19), 0.15) == conformal_quantile_rank(19, 0.15)
+        assert conformal_quantile_rank(np.int64(19), 0.15) == 17
+        assert conformal_plus_ranks(jnp.int32(9), 0.3) == (3, 7)
+        assert screening_cutoff_count(jnp.int32(100), 0.07) == 7
+        assert farey_floor_rational(Fraction(3, 10), jnp.int32(12)) == farey_floor_rational(
+            Fraction(3, 10), 12
+        )
+        np.testing.assert_array_equal(
+            np.asarray(
+                discrete_bh_count_thresholds(jnp.int32(7), 20, q=0.3, max_denominator=jnp.int32(65))
+            ),
+            np.asarray(discrete_bh_count_thresholds(7, 20, q=0.3, max_denominator=65)),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(
+                jax.jit(
+                    lambda d: discrete_bh_count_thresholds(
+                        np.int64(7), d, q=0.3, max_denominator=np.int64(65)
+                    )
+                )(jnp.int32(20))
+            ),
+            np.asarray(discrete_bh_count_thresholds(7, 20, q=0.3)),
+        )
+
+        for bad_type in (True, False, np.bool_(True), 10.0, jnp.array([10], dtype=jnp.int32)):
+            with pytest.raises(TypeError):
+                conformal_quantile_rank(bad_type, 0.1)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                screening_cutoff_count(bad_type, 0.1)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                farey_floor_rational(Fraction(1, 2), bad_type)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                discrete_bh_count_thresholds(bad_type, 10, q=0.1)  # type: ignore[arg-type]
+
+        with pytest.raises(TypeError):
+            jax.jit(lambda n: conformal_quantile_rank(n, 0.1))(jnp.int32(10))
+
+        for non_pos in (0, -3, jnp.int32(0), np.int64(-1)):
+            with pytest.raises(ValueError, match="positive integer >= 1"):
+                conformal_quantile_rank(non_pos, 0.1)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="positive integer >= 1"):
+                screening_cutoff_count(non_pos, 0.1)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="positive integer >= 1"):
+                farey_floor_rational(Fraction(1, 2), non_pos)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="positive integer >= 1"):
+                discrete_bh_count_thresholds(non_pos, 10, q=0.1)  # type: ignore[arg-type]
 
     def test_farey_floor_rational_and_discrete_bh_thresholds_exhaustive(self) -> None:
         rng = np.random.default_rng(42)
