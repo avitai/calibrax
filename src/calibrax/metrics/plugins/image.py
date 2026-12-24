@@ -340,23 +340,23 @@ class LPIPSMetric(LearnedMetric):
         if eps <= 0.0:
             raise ValueError(f"eps must be positive, got {eps}.")
         channels = _resolve_lpips_channels(backbone, feature_channels, pretrained=pretrained)
-        if not pretrained and rngs is None:
-            raise ValueError("rngs is required when pretrained=False.")
-
-        init_rngs = rngs if rngs is not None else nnx.Rngs(0)
         self._backbone: LPIPSBackbone | None = backbone
         self._feature_channels: tuple[int, ...] = channels
         self._eps: float = float(eps)
         self.deterministic: bool = True
         self._calibrated: bool = False
-        self._layer_weights = nnx.List(
-            [
-                nnx.Linear(in_features=ch, out_features=1, use_bias=False, rngs=init_rngs)
-                for ch in channels
-            ]
-        )
         if pretrained and backbone is not None:
+            self._layer_weights = nnx.List(
+                [nnx.Param(jnp.zeros((ch, 1), dtype=jnp.float32)) for ch in channels]
+            )
             self.load_weights(_load_pretrained_lpips_weights(backbone))
+        else:
+            if rngs is None:
+                raise ValueError("rngs is required when pretrained=False.")
+            init_fn = nnx.initializers.lecun_normal()
+            self._layer_weights = nnx.List(
+                [nnx.Param(init_fn(rngs.params(), (ch, 1), jnp.float32)) for ch in channels]
+            )
         self._scores: list[jax.Array] = []
 
     @property
@@ -406,8 +406,8 @@ class LPIPSMetric(LearnedMetric):
             if bool(jnp.any(arr < 0.0)):
                 raise ValueError(f"Layer {idx} calibration weights must be non-negative.")
             kernels.append(arr)
-        for linear, kernel in zip(self._layer_weights, kernels, strict=True):
-            linear.kernel[...] = kernel
+        for param, kernel in zip(self._layer_weights, kernels, strict=True):
+            param[...] = kernel
         self._calibrated = True
 
     def clamp_weights(self) -> None:
@@ -416,10 +416,8 @@ class LPIPSMetric(LearnedMetric):
         Matches post-step non-negativity projection in ``lpips`` 0.1.4
         (``lpips/trainer.py:104-107``).
         """
-        for linear in self._layer_weights:
-            linear.kernel[...] = jnp.maximum(
-                linear.kernel[...], jnp.asarray(0.0, dtype=linear.kernel[...].dtype)
-            )
+        for param in self._layer_weights:
+            param[...] = jnp.maximum(param[...], jnp.asarray(0.0, dtype=param[...].dtype))
 
     def reset(self) -> None:
         """Reset accumulated per-sample scores."""
@@ -468,7 +466,7 @@ class LPIPSMetric(LearnedMetric):
             )
 
         total: jax.Array | None = None
-        for idx, (layer_a, layer_b, linear, expected_ch) in enumerate(
+        for idx, (layer_a, layer_b, param, expected_ch) in enumerate(
             zip(features_a, features_b, self._layer_weights, self._feature_channels, strict=True)
         ):
             fa = jnp.asarray(layer_a)
@@ -478,7 +476,7 @@ class LPIPSMetric(LearnedMetric):
             ya = fa / (safe_norm(fa, axis=-1, keepdims=True) + eps)
             yb = fb / (safe_norm(fb, axis=-1, keepdims=True) + eps)
             diff_sq = jnp.square(ya - yb)
-            kernel = linear.kernel[...].astype(fa.dtype)
+            kernel = param[...].astype(fa.dtype)
             weighted = jnp.matmul(diff_sq, kernel)[..., 0]
             layer_dist = jnp.mean(weighted, axis=(-2, -1))
             total = layer_dist if total is None else total + layer_dist

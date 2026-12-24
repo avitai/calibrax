@@ -164,13 +164,11 @@ def test_lpips_uncalibrated_fails_outside_fitting_mode_and_clamps_weights() -> N
     assert bool(jnp.all(jnp.isfinite(train_out)))
 
     # Clamping matches lpips 0.1.4 post-step projection (not a forward reparameterization).
-    metric._layer_weights[0].kernel[...] = jnp.array(
-        [[-0.3], [0.2], [-1.0], [0.5]], dtype=jnp.float32
-    )
+    metric._layer_weights[0][...] = jnp.array([[-0.3], [0.2], [-1.0], [0.5]], dtype=jnp.float32)
     metric.clamp_weights()
     assert bool(
         jnp.array_equal(
-            metric._layer_weights[0].kernel[...],
+            metric._layer_weights[0][...],
             jnp.array([[0.0], [0.2], [0.0], [0.5]], dtype=jnp.float32),
         )
     )
