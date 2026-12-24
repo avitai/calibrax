@@ -13,7 +13,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Jaxpr, jaxprs_in_params
 from jax.test_util import check_grads
 from scipy.linalg import subspace_angles
-from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics.functional.distance import lorentz_distance
 from calibrax.metrics.functional.generative import frechet_distance
@@ -621,20 +621,32 @@ class TestSPDDegenerateEigenvalueAD:
 
             # Closed-form analytic Hessian of g(t) = ||log(4I + tV) - log(2)I||_F:
             #   H(4I)[V] = ((1 - log 2) / (16 sqrt(3) log 2)) V - (tr(V) / (48 sqrt(3) log 2)) I
-            h_aff = jax.hessian(lambda a: spd_affine_invariant_distance(a, b_deg))(a0)
-            h_log = jax.hessian(lambda a: spd_log_euclidean_distance(a, b_deg))(a0)
-            hvp_aff_ad = jnp.tensordot(h_aff, v, axes=([2, 3], [0, 1]))
-            hvp_log_ad = jnp.tensordot(h_log, v, axes=([2, 3], [0, 1]))
+            def hvp_aff(a: jax.Array) -> jax.Array:
+                h = jax.hessian(lambda x: spd_affine_invariant_distance(x, b_deg))(a)
+                return jnp.tensordot(h, v, axes=([2, 3], [0, 1]))
+
+            def hvp_log(a: jax.Array) -> jax.Array:
+                h = jax.hessian(lambda x: spd_log_euclidean_distance(x, b_deg))(a)
+                return jnp.tensordot(h, v, axes=([2, 3], [0, 1]))
+
+            hvp_aff_ad = hvp_aff(a0)
+            hvp_log_ad = hvp_log(a0)
             log2 = float(np.log(2.0))
             s3 = float(np.sqrt(3.0))
             hvp_exact = ((1.0 - log2) / (16.0 * s3 * log2)) * v - (
                 jnp.trace(v) / (48.0 * s3 * log2)
             ) * jnp.eye(3, dtype=jnp.float64)
             assert_forward_error(
-                hvp_aff_ad, hvp_exact, condition=8.0, what="spd_affine_invariant Hessian HVP"
+                hvp_aff_ad,
+                hvp_exact,
+                condition=mixed_condition_number(hvp_aff, a0),
+                what="spd_affine_invariant Hessian HVP",
             )
             assert_forward_error(
-                hvp_log_ad, hvp_exact, condition=8.0, what="spd_log_euclidean Hessian HVP"
+                hvp_log_ad,
+                hvp_exact,
+                condition=mixed_condition_number(hvp_log, a0),
+                what="spd_log_euclidean Hessian HVP",
             )
 
             eye3 = jnp.eye(3, dtype=jnp.float64)
@@ -669,8 +681,16 @@ class TestSPDDegenerateEigenvalueAD:
             a_diag = jnp.diag(jnp.array([3.0, 2.0, 0.0], dtype=jnp.float64))
             zero_mu = jnp.zeros((3,), dtype=jnp.float64)
             eye3 = jnp.eye(3, dtype=jnp.float64)
-            g_fid = jax.grad(lambda ca: frechet_distance(zero_mu, ca, zero_mu, eye3))(a_diag)
-            assert_forward_error(g_fid[2, 2], jnp.float64(1.0), condition=2.0, what="FID floored")
+
+            def fid_grad_entry(ca: jax.Array) -> jax.Array:
+                return jax.grad(lambda m: frechet_distance(zero_mu, m, zero_mu, eye3))(ca)[2, 2]
+
+            assert_forward_error(
+                fid_grad_entry(a_diag),
+                jnp.float64(1.0),
+                condition=mixed_condition_number(fid_grad_entry, a_diag),
+                what="FID floored",
+            )
 
             a_le = jnp.diag(jnp.array([2.0, 1.0, 0.0], dtype=jnp.float64))
             g_le = jax.grad(lambda a: spd_log_euclidean_distance(a, eye3))(a_le)
@@ -715,12 +735,17 @@ class TestSPDDegenerateEigenvalueAD:
             for fn in (spd_affine_invariant_distance, spd_log_euclidean_distance):
                 vmapped_val = jax.jit(jax.vmap(fn))(batch_a, batch_b)
                 loop_val = jnp.stack([fn(batch_a[i], batch_b[i]) for i in range(3)])
+                val_cond = max(mixed_condition_number(fn, batch_a[i], batch_b[i]) for i in range(3))
                 assert_forward_error(
-                    vmapped_val, loop_val, condition=4.0, what=f"vmap {fn.__name__}"
+                    vmapped_val, loop_val, condition=val_cond, what=f"vmap {fn.__name__}"
                 )
 
-                vmapped_grad = jax.jit(jax.vmap(jax.grad(fn)))(batch_a, batch_b)
-                loop_grad = jnp.stack([jax.grad(fn)(batch_a[i], batch_b[i]) for i in range(3)])
+                grad_fn = jax.grad(fn)
+                vmapped_grad = jax.jit(jax.vmap(grad_fn))(batch_a, batch_b)
+                loop_grad = jnp.stack([grad_fn(batch_a[i], batch_b[i]) for i in range(3)])
+                grad_cond = max(
+                    mixed_condition_number(grad_fn, batch_a[i], batch_b[i]) for i in range(3)
+                )
                 assert_forward_error(
-                    vmapped_grad, loop_grad, condition=8.0, what=f"vmap grad {fn.__name__}"
+                    vmapped_grad, loop_grad, condition=grad_cond, what=f"vmap grad {fn.__name__}"
                 )
