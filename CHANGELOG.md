@@ -15,6 +15,15 @@ and uses semantic versioning while the public API stabilizes.
   `jax.jit` and `jax.vmap` trace cleanly; migrated Calibrax's Sinkhorn, unbalanced Sinkhorn,
   ranking, survival, rank-fraction, and significance scalar validators onto it.
 
+### Fixed
+
+- `calibrax.metrics.functional.seismic.seismic_wasserstein2_misfit`: stacked predicted and
+  observed density normalization and CDF prefix sums and replaced exact-knot `num / den` with
+  `1 + (num - den) / den` when `num == den`, eliminating the CUDA single-precision
+  `div.approx.f32` tie-interval rounding residue (`~3.8e-17`) so identical inputs yield an
+  exact `0.0` gradient on GPU as well as CPU while preserving exact off-identity derivatives
+  (#139).
+
 ## [0.1.39] - 2026-12-22
 
 ### Added

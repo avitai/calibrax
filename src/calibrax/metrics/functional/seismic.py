@@ -304,8 +304,9 @@ def _w2_cell_masses(
         h_pred = jax.nn.softplus(scale * pred) + c
         h_target = jax.nn.softplus(scale * target) + c
         rise = _softplus_difference(scale * target, scale * pred)
-    total_pred = jnp.sum(h_pred, axis=-1, keepdims=True)
-    total_target = jnp.sum(h_target, axis=-1, keepdims=True)
+    both_h = jnp.stack([h_pred, h_target], axis=0)
+    both_totals = jnp.sum(both_h, axis=-1, keepdims=True)
+    total_pred, total_target = both_totals[0], both_totals[1]
     valid = (
         jnp.all(h_pred >= 0.0, axis=-1)
         & jnp.all(h_target >= 0.0, axis=-1)
@@ -313,12 +314,26 @@ def _w2_cell_masses(
         & (total_target[:, 0] > 0.0)
     )
     # A trace outside the domain divides by a stand-in (inner where); its misfit is NaN below.
-    safe_pred = jnp.where(total_pred > 0.0, total_pred, 1.0)
-    safe_target = jnp.where(total_target > 0.0, total_target, 1.0)
-    p, q = h_pred / safe_pred, h_target / safe_target
+    both_safe = jnp.where(both_totals > 0.0, both_totals, 1.0)
+    both_masses = both_h / both_safe
+    p, q = both_masses[0], both_masses[1]
+    safe_target = both_safe[1]
     # q - p = (h_t - h_p) / S_t + p (S_p - S_t) / S_t, with S_p - S_t = -sum(h_t - h_p).
     gap = (rise - p * jnp.sum(rise, axis=-1, keepdims=True)) / safe_target
     return p, q, gap, valid
+
+
+def _unit_ratio(num: jax.Array, den: jax.Array) -> jax.Array:
+    """Compute ``num / den`` returning exact ``1.0`` at ``num == den`` with identical AD.
+
+    CUDA single-precision division (``div.approx.f32``) can evaluate ``x / x`` to ``1 +/- 1 ULP``,
+    leaving a nonzero quantile gap on zero-width tie intervals whose reverse-mode derivative wrt
+    interval width leaks a ``~3.8e-17`` gradient residue at identical inputs. Rewriting the
+    ``num == den`` case as ``1 + (num - den) / den`` yields exact ``1.0`` on every backend while
+    preserving the exact derivative ``(den dnum - num dden) / den^2`` to all orders.
+    """
+    one = jnp.ones((), dtype=num.dtype)
+    return jnp.where(num == den, one + (num - den) / den, num / den)
 
 
 def _wasserstein2_squared_trace(p: jax.Array, q: jax.Array, gap: jax.Array, dt: float) -> jax.Array:
@@ -348,8 +363,11 @@ def _wasserstein2_squared_trace(p: jax.Array, q: jax.Array, gap: jax.Array, dt: 
     """
     n = p.shape[0]
     zero = jnp.zeros((1,), dtype=p.dtype)
-    cdf_p = jnp.concatenate([zero, jnp.cumsum(p)])
-    cdf_q = jnp.concatenate([zero, jnp.cumsum(q)])
+    cdfs = jnp.concatenate(
+        [jnp.zeros((2, 1), dtype=p.dtype), jnp.cumsum(jnp.stack([p, q], axis=0), axis=-1)],
+        axis=-1,
+    )
+    cdf_p, cdf_q = cdfs[0], cdfs[1]
     cdf_gap = jnp.concatenate([zero, jnp.cumsum(gap)])  # G_k - F_k
     knots = jnp.concatenate([cdf_p, cdf_q])
     from_p = jnp.arange(2 * (n + 1)) < n + 1
@@ -377,8 +395,8 @@ def _wasserstein2_squared_trace(p: jax.Array, q: jax.Array, gap: jax.Array, dt: 
     mass_p = jnp.where(step_p > 0.0, step_p, 1.0)
     mass_q = jnp.where(step_q > 0.0, step_q, 1.0)
     cells = (k - m).astype(p.dtype)
-    d0 = (cells + lo_p / mass_p - lo_q / mass_q) * dt
-    d1 = (cells + hi_p / mass_p - hi_q / mass_q) * dt
+    d0 = (cells + _unit_ratio(lo_p, mass_p) - _unit_ratio(lo_q, mass_q)) * dt
+    d1 = (cells + _unit_ratio(hi_p, mass_p) - _unit_ratio(hi_q, mass_q)) * dt
     return jnp.sum((hi_p - lo_p) * (d0 * d0 + d0 * d1 + d1 * d1)) / 3.0
 
 

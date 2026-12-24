@@ -446,6 +446,39 @@ def test_a_silent_trace_in_a_gather_is_uniform_with_a_finite_gradient(
     assert np.all(np.isfinite(np.asarray(gradient)))
 
 
+@pytest.mark.parametrize("kwargs", [{}, SOFTPLUS], ids=["linear", "softplus"])
+def test_w2_identical_inputs_zero_gradient_across_transforms(kwargs: W2Options) -> None:
+    """Identical traces give exact zero value, grad, and jvp under eager, jit, and vmap (#139)."""
+    x = jnp.asarray(_D)
+    batch = jnp.stack([x, 0.5 * x, -0.75 * x])
+
+    def loss_fn(p: jax.Array, t: jax.Array) -> jax.Array:
+        return seismic_wasserstein2_misfit(p, t, **kwargs)
+
+    # Eager and jit value + reverse-mode grad.
+    assert float(loss_fn(x, x)) == 0.0
+    assert float(jax.jit(loss_fn)(x, x)) == 0.0
+    grad_eager = np.asarray(jax.grad(loss_fn)(x, x))
+    grad_jit = np.asarray(jax.jit(jax.grad(loss_fn))(x, x))
+    assert np.all(np.isfinite(grad_eager))
+    assert np.max(np.abs(grad_eager)) == 0.0
+    assert np.all(np.isfinite(grad_jit))
+    assert np.max(np.abs(grad_jit)) == 0.0
+
+    # Forward-mode JVP along a non-zero tangent direction.
+    tangent = jnp.ones_like(x)
+    prim, d_prim = jax.jit(lambda a, b: jax.jvp(loss_fn, (a, b), (tangent, jnp.zeros_like(b))))(
+        x, x
+    )
+    assert float(prim) == 0.0
+    assert float(d_prim) == 0.0
+
+    # vmapped single-trace grad across a batch of distinct traces.
+    vmapped_grad = np.asarray(jax.jit(jax.vmap(jax.grad(loss_fn)))(batch, batch))
+    assert np.all(np.isfinite(vmapped_grad))
+    assert np.max(np.abs(vmapped_grad)) == 0.0
+
+
 def _reference_gradient(
     p: np.ndarray, t: np.ndarray, kwargs: W2Options, step: float = 1e-6
 ) -> np.ndarray:
