@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 from jax.typing import ArrayLike
-from substrax.math import safe_norm
+from substrax.math import safe_norm, working_float_dtype
 
 from calibrax.metrics._utils import _FEATURE_MATRIX_NDIM
 from calibrax.metrics.functional.generative import frechet_feature_distance, inception_score
@@ -299,8 +299,15 @@ class LPIPSMetric(LearnedMetric):
     Bundled v0.1 linear calibration weights for the ``alex``, ``vgg``, and
     ``squeeze`` torchvision backbones (converted from ``lpips`` 0.1.4,
     BSD-2-Clause) are loaded automatically when ``pretrained=True``. These
-    weights are calibrated for features extracted after :func:`scale_lpips_images`
-    on the corresponding backbone.
+    weights are calibrated for channels-last features extracted after
+    :func:`scale_lpips_images` at the exact ``lpips`` 0.1.4 torchvision taps
+    (``lpips/pretrained_networks.py:56-132``):
+
+    - ``"alex"``: ``relu1`` through ``relu5``, channels ``(64, 192, 384, 256, 256)``.
+    - ``"vgg"``: ``relu1_2``, ``relu2_2``, ``relu3_3``, ``relu4_3``, ``relu5_3``,
+      channels ``(64, 128, 256, 512, 512)``.
+    - ``"squeeze"``: seven slices (``slice1`` through ``slice7``), channels
+      ``(64, 128, 256, 384, 384, 512, 512)``.
 
     Examples:
         >>> lpips = LPIPSMetric(backbone="vgg")
@@ -357,7 +364,7 @@ class LPIPSMetric(LearnedMetric):
             self._layer_weights = nnx.List(
                 [nnx.Param(init_fn(rngs.params(), (ch, 1), jnp.float32)) for ch in channels]
             )
-        self._scores: list[jax.Array] = []
+        self._average = nnx.metrics.Average()
 
     @property
     def backbone(self) -> LPIPSBackbone | None:
@@ -420,8 +427,8 @@ class LPIPSMetric(LearnedMetric):
             param[...] = jnp.maximum(param[...], jnp.asarray(0.0, dtype=param[...].dtype))
 
     def reset(self) -> None:
-        """Reset accumulated per-sample scores."""
-        self._scores = []
+        """Reset accumulated per-sample score totals and counts."""
+        self._average.reset()
 
     def compute_per_sample(
         self,
@@ -466,24 +473,32 @@ class LPIPSMetric(LearnedMetric):
             )
 
         total: jax.Array | None = None
+        out_dtype: jnp.dtype | None = None
         for idx, (layer_a, layer_b, param, expected_ch) in enumerate(
             zip(features_a, features_b, self._layer_weights, self._feature_channels, strict=True)
         ):
             fa = jnp.asarray(layer_a)
             fb = jnp.asarray(layer_b)
             _validate_lpips_feature_pair(fa, fb, expected_channels=expected_ch, layer_idx=idx)
-            eps = jnp.asarray(self._eps, dtype=fa.dtype)
-            ya = fa / (safe_norm(fa, axis=-1, keepdims=True) + eps)
-            yb = fb / (safe_norm(fb, axis=-1, keepdims=True) + eps)
+            if out_dtype is None:
+                out_dtype = fa.dtype
+            # Compute channel norms, eps guard, and channel sum in at least float32 so
+            # eps=1e-10 does not underflow to 0.0 in float16 (avoiding 0/0 NaN on zero maps).
+            work_dtype = working_float_dtype(fa.dtype)
+            fa_w = fa.astype(work_dtype)
+            fb_w = fb.astype(work_dtype)
+            eps = jnp.asarray(self._eps, dtype=work_dtype)
+            ya = fa_w / (safe_norm(fa_w, axis=-1, keepdims=True) + eps)
+            yb = fb_w / (safe_norm(fb_w, axis=-1, keepdims=True) + eps)
             diff_sq = jnp.square(ya - yb)
-            kernel = param[...].astype(fa.dtype)
+            kernel = param[...].astype(work_dtype)
             weighted = jnp.matmul(diff_sq, kernel)[..., 0]
             layer_dist = jnp.mean(weighted, axis=(-2, -1))
             total = layer_dist if total is None else total + layer_dist
 
-        if total is None:
+        if total is None or out_dtype is None:
             raise ValueError("LPIPSMetric requires at least one feature layer.")
-        return total
+        return total.astype(out_dtype)
 
     def update(self, *, features_a: Sequence[ArrayLike], features_b: Sequence[ArrayLike]) -> None:
         """Accumulate per-sample LPIPS scores from pre-extracted backbone features.
@@ -493,14 +508,15 @@ class LPIPSMetric(LearnedMetric):
             features_b: Per-layer channels-last feature maps of the second images.
         """
         per_sample = jnp.atleast_1d(self.compute_per_sample(features_a, features_b))
-        self._scores.append(per_sample)
+        self._average.update(values=per_sample.astype(jnp.float32))
 
     def compute(self) -> dict[str, float]:
         """Compute mean LPIPS over all accumulated samples.
 
         Returns:
-            ``{"lpips": <value>}`` or ``{"lpips": 0.0}`` if no updates occurred.
+            ``{"lpips": <value>}`` or ``{"lpips": nan}`` if no updates occurred.
         """
-        if not self._scores:
-            return {"lpips": 0.0}
-        return {"lpips": float(jnp.mean(jnp.concatenate(self._scores, axis=0)))}
+        count = int(self._average.count[...])
+        if count == 0:
+            return {"lpips": float("nan")}
+        return {"lpips": float(self._average.total[...] / jnp.asarray(count, dtype=jnp.float32))}

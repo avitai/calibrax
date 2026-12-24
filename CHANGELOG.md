@@ -19,13 +19,15 @@ and uses semantic versioning while the public API stabilizes.
 
 - `calibrax.metrics.plugins.image`: implemented the Zhang et al. (CVPR 2018, Eq. 1)
   reference LPIPS formula on `LPIPSMetric` with channel-wise unit L2 normalization
-  (`x / (safe_norm(x) + 1e-10)`), bias-free non-negative per-channel linear weights,
-  spatial mean, and layer sum; bundled converted v0.1 calibration weights for the
-  `alex`, `vgg`, and `squeeze` backbones from `lpips` 0.1.4 (BSD-2-Clause) with
-  `scale_lpips_images`, `LPIPS_BACKBONE_CHANNELS`, `load_weights`, `clamp_weights`,
-  and pure-JAX `compute_per_sample` returning `(batch,)` with zero host syncs;
-  evaluating an uncalibrated metric outside fitting mode (`train()`) now raises
-  `RuntimeError`.
+  (`x / (safe_norm(x) + 1e-10)`) computed in at least `float32` so `float16` zero
+  maps remain finite, bias-free non-negative per-channel linear weights, spatial
+  mean, and layer sum; replaced the host list accumulator with `nnx.metrics.Average`
+  for `nnx.jit(update)` compatibility (empty `compute()` now returns `nan`);
+  bundled converted v0.1 calibration weights for the `alex`, `vgg`, and `squeeze`
+  backbones from `lpips` 0.1.4 (BSD-2-Clause) with `scale_lpips_images`,
+  `LPIPS_BACKBONE_CHANNELS`, `load_weights`, `clamp_weights`, and pure-JAX
+  `compute_per_sample` returning `(batch,)` with zero host syncs; evaluating an
+  uncalibrated metric outside fitting mode (`train()`) now raises `RuntimeError`.
 
 ### Fixed
 
