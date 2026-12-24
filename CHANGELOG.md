@@ -34,6 +34,13 @@ and uses semantic versioning while the public API stabilizes.
   `substrax.math.{matrix_sqrtm,matrix_inv_sqrtm,matrix_log_spd}`.
 - `calibrax.metrics.functional.seismic`: replaced `jnp.frexp` in `_pow2_exponent` with
   subnormal-exact `substrax.math.frexp` (no `jnp.frexp` remains in `src/calibrax`).
+- `calibrax.statistics.ranks`: Breaking: deleted `_validate_positive_int` and
+  switched `conformal_quantile_rank`, `conformal_plus_ranks`, `screening_cutoff_count`,
+  `farey_floor_rational`, and `discrete_bh_count_thresholds` onto
+  `substrax.validation.validate_positive_int`. Concrete 0-D integer JAX scalars and other
+  PEP 357 `__index__` objects are now accepted (previously rejected with `TypeError`),
+  booleans, floats, non-scalar arrays, and JAX tracers raise `TypeError`, and values `< 1`
+  raise `ValueError` with the shared `must be a positive integer >= 1` message.
 
 ### Fixed
 

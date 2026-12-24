@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from functools import partial
-from typing import Literal
+from typing import Literal, SupportsIndex
 
 import jax
 import jax.numpy as jnp
@@ -26,6 +26,7 @@ from jax import lax
 from jax.typing import ArrayLike
 from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
+from substrax.validation import validate_positive_int
 
 from calibrax.core._validation import validate_scalar_bound
 
@@ -38,16 +39,6 @@ _ACCEPTED_FLOAT_SCALARS: dict[np.dtype[np.floating], type[np.floating]] = {
     np.dtype(np.float32): np.float32,
     np.dtype(np.float16): np.float16,
 }
-
-
-def _validate_positive_int(value: int, *, name: str) -> int:
-    """Validate that ``value`` is a positive integer ``>= 1``."""
-    if isinstance(value, bool | np.bool_) or not isinstance(value, int | np.integer):
-        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
-    out = int(value)
-    if out < 1:
-        raise ValueError(f"{name} must be at least 1, got {value}")
-    return out
 
 
 def decimal_fraction(value: ArrayLike, *, name: str = "value") -> Fraction:  # noqa: DOC503  # ValueError raised via validate_scalar_bound
@@ -103,7 +94,7 @@ def _open_unit_fraction(value: ArrayLike, *, name: str) -> Fraction:
     return frac
 
 
-def conformal_quantile_rank(n: int, alpha: ArrayLike) -> int:  # noqa: DOC502
+def conformal_quantile_rank(n: SupportsIndex, alpha: ArrayLike) -> int:  # noqa: DOC502
     """Exact 1-based split-conformal order-statistic rank ``ceil((n + 1) * (1 - alpha))``.
 
     Evaluates ``(n + 1) - floor((n + 1) * decimal_fraction(alpha))`` in exact integer
@@ -122,7 +113,7 @@ def conformal_quantile_rank(n: int, alpha: ArrayLike) -> int:  # noqa: DOC502
         TypeError: If ``n`` is not an integer or ``alpha`` is boolean, non-numeric, or traced.
         ValueError: If ``n < 1`` or ``alpha`` lies outside ``(0, 1)``.
     """
-    n_int = _validate_positive_int(n, name="n")
+    n_int = validate_positive_int(n, "n")
     q_alpha = _open_unit_fraction(alpha, name="alpha")
     total = n_int + 1
     return total - ((total * q_alpha.numerator) // q_alpha.denominator)
@@ -149,7 +140,7 @@ def minimum_conformal_calibration_size(alpha: ArrayLike) -> int:  # noqa: DOC502
     return max(1, ceil_inv - 1)
 
 
-def conformal_plus_ranks(n: int, alpha: ArrayLike) -> tuple[int, int]:  # noqa: DOC502
+def conformal_plus_ranks(n: SupportsIndex, alpha: ArrayLike) -> tuple[int, int]:  # noqa: DOC502
     """Exact 1-based lower and upper order-statistic ranks for Jackknife+ and CV+.
 
     Returns ``(lo_rank, hi_rank) = (floor((n + 1) * alpha), ceil((n + 1) * (1 - alpha)))``
@@ -167,14 +158,14 @@ def conformal_plus_ranks(n: int, alpha: ArrayLike) -> tuple[int, int]:  # noqa: 
         TypeError: If ``n`` is not an integer or ``alpha`` is boolean, non-numeric, or traced.
         ValueError: If ``n < 1`` or ``alpha`` lies outside ``(0, 1)``.
     """
-    n_int = _validate_positive_int(n, name="n")
+    n_int = validate_positive_int(n, "n")
     q_alpha = _open_unit_fraction(alpha, name="alpha")
     total = n_int + 1
     lo_rank = (total * q_alpha.numerator) // q_alpha.denominator
     return lo_rank, total - lo_rank
 
 
-def screening_cutoff_count(n_items: int, fraction: ArrayLike) -> int:  # noqa: DOC503
+def screening_cutoff_count(n_items: SupportsIndex, fraction: ArrayLike) -> int:  # noqa: DOC503
     """Exact top-``k`` screening cutoff ``min(N, max(1, ceil(N * decimal_fraction(fraction))))``.
 
     Evaluates ``ceil(N * fraction)`` in exact decimal rational arithmetic so exact
@@ -192,7 +183,7 @@ def screening_cutoff_count(n_items: int, fraction: ArrayLike) -> int:  # noqa: D
         TypeError: If ``n_items`` is not an integer or ``fraction`` is boolean or traced.
         ValueError: If ``n_items < 1`` or ``fraction`` lies outside ``(0, 1]``.
     """
-    n_int = _validate_positive_int(n_items, name="n_items")
+    n_int = validate_positive_int(n_items, "n_items")
     q_frac = decimal_fraction(fraction, name="fraction")
     if not (Fraction(0, 1) < q_frac <= Fraction(1, 1)):
         raise ValueError(f"fraction must be in (0, 1], got {fraction}")
@@ -200,7 +191,7 @@ def screening_cutoff_count(n_items: int, fraction: ArrayLike) -> int:  # noqa: D
     return min(n_int, max(1, ceil_prod))
 
 
-def farey_floor_rational(alpha: Fraction, max_denominator: int) -> Fraction:  # noqa: DOC503
+def farey_floor_rational(alpha: Fraction, max_denominator: SupportsIndex) -> Fraction:  # noqa: DOC503
     """Largest rational ``beta <= alpha`` with denominator ``<= max_denominator`` in ``O(log D)``.
 
     Computes the lower Farey neighbor ``beta = max_{1 <= d <= D} floor(d * alpha) / d``
@@ -224,7 +215,7 @@ def farey_floor_rational(alpha: Fraction, max_denominator: int) -> Fraction:  # 
         TypeError: If ``max_denominator`` is not an integer.
         ValueError: If ``alpha < 0`` or ``max_denominator < 1``.
     """
-    max_den = _validate_positive_int(max_denominator, name="max_denominator")
+    max_den = validate_positive_int(max_denominator, "max_denominator")
     if alpha < 0:
         raise ValueError(f"alpha must be non-negative, got {alpha}")
     if alpha.denominator <= max_den:
@@ -307,11 +298,11 @@ def _concrete_bh_count_thresholds(m_int: int, d_concrete: int, q_frac: Fraction)
 
 
 def discrete_bh_count_thresholds(  # noqa: DOC503
-    m: int,
+    m: SupportsIndex,
     denom: int | jax.Array,
     *,
     q: ArrayLike,
-    max_denominator: int | None = None,
+    max_denominator: SupportsIndex | None = None,
 ) -> jax.Array:
     """Exact Benjamini-Hochberg integer count thresholds for ``r = 1 .. m``.
 
@@ -344,7 +335,7 @@ def discrete_bh_count_thresholds(  # noqa: DOC503
             ``int32``, or ``denom`` is traced without ``1 <= max_denominator < 2**31``
             and ``m * max_denominator < 2**32``.
     """
-    m_int = _validate_positive_int(m, name="m")
+    m_int = validate_positive_int(m, "m")
     q_frac = _open_unit_fraction(q, name="q")
     d_concrete = _try_concrete_int(denom)
     if d_concrete is not None:
@@ -352,7 +343,7 @@ def discrete_bh_count_thresholds(  # noqa: DOC503
 
     if max_denominator is None:
         raise ValueError("max_denominator is required when denom is a traced JAX array")
-    max_den = _validate_positive_int(max_denominator, name="max_denominator")
+    max_den = validate_positive_int(max_denominator, "max_denominator")
     max_k = m_int * max_den
     if max_den >= _I32_LIMIT or max_k >= _U32_LIMIT:
         raise ValueError(
