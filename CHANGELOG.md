@@ -15,6 +15,18 @@ and uses semantic versioning while the public API stabilizes.
   `jax.jit` and `jax.vmap` trace cleanly; migrated Calibrax's Sinkhorn, unbalanced Sinkhorn,
   ranking, survival, rank-fraction, and significance scalar validators onto it.
 
+### Changed
+
+- `calibrax.metrics.plugins.image`: implemented the Zhang et al. (CVPR 2018, Eq. 1)
+  reference LPIPS formula on `LPIPSMetric` with channel-wise unit L2 normalization
+  (`x / (safe_norm(x) + 1e-10)`), bias-free non-negative per-channel linear weights,
+  spatial mean, and layer sum; bundled converted v0.1 calibration weights for the
+  `alex`, `vgg`, and `squeeze` backbones from `lpips` 0.1.4 (BSD-2-Clause) with
+  `scale_lpips_images`, `LPIPS_BACKBONE_CHANNELS`, `load_weights`, `clamp_weights`,
+  and pure-JAX `compute_per_sample` returning `(batch,)` with zero host syncs;
+  evaluating an uncalibrated metric outside fitting mode (`train()`) now raises
+  `RuntimeError`.
+
 ### Fixed
 
 - `calibrax.metrics.functional.seismic.seismic_wasserstein2_misfit`: evaluated exact-knot
