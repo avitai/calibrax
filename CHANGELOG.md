@@ -28,6 +28,10 @@ and uses semantic versioning while the public API stabilizes.
   `LPIPS_BACKBONE_CHANNELS`, `load_weights`, `clamp_weights`, and pure-JAX
   `compute_per_sample` returning `(batch,)` with zero host syncs; evaluating an
   uncalibrated metric outside fitting mode (`train()`) now raises `RuntimeError`.
+- `calibrax.metrics`: raised `substrax` floor to `>=0.1.54,<0.1.55`, deleted the duplicate
+  private `calibrax.metrics._spd` module, and switched `frechet_distance`,
+  `spd_affine_invariant_distance`, and `spd_log_euclidean_distance` onto
+  `substrax.math.{matrix_sqrtm,matrix_inv_sqrtm,matrix_log_spd}`.
 
 ### Fixed
 
