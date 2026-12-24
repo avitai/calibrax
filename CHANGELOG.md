@@ -17,12 +17,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
-- `calibrax.metrics.functional.seismic.seismic_wasserstein2_misfit`: stacked predicted and
-  observed density normalization and CDF prefix sums and replaced exact-knot `num / den` with
-  `1 + (num - den) / den` when `num == den`, eliminating the CUDA single-precision
-  `div.approx.f32` tie-interval rounding residue (`~3.8e-17`) so identical inputs yield an
-  exact `0.0` gradient on GPU as well as CPU while preserving exact off-identity derivatives
-  (#139).
+- `calibrax.metrics.functional.seismic.seismic_wasserstein2_misfit`: evaluated exact-knot
+  quantile fractions through `1 + (num - den) / den` when `num == den`, eliminating the CUDA
+  non-correctly-rounded `float32` division residue (`~3.8e-17` measured on RTX 4090) so identical
+  inputs yield an exact `0.0` gradient on GPU as well as CPU while preserving exact off-identity
+  derivatives (#139).
 
 ## [0.1.39] - 2026-12-22
 
