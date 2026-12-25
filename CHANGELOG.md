@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-24
+
 ### Added
 
 - `calibrax.core`: added `validate_scalar_bound` alongside `eager_scalar_float` and
