@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -14,7 +16,6 @@ import pytest
 from flax import nnx
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
-from calibrax.metrics.functional.generative import frechet_feature_distance
 from calibrax.metrics.plugins._vision_weights import (
     load_pytorch_zip_tensors,
     load_safetensors_numpy,
@@ -47,7 +48,7 @@ def _load_inception_fixture_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray
     seed = int(fixture["inception_seed"])
     images_u8 = np.random.default_rng(seed).integers(0, 256, size=(2, 299, 299, 3), dtype=np.uint8)
     assert hashlib.sha256(images_u8.tobytes()).hexdigest() == str(fixture["inception_u8_sha256"])
-    images = images_u8.astype(np.float32) / np.float32(255.0)
+    images = images_u8.astype(np.float64) / 255.0
     return (
         images,
         fixture["inception_pool3_expected"],
@@ -104,8 +105,8 @@ def test_lpips_backbones_match_torchvision_tap_means_float64(backbone: LPIPSBack
             )
 
 
-def test_inception_v3_matches_torchvision_float64_pool3_logits_and_probs() -> None:
-    """InceptionV3Features reproduces torchvision IMAGENET1K_V1 pool3, logits, and probs."""
+def test_inception_v3_matches_pytorch_fid_float64_pool3_logits_and_probs() -> None:
+    """InceptionV3Features reproduces float64 pytorch-fid pool3, 1008 logits, and probs."""
     images_np, pool3_ref, logits_ref, probs_ref = _load_inception_fixture_inputs()
     images = jnp.asarray(images_np, dtype=jnp.float32)
 
@@ -139,8 +140,8 @@ def test_inception_v3_matches_torchvision_float64_pool3_logits_and_probs() -> No
         probs = model.predict_probabilities(images, resize=False, normalize=True)
 
     assert pool3.shape == (2, 2048)
-    assert logits.shape == (2, 1000)
-    assert probs.shape == (2, 1000)
+    assert logits.shape == (2, 1008)
+    assert probs.shape == (2, 1008)
     assert_forward_error(pool3_64, pool3_ref, condition=pool3_cond, what="InceptionV3 pool3 f64")
     assert_forward_error(pool3, pool3_ref, condition=pool3_cond, what="InceptionV3 pool3 f32")
     assert_forward_error(
@@ -152,9 +153,42 @@ def test_inception_v3_matches_torchvision_float64_pool3_logits_and_probs() -> No
     assert np.array_equal(np.argmax(np.asarray(logits), axis=-1), np.argmax(logits_ref, axis=-1))
 
 
-def test_fid_and_inception_score_raw_image_end_to_end() -> None:
-    """FIDMetric and InceptionScoreMetric evaluate raw images end-to-end with InceptionV3."""
-    images_np, pool3_ref, _, probs_ref = _load_inception_fixture_inputs()
+def test_inception_v3_non299_resize_matches_pytorch_fid_float64() -> None:
+    """Bilinear resize (antialias=False) matches pytorch-fid F.interpolate(align_corners=False)."""
+    fixture = np.load(_VISION_FIXTURE_PATH, allow_pickle=False)
+    seed = int(fixture["inception_non299_seed"])
+    u8 = np.random.default_rng(seed).integers(0, 256, size=(2, 128, 160, 3), dtype=np.uint8)
+    assert hashlib.sha256(u8.tobytes()).hexdigest() == str(fixture["inception_non299_u8_sha256"])
+    img_np = u8.astype(np.float64) / 255.0
+    pool3_ref = fixture["inception_non299_pool3_expected"]
+
+    model = InceptionV3Features(pretrained=True)
+    with jax.enable_x64(True):
+        model64 = InceptionV3Features(pretrained=True, dtype=jnp.float64)
+        img64 = jnp.asarray(img_np, dtype=jnp.float64)
+        pool3_64 = np.asarray(model64.extract_features(img64, resize=True, normalize=True))
+        cond = float(
+            mixed_condition_number(
+                lambda x: jnp.linalg.norm(
+                    model64.extract_features(x, resize=True, normalize=True), axis=-1
+                ),
+                img64,
+            )
+        )
+
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        pool3_32 = model.extract_features(
+            jnp.asarray(img_np, dtype=jnp.float32), resize=True, normalize=True
+        )
+
+    assert_forward_error(pool3_64, pool3_ref, condition=cond, what="non-299 resized pool3 f64")
+    assert_forward_error(pool3_32, pool3_ref, condition=cond, what="non-299 resized pool3 f32")
+
+
+def test_fid_raw_image_end_to_end_matches_pytorch_fid() -> None:
+    """FIDMetric matches pytorch-fid calculate_frechet_distance on raw images."""
+    fixture = np.load(_VISION_FIXTURE_PATH, allow_pickle=False)
+    images_np, pool3_ref, _, _ = _load_inception_fixture_inputs()
     images = jnp.asarray(images_np, dtype=jnp.float32)
     extractor = InceptionV3Features(pretrained=True)
 
@@ -166,22 +200,95 @@ def test_fid_and_inception_score_raw_image_end_to_end() -> None:
     feats = extractor.extract_features(images, resize=False, normalize=True)
     cov_trace = float(jnp.trace(jnp.cov(feats, rowvar=False)))
     assert abs(fid_same) <= 30.0 * float(np.finfo(np.float32).eps) * max(cov_trace, 1.0)
-
-    # Shifted images produce strictly positive FID matching frechet_feature_distance on pool3.
-    shifted = jnp.clip(images * jnp.float32(0.5) + jnp.float32(0.25), 0.0, 1.0)
-    fid.reset()
-    fid.update(real=images, generated=shifted)
-    fid_val = fid.compute()["fid"]
-    expected_fid = float(
-        frechet_feature_distance(
-            feats,
-            extractor.extract_features(shifted, resize=False, normalize=True),
-        )
-    )
-    assert fid_val > 0.0
-    assert fid_val == expected_fid
     assert pool3_ref.shape == (2, 2048)
 
+    # End-to-end FID against float64 pytorch-fid calculate_frechet_distance on two fixed sets.
+    u8_a = np.random.default_rng(int(fixture["inception_fid_seed_a"])).integers(
+        0, 256, size=(4, 128, 128, 3), dtype=np.uint8
+    )
+    u8_b = np.random.default_rng(int(fixture["inception_fid_seed_b"])).integers(
+        0, 256, size=(4, 128, 128, 3), dtype=np.uint8
+    )
+    assert hashlib.sha256(u8_a.tobytes()).hexdigest() == str(fixture["inception_fid_u8_a_sha256"])
+    assert hashlib.sha256(u8_b.tobytes()).hexdigest() == str(fixture["inception_fid_u8_b_sha256"])
+    set_a_f64 = u8_a.astype(np.float64) / 255.0
+    set_b_f64 = np.clip(u8_b.astype(np.float64) / 255.0 * 0.6 + 0.3, 0.0, 1.0)
+    fid_ref_pytorch_fid = float(fixture["inception_fid_expected"])
+    fid_ref_factored = float(fixture["inception_fid_factored_expected"])
+
+    with jax.enable_x64(True):
+        # Constant (3, 4) Helmert basis H satisfying H @ 1 = 0 and H.T @ H = I_4 - 11^T/4,
+        # so (H @ F).T @ (H @ F) == (F - mean(F)).T @ (F - mean(F)) with full-rank (3, 3) Gram SVD.
+        helmert = jnp.asarray(
+            [
+                [1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0), 0.0, 0.0],
+                [1.0 / np.sqrt(6.0), 1.0 / np.sqrt(6.0), -2.0 / np.sqrt(6.0), 0.0],
+                [
+                    1.0 / np.sqrt(12.0),
+                    1.0 / np.sqrt(12.0),
+                    1.0 / np.sqrt(12.0),
+                    -3.0 / np.sqrt(12.0),
+                ],
+            ],
+            dtype=jnp.float64,
+        )
+
+        def _fid_f64(a: jax.Array, b: jax.Array) -> jax.Array:
+            fa = extractor64.extract_features(a, resize=True, normalize=True)
+            fb = extractor64.extract_features(b, resize=True, normalize=True)
+            ma, mb = jnp.mean(fa, axis=0), jnp.mean(fb, axis=0)
+            ya, yb = helmert @ fa, helmert @ fb
+            dof_a = jnp.asarray(float(fa.shape[0] - 1), dtype=jnp.float64)
+            dof_b = jnp.asarray(float(fb.shape[0] - 1), dtype=jnp.float64)
+            cross = jnp.sum(jnp.linalg.svd(ya @ yb.T, compute_uv=False))
+            return (
+                jnp.sum((ma - mb) ** 2)
+                + jnp.sum(ya**2) / dof_a
+                + jnp.sum(yb**2) / dof_b
+                - jnp.asarray(2.0, dtype=jnp.float64) * cross / jnp.sqrt(dof_a * dof_b)
+            )
+
+        extractor64 = InceptionV3Features(pretrained=True, dtype=jnp.float64)
+        a64 = jnp.asarray(set_a_f64, dtype=jnp.float64)
+        b64 = jnp.asarray(set_b_f64, dtype=jnp.float64)
+        fid64_val = float(_fid_f64(a64, b64))
+        fid_cond = float(mixed_condition_number(_fid_f64, a64, b64))
+
+    fid_e2e = FIDMetric(feature_extractor=extractor, resize=True, normalize=True)
+    fid_e2e.update(
+        real=jnp.asarray(set_a_f64, dtype=jnp.float32),
+        generated=jnp.asarray(set_b_f64, dtype=jnp.float32),
+    )
+    fid32_val = fid_e2e.compute()["fid"]
+    # Compare float64 factored FID against the exact float64 factored FID of pytorch-fid's
+    # pool3 features (pytorch-fid's scipy.linalg.sqrtm on rank-3 2048x2048 covariances adds
+    # ~1.45e-5 O(sqrt(u_f64)) noise from the 2045 zero eigenvalues), and compare float32
+    # FIDMetric directly against both references under the derived float32 forward bound.
+    assert_forward_error(
+        np.float64(fid64_val),
+        np.float64(fid_ref_factored),
+        condition=fid_cond,
+        what="FIDMetric raw images f64 vs factored pytorch-fid",
+    )
+    assert_forward_error(
+        jnp.asarray(fid32_val, dtype=jnp.float32),
+        np.float64(fid_ref_factored),
+        condition=fid_cond,
+        what="FIDMetric raw images f32 vs factored pytorch-fid",
+    )
+    assert_forward_error(
+        jnp.asarray(fid32_val, dtype=jnp.float32),
+        np.float64(fid_ref_pytorch_fid),
+        condition=fid_cond,
+        what="FIDMetric raw images f32 vs pytorch-fid calculate_frechet_distance",
+    )
+
+
+def test_inception_score_raw_image_end_to_end_matches_pytorch_fid() -> None:
+    """InceptionScoreMetric evaluates raw images via 1008-class fid_inception_v3."""
+    images_np, _, _, probs_ref = _load_inception_fixture_inputs()
+    images = jnp.asarray(images_np, dtype=jnp.float32)
+    extractor = InceptionV3Features(pretrained=True)
     is_metric = InceptionScoreMetric(feature_extractor=extractor, resize=False, normalize=True)
     is_metric.update(images=images)
     got_is = is_metric.compute()["inception_score"]
@@ -202,7 +309,7 @@ def test_fid_and_inception_score_raw_image_end_to_end() -> None:
         jnp.asarray(got_is, dtype=jnp.float32),
         np.float64(expected_is),
         condition=is_cond,
-        what="InceptionScoreMetric raw images vs float64 torchvision",
+        what="InceptionScoreMetric raw images vs float64 pytorch-fid",
     )
 
 
@@ -374,3 +481,23 @@ def test_vision_weight_loaders_enforce_sha256_https_and_zero_pickle(tmp_path: Pa
     )
     with pytest.raises(ValueError, match="HTTPS"):
         resolve_vision_weights(http_spec, cache_dir=tmp_path)
+
+
+def test_importing_without_pooch_names_the_extra() -> None:
+    """Importing _vision_weights without pooch raises ImportError naming calibrax[vision]."""
+    code = (
+        "import sys; sys.modules['pooch'] = None\n"
+        "try:\n"
+        "    import calibrax.metrics.plugins._vision_weights\n"
+        "except ImportError as exc:\n"
+        "    print(exc)\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(1)\n"
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "calibrax[vision]" in result.stdout

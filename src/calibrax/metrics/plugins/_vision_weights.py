@@ -1,20 +1,19 @@
 """Verified zero-pickle weight loading and caching for pretrained vision backbones.
 
-Downloads official MIT / BSD-3-Clause / Apache-2.0 ImageNet weights on first use
-over HTTPS, verifies SHA-256 digests atomically, and parses both ``.safetensors``
-and PyTorch ZIP checkpoints statically without importing ``pickle`` or
-``pickletools``.
+Downloads official MIT / BSD-3-Clause / Apache-2.0 ImageNet and FID InceptionV3
+weights on first use via ``pooch`` with SHA-256 verification and atomic cache
+placement, and parses both ``.safetensors`` and PyTorch ZIP checkpoints
+statically without importing ``pickle`` or ``pickletools``. This module is the
+``pooch`` integration: it requires the ``vision`` extra, and importing it
+without ``pooch`` raises ``ImportError`` naming ``calibrax[vision]``.
 """
 
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import os
-import ssl
 import struct
-import tempfile
 import urllib.parse
 import zipfile
 from collections.abc import Callable
@@ -25,14 +24,18 @@ from typing import Literal
 import numpy as np
 
 
+try:
+    import pooch
+except ImportError as error:
+    msg = 'calibrax.metrics.plugins._vision_weights needs pooch: uv pip install "calibrax[vision]"'
+    raise ImportError(msg) from error
+
+
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap
 _SAFETENSORS_LEN_PREFIX_BYTES = 8
 _STORAGE_WRAPPER_LEN = 2
 _STORAGE_PID_LEN = 5
-_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
-_MAX_HTTPS_REDIRECTS = 5
-_HTTP_OK = 200
-_HTTP_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_HASH_CHUNK_BYTES = 1024 * 1024
 
 _SAFETENSORS_DTYPES: dict[str, type[np.generic]] = {
     "F16": np.float16,
@@ -72,8 +75,10 @@ class VisionWeightSpec:
     license_id: str
 
 
-# All four checkpoints are verified bit-exact (max_abs_diff == 0.0) against
-# torchvision IMAGENET1K_V1 reference state dicts.
+# LPIPS backbones are verified bit-exact (max_abs_diff == 0.0) against
+# torchvision IMAGENET1K_V1 reference state dicts; FID InceptionV3 is verified
+# bit-exact (max_abs_diff == 0.0 across all 566 tensors) against mseitzer/pytorch-fid
+# pt_inception-2015-12-05-6726825d.pth (TensorFlow 2015-12-05 InceptionV3, Apache-2.0).
 ALEXNET_WEIGHTS = VisionWeightSpec(
     name="alexnet_features",
     url=(
@@ -108,13 +113,13 @@ SQUEEZENET1_1_WEIGHTS = VisionWeightSpec(
 )
 
 INCEPTION_V3_WEIGHTS = VisionWeightSpec(
-    name="inception_v3_tv_in1k",
+    name="fid_inception_v3",
     url=(
-        "https://huggingface.co/timm/inception_v3.tv_in1k/resolve/"
-        "393d84cc85c467d8fbc0dc81a65c04e87a32572c/model.safetensors"
+        "https://huggingface.co/nikhilr01/sen-bridge-weights/resolve/"
+        "1761854f6d9e6aac2e918a3bff18f89a377db1ce/fid_inception.safetensors"
     ),
-    filename="inception_v3_tv_in1k_9c452c63.safetensors",
-    sha256="9c452c63a67fd03a38a78c401ba12d4be0e926df63c93403de3a29f6df20fefb",
+    filename="fid_inception_b7a528bf.safetensors",
+    sha256="b7a528bf4051f62c057bc14657865abf180a23eb1748d00ff0933d84698202ed",
     format="safetensors",
     license_id="Apache-2.0",
 )
@@ -135,7 +140,7 @@ def _sha256_file(path: Path) -> str:
     """Compute the lowercase hexadecimal SHA-256 digest of ``path``."""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while chunk := handle.read(_DOWNLOAD_CHUNK_BYTES):
+        while chunk := handle.read(_HASH_CHUNK_BYTES):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -157,40 +162,6 @@ def _validate_https_url(url: str) -> urllib.parse.ParseResult:
     return parsed
 
 
-def _download_https_to_file(url: str, dest: Path) -> str:
-    """Stream an HTTPS resource (following HTTPS-only redirects) to ``dest`` and return SHA-256."""
-    current = url
-    ssl_ctx = ssl.create_default_context()
-    for _ in range(_MAX_HTTPS_REDIRECTS + 1):
-        parsed = _validate_https_url(current)
-        request_target = parsed.path or "/"
-        if parsed.query:
-            request_target = f"{request_target}?{parsed.query}"
-        conn = http.client.HTTPSConnection(
-            parsed.hostname or "", parsed.port, timeout=120, context=ssl_ctx
-        )
-        try:
-            conn.request("GET", request_target, headers={"User-Agent": "calibrax-vision/0.1"})
-            response = conn.getresponse()
-            if response.status in _HTTP_REDIRECT_CODES:
-                location = response.getheader("Location")
-                if not location:
-                    raise ValueError(f"Redirect without Location header from {current!r}.")
-                current = urllib.parse.urljoin(current, location)
-                continue
-            if response.status != _HTTP_OK:
-                raise OSError(f"HTTP {response.status} downloading vision weights from {current}.")
-            digest = hashlib.sha256()
-            with dest.open("wb") as handle:
-                while chunk := response.read(_DOWNLOAD_CHUNK_BYTES):
-                    handle.write(chunk)
-                    digest.update(chunk)
-            return digest.hexdigest()
-        finally:
-            conn.close()
-    raise OSError(f"Exceeded {_MAX_HTTPS_REDIRECTS} HTTPS redirects downloading {url}.")
-
-
 def resolve_vision_weights(
     spec: VisionWeightSpec,
     *,
@@ -200,9 +171,9 @@ def resolve_vision_weights(
     """Resolve and verify a pretrained vision checkpoint on disk.
 
     If ``weights_path`` is supplied, it is verified in place without network I/O.
-    Otherwise the checkpoint is cached under ``cache_dir`` (or
-    :func:`default_vision_cache_dir`) on first use over HTTPS with atomic
-    placement and SHA-256 verification.
+    Otherwise the checkpoint is downloaded and cached under ``cache_dir`` (or
+    :func:`default_vision_cache_dir`) through ``pooch.retrieve`` with SHA-256
+    verification and atomic placement.
 
     Args:
         spec: Weight provenance specification.
@@ -214,7 +185,6 @@ def resolve_vision_weights(
 
     Raises:
         FileNotFoundError: If an explicit ``weights_path`` does not exist.
-        ValueError: If the URL is not HTTPS or SHA-256 verification fails.
     """
     if weights_path is not None:
         local = Path(weights_path).expanduser()
@@ -225,28 +195,14 @@ def resolve_vision_weights(
 
     _validate_https_url(spec.url)
     root = Path(cache_dir).expanduser() if cache_dir is not None else default_vision_cache_dir()
-    target = root / spec.filename
-    if target.is_file():
-        _verify_sha256(target, spec.sha256, label=spec.name)
-        return target
-
-    root.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=root, prefix=f".{spec.filename}.", delete=False) as fh:
-            tmp_path = Path(fh.name)
-        actual = _download_https_to_file(spec.url, tmp_path)
-        if actual != spec.sha256.lower():
-            raise ValueError(
-                f"SHA-256 mismatch downloading {spec.name} from {spec.url}: "
-                f"expected {spec.sha256.lower()}, got {actual}."
-            )
-        tmp_path.replace(target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink()
-    return target
+    downloaded = pooch.retrieve(
+        url=spec.url,
+        known_hash=f"sha256:{spec.sha256.lower()}",
+        fname=spec.filename,
+        path=root,
+        progressbar=False,
+    )
+    return Path(downloaded)
 
 
 def load_safetensors_numpy(path: Path) -> dict[str, np.ndarray]:
