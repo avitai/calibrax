@@ -16,6 +16,16 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics.functional`, `calibrax.profiling.timing`, and `calibrax.statistics`:
+  switched remaining user-supplied integer count checks (`unbalanced_sinkhorn_plan` /
+  `unbalanced_sinkhorn_divergence` `max_iter`, `seismic_unbalanced_ot_misfit` `max_iterations`,
+  `exceedance_calibration` `num_bins`, `inception_score_per_split` `splits`, `autocorrelation`
+  `max_lag`, `TimingCollector` `warmup_iterations` / `num_batches`, `time_calls` `iterations` /
+  `warmup`, `compare_calls` `rounds` / `calls_per_arm` / `warmup`, `hoeffding_bentkus_upper_bound` `n`, `wsr_upper_bound` `grid_size`,
+  `calibration_e_process` `lag`, and `diebold_mariano_test` `horizon`) onto
+  `substrax.validation.validate_positive_int` and `validate_non_negative_int`. Booleans, floats,
+  and non-integer values now raise `TypeError` instead of `ValueError` or silently succeeding,
+  and PEP 357 `__index__` integers (such as `numpy.int64`) are accepted and normalized to `int`.
 - `calibrax.metrics.functional`: switched `energy_distance` (`chunk_size`), `energy_score`
   (`member_chunk_size`), and `variogram_score` (`feature_chunk_size`) optional chunk-size
   validation onto `substrax.validation.validate_positive_int`. Booleans, floats, non-scalar

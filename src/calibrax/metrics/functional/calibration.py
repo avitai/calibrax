@@ -19,6 +19,7 @@ import numpy as np
 from jax.typing import ArrayLike
 from substrax.math import as_bool_mask, working_float_dtype
 from substrax.solver import nan_when_false
+from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
     _EPSILON,
@@ -387,9 +388,7 @@ def exceedance_calibration(  # noqa: DOC502  # raised by _prepare_arrays
     Raises:
         ValueError: If input shapes differ or ``num_bins < 1``.
     """
-    if num_bins < 1:
-        msg = f"num_bins must be >= 1; got {num_bins}"
-        raise ValueError(msg)
+    valid_num_bins = validate_positive_int(num_bins, "num_bins")
     lo_raw, hi_raw = _prepare_arrays(lower, upper)
     p_raw, _ = _prepare_arrays(exceedance_probs, lo_raw)
     dtype = working_float_dtype(p_raw.dtype, lo_raw.dtype, hi_raw.dtype)
@@ -413,9 +412,9 @@ def exceedance_calibration(  # noqa: DOC502  # raised by _prepare_arrays
     truth = known_above.astype(dtype)
     res_f = resolvable.astype(dtype)
 
-    bin_edges = jnp.linspace(0.0, 1.0, num_bins + 1, dtype=dtype)
-    bin_indices = jnp.clip(jnp.digitize(safe_p, bin_edges[1:-1]), 0, num_bins - 1)
-    one_hot = jnp.eye(num_bins, dtype=dtype)[bin_indices] * res_f[:, None]
+    bin_edges = jnp.linspace(0.0, 1.0, valid_num_bins + 1, dtype=dtype)
+    bin_indices = jnp.clip(jnp.digitize(safe_p, bin_edges[1:-1]), 0, valid_num_bins - 1)
+    one_hot = jnp.eye(valid_num_bins, dtype=dtype)[bin_indices] * res_f[:, None]
 
     bin_counts = jnp.sum(one_hot, axis=0)
     safe_bin_counts = jnp.where(bin_counts > zero, bin_counts, one)

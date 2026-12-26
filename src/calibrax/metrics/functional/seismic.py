@@ -25,6 +25,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.typing import ArrayLike
 from substrax.math import frexp, pow2_divisor, safe_sqrt, scaled_norm, working_float_dtype
 from substrax.solver import nan_when_false
+from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
     _EPSILON,
@@ -885,7 +886,7 @@ def _validate_uot_misfit_args(
     dt: float,
     max_iterations: int,
     tol: float,
-) -> None:
+) -> int:
     """Validate hyperparameters for :func:`seismic_unbalanced_ot_misfit`."""
     if normalization not in _UOT_NORMALIZATIONS:
         msg = f"normalization must be one of {_UOT_NORMALIZATIONS}, got {normalization!r}"
@@ -894,9 +895,7 @@ def _validate_uot_misfit_args(
         if not (math.isfinite(val) and val > 0.0):
             msg = f"seismic_unbalanced_ot_misfit requires finite {name} > 0, got {val!r}"
             raise ValueError(msg)
-    if isinstance(max_iterations, bool) or max_iterations < 1:
-        msg = f"max_iterations must be >= 1, got {max_iterations!r}"
-        raise ValueError(msg)
+    return validate_positive_int(max_iterations, "max_iterations")
 
 
 def seismic_unbalanced_ot_misfit(  # noqa: DOC502, PLR0913  # validation in helper
@@ -951,7 +950,9 @@ def seismic_unbalanced_ot_misfit(  # noqa: DOC502, PLR0913  # validation in help
     Raises:
         ValueError: If shapes differ or any hyperparameter is invalid.
     """
-    _validate_uot_misfit_args(normalization, b, epsilon, rho, dt, max_iterations, tol)
+    valid_max_iterations = _validate_uot_misfit_args(
+        normalization, b, epsilon, rho, dt, max_iterations, tol
+    )
     pred, target = _inexact_traces(predictions, targets)
     dtype = pred.dtype
     n_time = pred.shape[-1]
@@ -972,7 +973,7 @@ def seismic_unbalanced_ot_misfit(  # noqa: DOC502, PLR0913  # validation in help
             nu,
             epsilon=eps_arr,
             rho=rho_arr,
-            max_iter=max_iterations,
+            max_iter=valid_max_iterations,
             threshold=tol,
         )
 

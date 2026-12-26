@@ -20,6 +20,7 @@ from numpy.typing import ArrayLike as HostArrayLike
 from scipy.stats import norm, t as student_t
 from substrax.records import read_record
 from substrax.typing import JsonValue
+from substrax.validation import validate_positive_int
 
 from calibrax.statistics._numerics import (
     _is_essentially_constant,
@@ -101,7 +102,7 @@ def _validate_dm_inputs(
     variance_estimator: str,
     alpha: float,
     alternative: str,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, int]:
     """Validate paired forecast loss series and Diebold-Mariano hyperparameters."""
     a, b = _validate_paired_series(
         losses_a,
@@ -111,13 +112,14 @@ def _validate_dm_inputs(
         alpha=alpha,
         alternative=alternative,
     )
-    if isinstance(horizon, bool) or not isinstance(horizon, int) or not (1 <= horizon < a.size):
+    valid_horizon = validate_positive_int(horizon, "horizon")
+    if valid_horizon >= a.size:
         msg = f"horizon must be an integer satisfying 1 <= horizon < {a.size}, got {horizon}"
         raise ValueError(msg)
     if variance_estimator not in ("rectangular", "bartlett"):
         msg = f"variance_estimator must be 'rectangular' or 'bartlett', got {variance_estimator!r}"
         raise ValueError(msg)
-    return a, b
+    return a, b, valid_horizon
 
 
 def _long_run_variance_of_mean(
@@ -189,7 +191,7 @@ def diebold_mariano_test(  # noqa: DOC502
             ``horizon`` is outside ``[1, T - 1]``, or ``variance_estimator`` /
             ``alpha`` / ``alternative`` is invalid.
     """
-    a, b = _validate_dm_inputs(
+    a, b, valid_horizon = _validate_dm_inputs(
         losses_a,
         losses_b,
         horizon=horizon,
@@ -215,14 +217,14 @@ def diebold_mariano_test(  # noqa: DOC502
             mean_diff=mean_diff,
             se=0.0,
             df=df,
-            horizon=horizon,
+            horizon=valid_horizon,
             ci_lower=ci_lo,
             ci_upper=ci_hi,
             significant=p_val < alpha,
         )
 
     v_hat = _long_run_variance_of_mean(
-        centered, horizon=horizon, variance_estimator=variance_estimator
+        centered, horizon=valid_horizon, variance_estimator=variance_estimator
     )
     if v_hat <= 0.0:
         return DieboldMarianoResult(
@@ -231,7 +233,7 @@ def diebold_mariano_test(  # noqa: DOC502
             mean_diff=mean_diff,
             se=math.nan,
             df=df,
-            horizon=horizon,
+            horizon=valid_horizon,
             ci_lower=math.nan,
             ci_upper=math.nan,
             significant=False,
@@ -240,7 +242,10 @@ def diebold_mariano_test(  # noqa: DOC502
     se = math.sqrt(v_hat)
     if hln_correction:
         hln_factor = math.sqrt(
-            (float(n_obs + 1 - 2 * horizon) + float(horizon * (horizon - 1)) / float(n_obs))
+            (
+                float(n_obs + 1 - 2 * valid_horizon)
+                + float(valid_horizon * (valid_horizon - 1)) / float(n_obs)
+            )
             / float(n_obs)
         )
         se = se / hln_factor
@@ -254,7 +259,7 @@ def diebold_mariano_test(  # noqa: DOC502
         mean_diff=mean_diff,
         se=se,
         df=df,
-        horizon=horizon,
+        horizon=valid_horizon,
         ci_lower=ci_lo,
         ci_upper=ci_hi,
         significant=p_val < alpha,

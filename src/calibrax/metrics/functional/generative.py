@@ -19,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.math import matrix_sqrtm
+from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import _EPSILON, _FEATURE_MATRIX_NDIM
 
@@ -376,11 +377,12 @@ def inception_score_per_split(probabilities: ArrayLike, *, splits: int = 10) -> 
     """
     p = jnp.asarray(probabilities, dtype=jnp.float32)
     n_samples = p.shape[0]
-    if splits < 1 or splits > n_samples:
+    valid_splits = validate_positive_int(splits, "splits")
+    if valid_splits > n_samples:
         msg = f"splits must be between 1 and the number of samples ({n_samples}), got {splits}"
         raise ValueError(msg)
-    split_size = n_samples // splits
-    chunks = p[: splits * split_size].reshape(splits, split_size, -1)
+    split_size = n_samples // valid_splits
+    chunks = p[: valid_splits * split_size].reshape(valid_splits, split_size, -1)
     safe = jnp.maximum(chunks, _EPSILON)
     marginal = jnp.maximum(jnp.mean(chunks, axis=1, keepdims=True), _EPSILON)
     kl = jnp.sum(safe * (jnp.log(safe) - jnp.log(marginal)), axis=-1)

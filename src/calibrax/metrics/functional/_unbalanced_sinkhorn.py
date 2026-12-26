@@ -39,6 +39,7 @@ from jax import lax
 from jax.typing import ArrayLike
 from substrax.math import working_float_dtype
 from substrax.solver import guard_unconverged_tangents, nan_when_false, Status
+from substrax.validation import validate_positive_int
 
 from calibrax.core._validation import validate_scalar_bound
 
@@ -536,10 +537,9 @@ def _validate_uot_hyperparams(
     rho_b: ArrayLike | None,
     max_iter: int,
     threshold: float,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Validate scalar hyperparameters and return raw arrays ``(eps, rho_a, rho_b)``."""
-    if isinstance(max_iter, bool) or max_iter < 1:
-        raise ValueError(f"max_iter must be >= 1, got {max_iter!r}")
+) -> tuple[jax.Array, jax.Array, jax.Array, int]:
+    """Validate scalar hyperparameters and return ``(eps, rho_a, rho_b, valid_max_iter)``."""
+    valid_max_iter = validate_positive_int(max_iter, "max_iter")
     if not (math.isfinite(threshold) and threshold >= 0.0):
         raise ValueError(f"threshold must be finite and >= 0, got {threshold!r}")
     ra_in = rho if rho_a is None else rho_a
@@ -548,6 +548,7 @@ def _validate_uot_hyperparams(
         _validate_positive_uot_scalar("epsilon", epsilon),
         _validate_positive_uot_scalar("rho_a", ra_in),
         _validate_positive_uot_scalar("rho_b", rb_in),
+        valid_max_iter,
     )
 
 
@@ -596,7 +597,7 @@ def unbalanced_sinkhorn_plan(  # noqa: DOC502, DOC503, PLR0913
         ValueError: If ``cost`` is not 2D/3D, has empty axes, marginal shapes disagree,
             or concrete hyperparameters are invalid.
     """
-    eps_raw, ra_raw, rb_raw = _validate_uot_hyperparams(
+    eps_raw, ra_raw, rb_raw, valid_max_iter = _validate_uot_hyperparams(
         epsilon=epsilon,
         rho=rho,
         rho_a=rho_a,
@@ -628,7 +629,7 @@ def unbalanced_sinkhorn_plan(  # noqa: DOC502, DOC503, PLR0913
             eps_arr,
             ra_arr,
             rb_arr,
-            max_iter=max_iter,
+            max_iter=valid_max_iter,
             threshold=threshold,
         )
 
@@ -645,7 +646,7 @@ def unbalanced_sinkhorn_plan(  # noqa: DOC502, DOC503, PLR0913
     )
     return jax.vmap(
         lambda c_i, m_i, n_i: _uot_plan_implicit(
-            c_i, m_i, n_i, eps_arr, ra_arr, rb_arr, max_iter=max_iter, threshold=threshold
+            c_i, m_i, n_i, eps_arr, ra_arr, rb_arr, max_iter=valid_max_iter, threshold=threshold
         )
     )(cost_arr, mu_arr, nu_arr)
 
@@ -732,7 +733,7 @@ def unbalanced_sinkhorn_divergence(  # noqa: DOC502, DOC503
         ValueError: If feature dimensions or weight shapes mismatch, or concrete
             hyperparameters are invalid.
     """
-    eps_raw, rho_raw, _ = _validate_uot_hyperparams(
+    eps_raw, rho_raw, _, valid_max_iter = _validate_uot_hyperparams(
         epsilon=regularization,
         rho=rho,
         rho_a=None,
@@ -758,7 +759,7 @@ def unbalanced_sinkhorn_divergence(  # noqa: DOC502, DOC503
         nu_arr,
         epsilon=eps_raw.astype(dtype),
         rho=rho_raw.astype(dtype),
-        max_iter=max_iter,
+        max_iter=valid_max_iter,
         threshold=threshold,
     )
 

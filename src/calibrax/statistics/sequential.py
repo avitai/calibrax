@@ -28,6 +28,7 @@ from jax import lax
 from jax.scipy.special import betainc
 from jax.typing import ArrayLike
 from substrax.solver import nan_when_false
+from substrax.validation import validate_positive_int
 
 
 _MIN_GRID_SIZE = 3
@@ -332,13 +333,8 @@ def hoeffding_bentkus_upper_bound(
     Returns:
         Upper confidence bound(s) in ``[0, 1]`` matching ``empirical_risk``'s shape,
         or ``NaN`` where ``empirical_risk`` is ``NaN`` or outside ``[0, 1]``.
-
-    Raises:
-        ValueError: If ``n < 1`` or ``delta`` is outside ``(0, 1)``.
     """
-    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
-        msg = f"n must be an integer >= 1, got {n}"
-        raise ValueError(msg)
+    valid_n = validate_positive_int(n, "n")
     _validate_unit_prob(delta, "delta")
 
     raw = jnp.asarray(empirical_risk)
@@ -346,7 +342,7 @@ def hoeffding_bentkus_upper_bound(
     zero = jnp.zeros((), dtype=dtype)
     one = jnp.ones((), dtype=dtype)
     half = jnp.asarray(0.5, dtype=dtype)
-    n_f = jnp.asarray(float(n), dtype=dtype)
+    n_f = jnp.asarray(float(valid_n), dtype=dtype)
     delta_f = jnp.asarray(delta, dtype=dtype)
     euler_e = jnp.asarray(math.e, dtype=dtype)
 
@@ -409,7 +405,8 @@ def wsr_upper_bound(
     """
     _validate_unit_prob(delta, "delta")
     _validate_unit_prob(c_max, "c_max")
-    if isinstance(grid_size, bool) or not isinstance(grid_size, int) or grid_size < _MIN_GRID_SIZE:
+    valid_grid_size = validate_positive_int(grid_size, "grid_size")
+    if valid_grid_size < _MIN_GRID_SIZE:
         msg = f"grid_size must be an integer >= {_MIN_GRID_SIZE}, got {grid_size}"
         raise ValueError(msg)
 
@@ -428,7 +425,7 @@ def wsr_upper_bound(
     denom = jnp.maximum(sigma_sq_hat * steps * jnp.log1p(steps), jnp.asarray(1e-12, dtype=dtype))
     base_lam = jnp.sqrt(jnp.asarray(2.0, dtype=dtype) * log_inv_delta / denom)
 
-    grid = jnp.linspace(zero, one, grid_size, dtype=dtype)
+    grid = jnp.linspace(zero, one, valid_grid_size, dtype=dtype)
     inf = jnp.asarray(jnp.inf, dtype=dtype)
     safe_one_minus_m = jnp.where(grid < one, one - grid, one)
     max_lam = jnp.where(grid < one, c_val / safe_one_minus_m, inf)
@@ -446,13 +443,13 @@ def wsr_upper_bound(
         active = active & (log_k < log_inv_delta)
         return (log_k, active), None
 
-    init_log_k = jnp.zeros((grid_size,), dtype=dtype)
-    init_active = jnp.ones((grid_size,), dtype=jnp.bool_)
+    init_log_k = jnp.zeros((valid_grid_size,), dtype=dtype)
+    init_active = jnp.ones((valid_grid_size,), dtype=jnp.bool_)
     (_, final_active), _ = lax.scan(_scan_step, (init_log_k, init_active), (safe_x, base_lam))
 
     has_any = jnp.any(final_active)
     max_unrejected = jnp.where(has_any, jnp.max(jnp.where(final_active, grid, zero)), zero)
-    grid_step = jnp.asarray(1.0 / float(grid_size - 1), dtype=dtype)
+    grid_step = jnp.asarray(1.0 / float(valid_grid_size - 1), dtype=dtype)
     upper_bound = jnp.minimum(max_unrejected + grid_step, one)
     return nan_when_false(~invalid, upper_bound)
 
@@ -502,13 +499,8 @@ def calibration_e_process(
 
     Returns:
         :class:`CalibrationEProcessResult` with ``e_values``, ``running_max``, and ``rejected``.
-
-    Raises:
-        ValueError: If ``lag < 1`` or ``alpha`` / ``c_max`` are outside ``(0, 1)``.
     """
-    if isinstance(lag, bool) or not isinstance(lag, int) or lag < 1:
-        msg = f"lag must be an integer >= 1, got {lag}"
-        raise ValueError(msg)
+    valid_lag = validate_positive_int(lag, "lag")
     _validate_unit_prob(alpha, "alpha")
     _validate_unit_prob(c_max, "c_max")
 
@@ -528,7 +520,7 @@ def calibration_e_process(
     six = jnp.asarray(6.0, dtype=dtype)
     c_val = jnp.asarray(c_max, dtype=dtype)
     log_four = jnp.asarray(math.log(4.0), dtype=dtype)
-    log_lag = jnp.asarray(math.log(float(lag)), dtype=dtype)
+    log_lag = jnp.asarray(math.log(float(valid_lag)), dtype=dtype)
     threshold = jnp.asarray(1.0 / alpha, dtype=dtype)
 
     # 4 centered test functions in [-1, 1] with E[g(U)] = 0 for U ~ Uniform(0, 1):
@@ -536,7 +528,7 @@ def calibration_e_process(
     g1 = two * safe_u - one
     g2 = six * safe_u * safe_u - six * safe_u + one
     signals = jnp.stack([g1, -g1, g2, -g2], axis=-1)  # (T, 4)
-    residues = jnp.arange(safe_u.size, dtype=jnp.int32) % jnp.int32(lag)
+    residues = jnp.arange(safe_u.size, dtype=jnp.int32) % jnp.int32(valid_lag)
 
     def _scan_step(
         carry: tuple[jax.Array, jax.Array, jax.Array],
@@ -555,7 +547,7 @@ def calibration_e_process(
         log_e_t = jax.scipy.special.logsumexp(log_e_res, axis=0) - log_lag
         return (log_e_comp, sum_g, sum_g2), jnp.exp(log_e_t)
 
-    init_zeros = jnp.zeros((lag, 4), dtype=dtype)
+    init_zeros = jnp.zeros((valid_lag, 4), dtype=dtype)
     _, raw_e = lax.scan(_scan_step, (init_zeros, init_zeros, init_zeros), (signals, residues))
     raw_max = lax.cummax(raw_e, axis=0)
 

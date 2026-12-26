@@ -17,6 +17,7 @@ import numpy as np
 from jax import block_until_ready, jit
 from scipy.stats import wilcoxon
 from substrax.typing import PyTree
+from substrax.validation import validate_non_negative_int, validate_positive_int
 
 from calibrax.profiling._jax_staging import lower_staged
 from calibrax.profiling.timing_records import CallComparison, CallTiming, TimingSample
@@ -57,15 +58,10 @@ class TimingCollector:
         Args:
             sync_fn: Synchronization function called with each batch result;
                 ``None`` waits for the whole result with ``jax.block_until_ready``.
-            warmup_iterations: Number of initial batches to exclude from timing stats.
-
-        Raises:
-            ValueError: If ``warmup_iterations`` is negative.
+            warmup_iterations: Non-negative number of initial batches to exclude from timing stats.
         """
-        if warmup_iterations < 0:
-            raise ValueError("warmup_iterations must be >= 0")
+        self._warmup_iterations = validate_non_negative_int(warmup_iterations, "warmup_iterations")
         self._sync_fn = sync_fn or _wait_for_result
-        self._warmup_iterations = warmup_iterations
 
     def measure_iteration[BatchT](
         self,
@@ -89,12 +85,10 @@ class TimingCollector:
 
         Returns:
             TimingSample with timing measurements.
-
-        Raises:
-            ValueError: If ``num_batches`` is negative.
         """
-        if num_batches is not None and num_batches < 0:
-            raise ValueError("num_batches must be >= 0 or None")
+        valid_num_batches = (
+            None if num_batches is None else validate_non_negative_int(num_batches, "num_batches")
+        )
 
         all_batch_times: list[float] = []
         first_batch_time = 0.0
@@ -105,7 +99,7 @@ class TimingCollector:
         overall_start = time.perf_counter()
 
         for i, batch in enumerate(iterator):
-            if num_batches is not None and i >= num_batches:
+            if valid_num_batches is not None and i >= valid_num_batches:
                 break
 
             batch_start = time.perf_counter()
@@ -213,19 +207,17 @@ def time_calls(
         ValueError: If ``iterations`` is below 1, ``warmup`` is negative, or a percentile
             is outside 0-100.
     """
-    if iterations < 1:
-        raise ValueError(f"iterations must be at least 1, got {iterations}")
-    if warmup < 0:
-        raise ValueError(f"warmup must be >= 0, got {warmup}")
+    valid_iterations = validate_positive_int(iterations, "iterations")
+    valid_warmup = validate_non_negative_int(warmup, "warmup")
     if any(not 0 <= p <= _PERCENTILE_MAX for p in percentiles):
         raise ValueError(f"every percentile must be within 0-100, got {tuple(percentiles)}")
     wait = _wait_for_result if sync is None else sync
 
-    for _ in range(warmup):
+    for _ in range(valid_warmup):
         wait(call())
 
     samples: list[float] = []
-    for _ in range(iterations):
+    for _ in range(valid_iterations):
         start = time.perf_counter()
         wait(call())
         samples.append(time.perf_counter() - start)
@@ -235,7 +227,7 @@ def time_calls(
         samples_sec=tuple(samples),
         median_sec=float(np.median(values)),
         percentiles_sec={int(p): float(np.percentile(values, p)) for p in percentiles},
-        warmup=warmup,
+        warmup=valid_warmup,
     )
 
 
@@ -308,29 +300,28 @@ def compare_calls(
         ValueError: If ``rounds < 2``, ``rounds`` is odd, ``calls_per_arm < 1``, or
             ``warmup < 0``.
     """
-    if rounds < _MIN_COMPARISON_ROUNDS:
+    valid_rounds = validate_positive_int(rounds, "rounds")
+    if valid_rounds < _MIN_COMPARISON_ROUNDS:
         raise ValueError(f"rounds must be at least {_MIN_COMPARISON_ROUNDS}, got {rounds}")
-    if rounds % 2 != 0:
+    if valid_rounds % 2 != 0:
         raise ValueError(f"rounds must be even so AB and BA pairs balance, got {rounds}")
-    if calls_per_arm < 1:
-        raise ValueError(f"calls_per_arm must be at least 1, got {calls_per_arm}")
-    if warmup < 0:
-        raise ValueError(f"warmup must be >= 0, got {warmup}")
+    valid_calls_per_arm = validate_positive_int(calls_per_arm, "calls_per_arm")
+    valid_warmup = validate_non_negative_int(warmup, "warmup")
 
     wait = _wait_for_result if sync is None else sync
-    for _ in range(warmup):
+    for _ in range(valid_warmup):
         wait(baseline())
         wait(candidate())
 
     base_samples: list[float] = []
     cand_samples: list[float] = []
-    for round_idx in range(rounds):
+    for round_idx in range(valid_rounds):
         if round_idx % 2 == 0:
-            t_base = _time_arm_median(baseline, wait, calls_per_arm)
-            t_cand = _time_arm_median(candidate, wait, calls_per_arm)
+            t_base = _time_arm_median(baseline, wait, valid_calls_per_arm)
+            t_cand = _time_arm_median(candidate, wait, valid_calls_per_arm)
         else:
-            t_cand = _time_arm_median(candidate, wait, calls_per_arm)
-            t_base = _time_arm_median(baseline, wait, calls_per_arm)
+            t_cand = _time_arm_median(candidate, wait, valid_calls_per_arm)
+            t_base = _time_arm_median(baseline, wait, valid_calls_per_arm)
         base_samples.append(t_base)
         cand_samples.append(t_cand)
 
@@ -357,7 +348,7 @@ def compare_calls(
         median_difference_sec=diff_med,
         speedup_ratio=speedup,
         p_value=_paired_p_value(diff_arr),
-        rounds=rounds,
-        calls_per_arm=calls_per_arm,
-        warmup=warmup,
+        rounds=valid_rounds,
+        calls_per_arm=valid_calls_per_arm,
+        warmup=valid_warmup,
     )

@@ -182,7 +182,7 @@ class TestTimingCollector:
     """Tests for TimingCollector."""
 
     def test_negative_warmup_iterations_raises_value_error(self) -> None:
-        with pytest.raises(ValueError, match="warmup_iterations must be >= 0"):
+        with pytest.raises(ValueError, match="warmup_iterations must be"):
             TimingCollector(warmup_iterations=-1)
 
     def test_measure_simple_iterator(self) -> None:
@@ -370,7 +370,7 @@ class TestTimingCollector:
     def test_negative_num_batches_raises_value_error(self) -> None:
         collector = TimingCollector()
 
-        with pytest.raises(ValueError, match="num_batches must be >= 0 or None"):
+        with pytest.raises(ValueError, match="num_batches must be"):
             collector.measure_iteration(iter([1, 2]), num_batches=-1)
 
     def test_per_batch_times_all_non_negative(self) -> None:
