@@ -7,6 +7,23 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- Dependencies: raised `substrax` floor to `>=0.1.55,<0.1.56` across core, `dev`, and `test`
+  dependency tables and relocked `uv.lock`.
+- `calibrax.metrics.functional._crps`: replaced inline `@jax.checkpoint` + `jax.lax.map` in
+  `_per_sample_crps_scaled_jvp` with `substrax.control_flow.map_in_chunks`.
+
+### Breaking
+
+- `calibrax.statistics.bootstrap`: switched `batch_size`, `num_resamples`, and `block_length`
+  validation onto `substrax.control_flow.check_batch_size` and
+  `substrax.validation.validate_positive_int`. Booleans, floats, non-scalar arrays, and JAX
+  tracers now raise `TypeError` (previously `block_length=True` raised `ValueError` and
+  `batch_size=True` was accepted), PEP 357 `__index__` integers (including `numpy` and concrete
+  0-D `jax` integers) are accepted and normalized to `int`, and values `< 1` raise `ValueError`
+  with the shared `must be a positive integer >= 1` message.
+
 ## [0.1.40] - 2026-12-24
 
 ### Added

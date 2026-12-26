@@ -127,9 +127,9 @@ class TestBlockBootstrap:
     def test_validation_errors(self) -> None:
         x = jnp.arange(10, dtype=jnp.float32)
         key = jax.random.key(0)
-        with pytest.raises(ValueError, match="block_length must be"):
+        with pytest.raises(ValueError, match="block_length must be a positive integer >= 1"):
             bootstrap_interval(jnp.mean, x, key=key, block_length=0)
-        with pytest.raises(ValueError, match="block_length must be"):
+        with pytest.raises(TypeError, match="block_length"):
             bootstrap_interval(jnp.mean, x, key=key, block_length=True)
         with pytest.raises(ValueError, match="must not exceed"):
             bootstrap_interval(jnp.mean, x, key=key, block_length=11)

@@ -41,8 +41,10 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.special import ndtr, ndtri
 from jax.typing import ArrayLike
+from substrax.control_flow import check_batch_size
 from substrax.rng import require_key
 from substrax.solver import nan_when_false
+from substrax.validation import validate_positive_int
 
 
 DEFAULT_RESAMPLES = 1000
@@ -270,20 +272,19 @@ def _validate_block_options(
     method: str,
     block_length: int,
     block_method: str,
-) -> None:
+) -> int:
     """Validate block-bootstrap parameters against sample length and interval method."""
     if block_method not in ("moving", "circular"):
         msg = f"block_method must be 'moving' or 'circular', got {block_method!r}"
         raise ValueError(msg)
-    if isinstance(block_length, bool) or not isinstance(block_length, int) or block_length < 1:
-        msg = f"block_length must be an integer >= 1, got {block_length}"
+    validated_block_length = validate_positive_int(block_length, "block_length")
+    if validated_block_length > length:
+        msg = f"block_length ({validated_block_length}) must not exceed array length ({length})"
         raise ValueError(msg)
-    if block_length > length:
-        msg = f"block_length ({block_length}) must not exceed array length ({length})"
-        raise ValueError(msg)
-    if method == "bca" and block_length > 1:
+    if method == "bca" and validated_block_length > 1:
         msg = "method='bca' uses i.i.d. leave-one-out jackknife and requires block_length=1"
         raise ValueError(msg)
+    return validated_block_length
 
 
 def _validate_bootstrap_args(
@@ -295,17 +296,13 @@ def _validate_bootstrap_args(
     method: str,
     block_length: int,
     block_method: str,
-) -> list[jax.Array]:
-    """Validate bootstrap arguments and return converted data arrays of matching length."""
+) -> tuple[list[jax.Array], int, int | None, int]:
+    """Validate bootstrap arguments and return converted arrays and plain integer counts."""
     if not data:
         msg = "bootstrap_interval needs at least one array to resample"
         raise ValueError(msg)
-    if num_resamples < 1:
-        msg = f"num_resamples must be at least 1, got {num_resamples}"
-        raise ValueError(msg)
-    if batch_size is not None and batch_size < 1:
-        msg = f"batch_size must be at least 1 when given, got {batch_size}"
-        raise ValueError(msg)
+    validated_num_resamples = validate_positive_int(num_resamples, "num_resamples")
+    validated_batch_size = check_batch_size(batch_size)
     if method not in ("percentile", "bca"):
         msg = f"method must be 'percentile' or 'bca', got {method!r}"
         raise ValueError(msg)
@@ -316,13 +313,13 @@ def _validate_bootstrap_args(
         lengths = [array.shape[0] for array in arrays]
         msg = f"arrays resampled together must have the same length, got {lengths}"
         raise ValueError(msg)
-    _validate_block_options(
+    validated_block_length = _validate_block_options(
         length, method=method, block_length=block_length, block_method=block_method
     )
     if method == "bca" and length < _MIN_BCA_LENGTH:
         msg = f"BCa bootstrap requires at least 2 observations, got {length}"
         raise ValueError(msg)
-    return arrays
+    return arrays, validated_num_resamples, validated_batch_size, validated_block_length
 
 
 def _draw_bootstrap_samples(
@@ -351,8 +348,8 @@ def _draw_bootstrap_samples(
         return jnp.asarray(statistic(*(a[index] for a in arrays)))
 
     # `batch_size=None` evaluates every resample in one `jax.vmap`. With a batch size,
-    # `jax.lax.map` vmaps one group at a time, so a reduction inside the statistic accumulates
-    # over a group rather than over every resample at once: that is the few-ULP difference.
+    # `jax.lax.map` vmaps one group at a time without a `jax.checkpoint` boundary (bootstrap
+    # resampling is forward-only and preserves bitwise equality when batch_size >= num_resamples).
     if batch_size is None:
         samples = jax.vmap(one_resample)(resample_keys)
     else:
@@ -475,7 +472,7 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
             than two observations.
     """
     resample_key = require_key(key, name="key")
-    arrays = _validate_bootstrap_args(
+    arrays, valid_num_resamples, valid_batch_size, valid_block_length = _validate_bootstrap_args(
         data,
         num_resamples=num_resamples,
         confidence=confidence,
@@ -488,9 +485,9 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
         statistic,
         arrays,
         resample_key=resample_key,
-        num_resamples=num_resamples,
-        batch_size=batch_size,
-        block_length=block_length,
+        num_resamples=valid_num_resamples,
+        batch_size=valid_batch_size,
+        block_length=valid_block_length,
         block_method=block_method,
     )
     ordered = jnp.sort(samples)
@@ -499,7 +496,7 @@ def bootstrap_interval(  # noqa: DOC502  # validated in helper
     bca_valid: jax.Array | None = None
     if method == "bca":
         bias_correction, acceleration, bca_valid = _bca_parameters(
-            value, samples, arrays, statistic, batch_size=batch_size
+            value, samples, arrays, statistic, batch_size=valid_batch_size
         )
         lower, upper = _bca_bounds(
             ordered,
@@ -637,7 +634,7 @@ def bootstrap_p_value(  # noqa: DOC502, PLR0913  # validated in helper
         msg = f"alternative must be 'two-sided', 'greater', or 'less', got {alternative!r}"
         raise ValueError(msg)
     resample_key = require_key(key, name="key")
-    arrays = _validate_bootstrap_args(
+    arrays, valid_num_resamples, valid_batch_size, valid_block_length = _validate_bootstrap_args(
         data,
         num_resamples=num_resamples,
         confidence=0.95,
@@ -650,9 +647,9 @@ def bootstrap_p_value(  # noqa: DOC502, PLR0913  # validated in helper
         statistic,
         arrays,
         resample_key=resample_key,
-        num_resamples=num_resamples,
-        batch_size=batch_size,
-        block_length=block_length,
+        num_resamples=valid_num_resamples,
+        batch_size=valid_batch_size,
+        block_length=valid_block_length,
         block_method=block_method,
     )
     bias_correction: jax.Array | None = None
@@ -660,7 +657,7 @@ def bootstrap_p_value(  # noqa: DOC502, PLR0913  # validated in helper
     bca_valid: jax.Array | None = None
     if method == "bca":
         bias_correction, acceleration, bca_valid = _bca_parameters(
-            value, samples, arrays, statistic, batch_size=batch_size
+            value, samples, arrays, statistic, batch_size=valid_batch_size
         )
     reusable = BootstrapInterval(
         value=value,

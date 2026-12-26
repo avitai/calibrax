@@ -25,6 +25,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from substrax.control_flow import map_in_chunks
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _per_sample_pow2_divisor, substitute_excluded
@@ -168,17 +169,13 @@ def _per_sample_crps_scaled_jvp(
 
     batch_size = min(n_samples, _CRPS_SAMPLE_CHUNK)
     if keep_mask is None:
-
-        @jax.checkpoint
-        def _per_row_jvp(
-            args: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-        ) -> jax.Array:
-            return _row_tangent(*args)
-
-        tangent = jax.lax.map(_per_row_jvp, (pred, target, t_pred, t_target), batch_size=batch_size)
+        tangent = map_in_chunks(
+            lambda args: _row_tangent(*args),
+            (pred, target, t_pred, t_target),
+            batch_size,
+        )
         return primal, tangent
 
-    @jax.checkpoint
     def _masked_row_jvp(
         args: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
     ) -> jax.Array:
@@ -191,10 +188,10 @@ def _per_sample_crps_scaled_jvp(
         safe_t_tgt = jnp.where(keep, t_tgt, zero_tgt)
         return _row_tangent(safe_row, safe_tgt, safe_t_row, safe_t_tgt)
 
-    tangent = jax.lax.map(
+    tangent = map_in_chunks(
         _masked_row_jvp,
         (pred, target, t_pred, t_target, keep_mask),
-        batch_size=batch_size,
+        batch_size,
     )
     return primal, tangent
 
