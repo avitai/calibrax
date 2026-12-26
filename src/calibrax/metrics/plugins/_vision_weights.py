@@ -124,6 +124,13 @@ INCEPTION_V3_WEIGHTS = VisionWeightSpec(
     license_id="Apache-2.0",
 )
 
+ALL_VISION_WEIGHTS: tuple[VisionWeightSpec, ...] = (
+    ALEXNET_WEIGHTS,
+    VGG16_WEIGHTS,
+    SQUEEZENET1_1_WEIGHTS,
+    INCEPTION_V3_WEIGHTS,
+)
+
 
 def default_vision_cache_dir() -> Path:
     """Return the default directory for cached pretrained vision checkpoints."""

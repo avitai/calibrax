@@ -184,8 +184,9 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
     ``generative.frechet_feature_distance``. Accepts either 2D pre-extracted
     feature matrices ``(N, D)`` or 4D channels-last RGB images ``(N, H, W, 3)``
     extracted through :class:`InceptionV3Features` (matching ``pytorch-fid``
-    ``fid_inception_v3`` and bilinear resizing with ``antialias=False``,
-    Parmar et al., CVPR 2022).
+    ``fid_inception_v3`` and bilinear resizing with ``antialias=False``, so
+    scores are comparable with ``pytorch-fid`` and differ from ``clean-fid``
+    antialiased resizing; Parmar et al., CVPR 2022).
 
     FID = |mu_r - mu_g|^2 + Tr(Sigma_r + Sigma_g - 2(Sigma_r Sigma_g)^0.5)
 
@@ -216,7 +217,8 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
             resize: Resize raw images to ``(299, 299)`` using bilinear interpolation
                 with ``antialias=False`` (matching ``pytorch-fid``
                 ``F.interpolate(..., mode="bilinear", align_corners=False)``;
-                see Parmar et al., CVPR 2022).
+                results differ from ``clean-fid`` antialiased resizing,
+                Parmar et al., CVPR 2022).
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
             weights_path: Optional local InceptionV3 checkpoint path for offline use.
         """
@@ -326,7 +328,8 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
             resize: Resize raw images to ``(299, 299)`` using bilinear interpolation
                 with ``antialias=False`` (matching ``pytorch-fid``
                 ``F.interpolate(..., mode="bilinear", align_corners=False)``;
-                see Parmar et al., CVPR 2022).
+                results differ from ``clean-fid`` antialiased resizing,
+                Parmar et al., CVPR 2022).
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
             weights_path: Optional local InceptionV3 checkpoint path for offline use.
         """
