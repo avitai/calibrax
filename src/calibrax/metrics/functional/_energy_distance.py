@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.math import pow2_divisor, working_float_dtype
+from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import reduce_values
 from calibrax.metrics.functional._pairwise import tiled_pairwise_norm_power_mean
@@ -46,19 +47,18 @@ def _validate_energy_distance_args(
     beta: float,
     chunk_size: int | None,
     reduction: str,
-) -> None:
+) -> int | None:
     """Validate scalar hyperparameters of :func:`energy_distance`."""
     if isinstance(beta, bool) or not (math.isfinite(beta) and 0.0 < beta <= 2.0):  # noqa: PLR2004
         msg = f"energy_distance requires finite beta in (0, 2], got {beta!r}"
         raise ValueError(msg)
-    if chunk_size is not None and (
-        isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1
-    ):
-        msg = f"chunk_size must be a positive integer or None, got {chunk_size!r}"
-        raise ValueError(msg)
+    validated_chunk_size = (
+        None if chunk_size is None else validate_positive_int(chunk_size, "chunk_size")
+    )
     if reduction not in _VALID_REDUCTIONS:
         msg = f"Unknown reduction {reduction!r}; expected one of {sorted(_VALID_REDUCTIONS)}"
         raise ValueError(msg)
+    return validated_chunk_size
 
 
 def energy_distance(
@@ -110,7 +110,9 @@ def energy_distance(
             input ranks exceed 3 or differ, feature or batch dimensions mismatch, or
             either sample set is empty.
     """
-    _validate_energy_distance_args(beta=beta, chunk_size=chunk_size, reduction=reduction)
+    valid_chunk_size = _validate_energy_distance_args(
+        beta=beta, chunk_size=chunk_size, reduction=reduction
+    )
     x_raw = jnp.asarray(x)
     y_raw = jnp.asarray(y)
     dtype = working_float_dtype(x_raw, y_raw)
@@ -139,10 +141,10 @@ def energy_distance(
             msg = f"Batch size mismatch: {x_arr.shape[0]} vs {y_arr.shape[0]}"
             raise ValueError(msg)
         batch_vals = jax.vmap(
-            lambda a, b: _energy_distance_pair(a, b, beta=beta, chunk_size=chunk_size)
+            lambda a, b: _energy_distance_pair(a, b, beta=beta, chunk_size=valid_chunk_size)
         )(x_arr, y_arr)
         return reduce_values(batch_vals, weights=weights, reduction=reduction)
-    return _energy_distance_pair(x_arr, y_arr, beta=beta, chunk_size=chunk_size)
+    return _energy_distance_pair(x_arr, y_arr, beta=beta, chunk_size=valid_chunk_size)
 
 
 __all__ = ["energy_distance"]

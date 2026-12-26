@@ -262,7 +262,40 @@ class TestExchangeableEnsemblePITAndTiledScores:
                 g_vs_tiled, g_vs_full, condition=10.0, what="tiled variogram_score grad"
             )
 
-        with pytest.raises(ValueError, match="member_chunk_size"):
-            energy_score(p, t, member_chunk_size=0)
-        with pytest.raises(ValueError, match="feature_chunk_size"):
-            variogram_score(p, t, feature_chunk_size=0)
+            with pytest.raises(ValueError, match="member_chunk_size"):
+                energy_score(p, t, member_chunk_size=0)
+            with pytest.raises(TypeError, match="member_chunk_size"):
+                energy_score(p, t, member_chunk_size=True)
+            with pytest.raises(TypeError, match="member_chunk_size"):
+                energy_score(p, t, member_chunk_size=1.5)  # type: ignore[arg-type]
+            assert jnp.array_equal(
+                energy_score(p, t, member_chunk_size=np.int64(3)),  # type: ignore[arg-type]
+                energy_score(p, t, member_chunk_size=3),
+            )
+            member_chunk_jnp = jnp.int32(3)
+            assert jnp.array_equal(
+                jax.jit(lambda x: energy_score(x, t, member_chunk_size=member_chunk_jnp))(p),  # type: ignore[arg-type]
+                jax.jit(lambda x: energy_score(x, t, member_chunk_size=3))(p),
+            )
+            with pytest.raises(TypeError, match="member_chunk_size"):
+                jax.jit(lambda x, c: energy_score(x, t, member_chunk_size=c))(p, member_chunk_jnp)
+
+            with pytest.raises(ValueError, match="feature_chunk_size"):
+                variogram_score(p, t, feature_chunk_size=0)
+            with pytest.raises(TypeError, match="feature_chunk_size"):
+                variogram_score(p, t, feature_chunk_size=True)
+            with pytest.raises(TypeError, match="feature_chunk_size"):
+                variogram_score(p, t, feature_chunk_size=1.5)  # type: ignore[arg-type]
+            assert jnp.array_equal(
+                variogram_score(p, t, feature_chunk_size=np.int64(2)),  # type: ignore[arg-type]
+                variogram_score(p, t, feature_chunk_size=2),
+            )
+            feature_chunk_jnp = jnp.int32(2)
+            assert jnp.array_equal(
+                jax.jit(lambda x: variogram_score(x, t, feature_chunk_size=feature_chunk_jnp))(p),  # type: ignore[arg-type]
+                jax.jit(lambda x: variogram_score(x, t, feature_chunk_size=2))(p),
+            )
+            with pytest.raises(TypeError, match="feature_chunk_size"):
+                jax.jit(lambda x, c: variogram_score(x, t, feature_chunk_size=c))(
+                    p, feature_chunk_jnp
+                )

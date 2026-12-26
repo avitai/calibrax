@@ -43,6 +43,7 @@ from jax.scipy.stats.norm import cdf as _norm_cdf
 from jax.typing import ArrayLike
 from substrax.rng import require_key
 from substrax.solver import nan_when_false
+from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
     _per_sample_pow2_divisor,
@@ -334,13 +335,11 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
             compatible multivariate ensemble shapes, ``mask`` / ``weights`` are not
             per sample, or ``reduction`` is invalid.
     """
-    if member_chunk_size is not None and (
-        isinstance(member_chunk_size, bool)
-        or not isinstance(member_chunk_size, int)
-        or member_chunk_size < 1
-    ):
-        msg = f"member_chunk_size must be a positive integer or None, got {member_chunk_size}"
-        raise ValueError(msg)
+    valid_member_chunk_size = (
+        None
+        if member_chunk_size is None
+        else validate_positive_int(member_chunk_size, "member_chunk_size")
+    )
     pred, target = _prepare_multivariate_ensemble_arrays(predictions, targets)
     pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
     divisor = _per_sample_pow2_divisor(pred, target)
@@ -348,7 +347,7 @@ def energy_score(  # noqa: DOC502  # raised by _prepare_multivariate_ensemble_ar
     target_s = target / divisor[:, None]
     forecast_error = jnp.mean(safe_norm(pred_s - target_s[:, None, :], axis=-1), axis=1)
     pairwise_mean = _tiled_pairwise_norm_power_mean(
-        pred_s, pred_s, beta=1.0, chunk_size=member_chunk_size
+        pred_s, pred_s, beta=1.0, chunk_size=valid_member_chunk_size
     )
     half = jnp.asarray(0.5, dtype=pred.dtype)
     return reduce_values(
@@ -706,13 +705,11 @@ def variogram_score(  # noqa: DOC502, PLR0913  # helpers raise ValueError; keywo
     if isinstance(order, bool) or not math.isfinite(order) or order <= 0.0:
         msg = f"order must be a finite positive float, got {order}"
         raise ValueError(msg)
-    if feature_chunk_size is not None and (
-        isinstance(feature_chunk_size, bool)
-        or not isinstance(feature_chunk_size, int)
-        or feature_chunk_size < 1
-    ):
-        msg = f"feature_chunk_size must be a positive integer or None, got {feature_chunk_size}"
-        raise ValueError(msg)
+    valid_feature_chunk_size = (
+        None
+        if feature_chunk_size is None
+        else validate_positive_int(feature_chunk_size, "feature_chunk_size")
+    )
     pred, target = _prepare_multivariate_ensemble_arrays(predictions, targets)
     n_outputs = pred.shape[2]
     pair_weights: jax.Array | None = None
@@ -724,7 +721,7 @@ def variogram_score(  # noqa: DOC502, PLR0913  # helpers raise ValueError; keywo
         pred, target, pair_weights = _promote_working_float(pred, target, raw_fw)
 
     pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=weights)
-    if feature_chunk_size is None:
+    if valid_feature_chunk_size is None:
         per_sample = jnp.asarray(_variogram_per_sample(pred, target, pair_weights, order, fair))
     else:
         per_sample = _tiled_variogram_per_sample(
@@ -733,7 +730,7 @@ def variogram_score(  # noqa: DOC502, PLR0913  # helpers raise ValueError; keywo
             pair_weights,
             order=order,
             fair=fair,
-            feature_chunk_size=feature_chunk_size,
+            feature_chunk_size=valid_feature_chunk_size,
         )
     return reduce_values(per_sample, mask=mask, weights=weights, reduction=reduction)
 
