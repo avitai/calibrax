@@ -177,13 +177,15 @@ def _extract_inception_probabilities(
 
 
 class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
-    """Frechet Inception Distance using InceptionV3 features.
+    """Frechet Inception Distance using TensorFlow 2015-12-05 InceptionV3 features.
 
     Accumulates real and generated feature batches, then computes the
     Fréchet distance between the Gaussians fitted to them through
     ``generative.frechet_feature_distance``. Accepts either 2D pre-extracted
     feature matrices ``(N, D)`` or 4D channels-last RGB images ``(N, H, W, 3)``
-    extracted through :class:`InceptionV3Features`.
+    extracted through :class:`InceptionV3Features` (matching ``pytorch-fid``
+    ``fid_inception_v3`` and bilinear resizing with ``antialias=False``,
+    Parmar et al., CVPR 2022).
 
     FID = |mu_r - mu_g|^2 + Tr(Sigma_r + Sigma_g - 2(Sigma_r Sigma_g)^0.5)
 
@@ -211,7 +213,10 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
             feature_extractor: Optional feature extractor for raw 4D image inputs.
                 When ``None`` and raw images are passed, a pretrained
                 :class:`InceptionV3Features` backbone is loaded on first image use.
-            resize: Resize raw images to ``(299, 299)`` before InceptionV3.
+            resize: Resize raw images to ``(299, 299)`` using bilinear interpolation
+                with ``antialias=False`` (matching ``pytorch-fid``
+                ``F.interpolate(..., mode="bilinear", align_corners=False)``;
+                see Parmar et al., CVPR 2022).
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
             weights_path: Optional local InceptionV3 checkpoint path for offline use.
         """
@@ -318,7 +323,10 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
         Args:
             feature_extractor: Optional InceptionV3 classifier or callable
                 returning class probabilities from raw 4D RGB images.
-            resize: Resize raw images to ``(299, 299)`` before InceptionV3.
+            resize: Resize raw images to ``(299, 299)`` using bilinear interpolation
+                with ``antialias=False`` (matching ``pytorch-fid``
+                ``F.interpolate(..., mode="bilinear", align_corners=False)``;
+                see Parmar et al., CVPR 2022).
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
             weights_path: Optional local InceptionV3 checkpoint path for offline use.
         """

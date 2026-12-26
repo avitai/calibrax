@@ -1,15 +1,17 @@
 """Pretrained Flax NNX vision feature extractors for LPIPS, FID, and Inception Score.
 
 Architectures and layer taps match ``lpips`` 0.1.4
-(``lpips/pretrained_networks.py:56-132``) and ``torchvision`` ``IMAGENET1K_V1``
-reference definitions:
+(``lpips/pretrained_networks.py:56-132``), ``torchvision`` ``IMAGENET1K_V1``
+(LPIPS backbones), and the TensorFlow 2015-12-05 ``fid_inception_v3`` graph
+(Heusel et al. 2017; Salimans et al. 2016; ``mseitzer/pytorch-fid``
+``src/pytorch_fid/inception.py:195-341``; ``matthias-wright/jax-fid``):
 
 - :class:`AlexNetFeatures`: ``relu1``..``relu5``, channels ``(64, 192, 384, 256, 256)``.
 - :class:`VGG16Features`: ``relu1_2``..``relu5_3``, channels ``(64, 128, 256, 512, 512)``.
 - :class:`SqueezeNetFeatures`: ``slice1``..``slice7``, channels
   ``(64, 128, 256, 384, 384, 512, 512)``, with exact ``ceil_mode=True`` max pooling.
-- :class:`InceptionV3Features`: 2048-D ``pool3`` features for FID and 1000-class
-  logits/probabilities for Inception Score.
+- :class:`InceptionV3Features`: 2048-D ``pool3`` features for FID and 1008-class
+  logits/probabilities for Inception Score (TF 2015-12-05 ``fid_inception_v3``).
 """
 
 from __future__ import annotations
@@ -70,7 +72,9 @@ def _resolve_rngs(rngs: nnx.Rngs | None, *, pretrained: bool) -> nnx.Rngs:
         return rngs
     if not pretrained:
         raise ValueError("rngs is required when pretrained=False.")
-    return nnx.Rngs(0)
+    return nnx.Rngs(
+        0
+    )  # substrax-allow: seed-literal: placeholder overwritten by pretrained weights
 
 
 def _as_batched_rgb(images: ArrayLike, dtype: jnp.dtype) -> tuple[jax.Array, bool]:
@@ -116,29 +120,43 @@ def _max_pool_ceil_2d(
     )
 
 
-def _avg_pool_2d_count_include_pad(
+def _avg_pool_2d_count_exclude_pad(
     x: jax.Array,
     *,
     window_shape: tuple[int, int] = (3, 3),
     strides: tuple[int, int] = (1, 1),
     padding: tuple[tuple[int, int], tuple[int, int]] = ((1, 1), (1, 1)),
 ) -> jax.Array:
-    """Strict-promotion-safe 2D average pooling with ``count_include_pad=True``.
+    """Strict-promotion-safe 2D average pooling with ``count_include_pad=False``.
 
-    Flax 0.12.12 ``avg_pool`` divides by ``np.prod(window_shape)`` (``int64``),
-    which fails under ``jax.numpy_dtype_promotion("strict")``.
+    Matches TensorFlow ``AVG`` pooling and ``pytorch-fid``
+    ``F.avg_pool2d(..., count_include_pad=False)`` in ``FIDInceptionA``,
+    ``FIDInceptionC``, and ``FIDInceptionE_1``. Flax 0.12.12 ``nnx.avg_pool``
+    promotes against ``float64`` constants under ``jax.enable_x64(True)`` +
+    ``jax.numpy_dtype_promotion("strict")``.
     """
     kh, kw = window_shape
     sh, sw = strides
+    pad_spec = ((0, 0), padding[0], padding[1], (0, 0))
+    # Python float 0.0 triggers JAX's reduce_window_sum_p (VJP-differentiable and strict-dtype safe).
     summed = jax.lax.reduce_window(
         x,
         0.0,
         jax.lax.add,
         window_dimensions=(1, kh, kw, 1),
         window_strides=(1, sh, sw, 1),
-        padding=((0, 0), padding[0], padding[1], (0, 0)),
+        padding=pad_spec,
     )
-    return summed / jnp.asarray(float(kh * kw), dtype=x.dtype)
+    ones = jnp.ones((1, x.shape[1], x.shape[2], 1), dtype=x.dtype)
+    counts = jax.lax.reduce_window(
+        ones,
+        0.0,
+        jax.lax.add,
+        window_dimensions=(1, kh, kw, 1),
+        window_strides=(1, sh, sw, 1),
+        padding=pad_spec,
+    )
+    return summed / counts
 
 
 def _set_conv_weights(
@@ -578,7 +596,7 @@ class _InceptionA(nnx.Module):
         b1 = self.branch1x1(x)
         b5 = self.branch5x5_2(self.branch5x5_1(x))
         b3 = self.branch3x3dbl_3(self.branch3x3dbl_2(self.branch3x3dbl_1(x)))
-        bp = self.branch_pool(_avg_pool_2d_count_include_pad(x))
+        bp = self.branch_pool(_avg_pool_2d_count_exclude_pad(x))
         return jnp.concatenate((b1, b5, b3, bp), axis=-1)
 
 
@@ -671,7 +689,7 @@ class _InceptionC(nnx.Module):
         bd = self.branch7x7dbl_5(
             self.branch7x7dbl_4(self.branch7x7dbl_3(self.branch7x7dbl_2(self.branch7x7dbl_1(x))))
         )
-        bp = self.branch_pool(_avg_pool_2d_count_include_pad(x))
+        bp = self.branch_pool(_avg_pool_2d_count_exclude_pad(x))
         return jnp.concatenate((b1, b7, bd, bp), axis=-1)
 
 
@@ -719,9 +737,17 @@ class _InceptionD(nnx.Module):
 
 
 class _InceptionE(nnx.Module):
-    """Torchvision ``InceptionE`` block."""
+    """FID ``InceptionE`` block (``FIDInceptionE_1`` avg pool or ``FIDInceptionE_2`` max pool)."""
 
-    def __init__(self, in_channels: int, *, spec: _LayerSpec, rngs: nnx.Rngs) -> None:
+    def __init__(
+        self,
+        in_channels: int,
+        *,
+        pool_mode: Literal["avg", "max"] = "avg",
+        spec: _LayerSpec,
+        rngs: nnx.Rngs,
+    ) -> None:
+        self._pool_mode = pool_mode
         self.branch1x1 = _BasicConv2d(in_channels, 320, kernel_size=(1, 1), spec=spec, rngs=rngs)
         self.branch3x3_1 = _BasicConv2d(in_channels, 384, kernel_size=(1, 1), spec=spec, rngs=rngs)
         self.branch3x3_2a = _BasicConv2d(
@@ -768,15 +794,26 @@ class _InceptionE(nnx.Module):
         b3 = jnp.concatenate((self.branch3x3_2a(b3_in), self.branch3x3_2b(b3_in)), axis=-1)
         bd_in = self.branch3x3dbl_2(self.branch3x3dbl_1(x))
         bd = jnp.concatenate((self.branch3x3dbl_3a(bd_in), self.branch3x3dbl_3b(bd_in)), axis=-1)
-        bp = self.branch_pool(_avg_pool_2d_count_include_pad(x))
+        if self._pool_mode == "max":
+            pooled = nnx.max_pool(x, window_shape=(3, 3), strides=(1, 1), padding="SAME")
+        else:
+            pooled = _avg_pool_2d_count_exclude_pad(x)
+        bp = self.branch_pool(pooled)
         return jnp.concatenate((b1, b3, bd, bp), axis=-1)
 
 
 class InceptionV3Features(nnx.Module):
-    """Pretrained InceptionV3 backbone (``torchvision`` ``IMAGENET1K_V1``) for FID and IS.
+    """Pretrained TF 2015-12-05 ``fid_inception_v3`` backbone for FID and IS.
+
+    Matches ``mseitzer/pytorch-fid`` (``src/pytorch_fid/inception.py:195-341``)
+    and ``matthias-wright/jax-fid``: ``count_include_pad=False`` average pooling
+    in ``Mixed_5b..5d``, ``Mixed_6b..6e``, and ``Mixed_7b``; ``3x3`` max pooling
+    in ``Mixed_7c``; bilinear resizing with ``antialias=False`` matching
+    ``F.interpolate(..., mode="bilinear", align_corners=False)``; and the
+    1008-class TensorFlow classifier head.
 
     Provides 2048-D ``pool3`` features via :meth:`extract_features` and
-    1000-class logits/probabilities via :meth:`predict_logits` and
+    1008-class logits/probabilities via :meth:`predict_logits` and
     :meth:`predict_probabilities`.
     """
 
@@ -813,11 +850,11 @@ class InceptionV3Features(nnx.Module):
         self.mixed_6d = _InceptionC(768, 160, spec=spec, rngs=init_rngs)
         self.mixed_6e = _InceptionC(768, 192, spec=spec, rngs=init_rngs)
         self.mixed_7a = _InceptionD(768, spec=spec, rngs=init_rngs)
-        self.mixed_7b = _InceptionE(1280, spec=spec, rngs=init_rngs)
-        self.mixed_7c = _InceptionE(2048, spec=spec, rngs=init_rngs)
+        self.mixed_7b = _InceptionE(1280, pool_mode="avg", spec=spec, rngs=init_rngs)
+        self.mixed_7c = _InceptionE(2048, pool_mode="max", spec=spec, rngs=init_rngs)
         self.fc = nnx.Linear(
             2048,
-            1000,
+            1008,
             dtype=spec.dtype,
             param_dtype=spec.param_dtype,
             precision=spec.precision,
@@ -860,11 +897,13 @@ class InceptionV3Features(nnx.Module):
         """Validate, optionally resize to 299x299, and map ``[0, 1]`` to ``[-1, 1]``."""
         x, was_unbatched = _as_batched_rgb(images, self._dtype)
         if resize and (x.shape[1], x.shape[2]) != _INCEPTION_DEFAULT_SIZE:
+            # Match pytorch-fid F.interpolate(..., size=(299, 299), mode="bilinear",
+            # align_corners=False) with antialias=False (Parmar et al., CVPR 2022).
             x = jax.image.resize(
                 x,
                 (x.shape[0], _INCEPTION_DEFAULT_SIZE[0], _INCEPTION_DEFAULT_SIZE[1], _RGB_CHANNELS),
                 method="bilinear",
-                antialias=True,
+                antialias=False,
             )
         if normalize:
             two = jnp.asarray(2.0, dtype=x.dtype)
@@ -902,7 +941,7 @@ class InceptionV3Features(nnx.Module):
         resize: bool = True,
         normalize: bool = True,
     ) -> jax.Array:
-        """Compute 1000-class ImageNet logits."""
+        """Compute 1008-class TensorFlow InceptionV3 logits."""
         pool3 = self.extract_features(images, resize=resize, normalize=normalize)
         return self.fc(pool3)
 
@@ -913,7 +952,7 @@ class InceptionV3Features(nnx.Module):
         resize: bool = True,
         normalize: bool = True,
     ) -> jax.Array:
-        """Compute 1000-class ImageNet softmax probabilities for Inception Score."""
+        """Compute 1008-class TensorFlow InceptionV3 softmax probabilities for Inception Score."""
         logits = self.predict_logits(images, resize=resize, normalize=normalize)
         return jax.nn.softmax(logits, axis=-1)
 

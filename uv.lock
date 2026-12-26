@@ -449,6 +449,7 @@ all = [
     { name = "nvidia-nccl-cu12" },
     { name = "nvidia-nvjitlink-cu12" },
     { name = "nvidia-nvtx-cu12" },
+    { name = "pooch" },
     { name = "pre-commit" },
     { name = "pydeps" },
     { name = "pydoclint" },
@@ -494,6 +495,7 @@ all-cpu = [
     { name = "mkdocstrings" },
     { name = "mkdocstrings-python" },
     { name = "mlflow" },
+    { name = "pooch" },
     { name = "pre-commit" },
     { name = "pydeps" },
     { name = "pydoclint" },
@@ -540,6 +542,7 @@ all-macos = [
     { name = "mkdocstrings" },
     { name = "mkdocstrings-python" },
     { name = "mlflow" },
+    { name = "pooch" },
     { name = "pre-commit" },
     { name = "pydeps" },
     { name = "pydoclint" },
@@ -672,6 +675,9 @@ docs = [
     { name = "pygments" },
     { name = "pymdown-extensions" },
 ]
+image = [
+    { name = "pooch" },
+]
 metal = [
     { name = "jax-metal" },
 ]
@@ -691,6 +697,7 @@ test = [
     { name = "hypothesis" },
     { name = "matplotlib" },
     { name = "mlflow" },
+    { name = "pooch" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-benchmark" },
@@ -705,6 +712,9 @@ test = [
     { name = "sybil" },
     { name = "wandb" },
 ]
+vision = [
+    { name = "pooch" },
+]
 wandb = [
     { name = "wandb" },
 ]
@@ -714,10 +724,11 @@ requires-dist = [
     { name = "bandit", extras = ["toml"], marker = "extra == 'dev'", specifier = ">=1.8.6" },
     { name = "beartype", marker = "extra == 'test'", specifier = ">=0.14.1" },
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.0.3" },
-    { name = "calibrax", extras = ["changepoint", "codecarbon", "cuda12", "dev", "docs", "image", "mlflow", "performance", "publication", "test", "text", "wandb"], marker = "extra == 'all'" },
-    { name = "calibrax", extras = ["changepoint", "codecarbon", "dev", "docs", "image", "metal", "mlflow", "performance", "publication", "test", "text", "wandb"], marker = "extra == 'all-macos'" },
-    { name = "calibrax", extras = ["changepoint", "codecarbon", "dev", "docs", "image", "mlflow", "performance", "publication", "test", "text", "wandb"], marker = "extra == 'all-cpu'" },
+    { name = "calibrax", extras = ["changepoint", "codecarbon", "cuda12", "dev", "docs", "image", "mlflow", "performance", "publication", "test", "text", "vision", "wandb"], marker = "extra == 'all'" },
+    { name = "calibrax", extras = ["changepoint", "codecarbon", "dev", "docs", "image", "metal", "mlflow", "performance", "publication", "test", "text", "vision", "wandb"], marker = "extra == 'all-macos'" },
+    { name = "calibrax", extras = ["changepoint", "codecarbon", "dev", "docs", "image", "mlflow", "performance", "publication", "test", "text", "vision", "wandb"], marker = "extra == 'all-cpu'" },
     { name = "calibrax", extras = ["cuda12", "dev"], marker = "extra == 'cuda-dev'" },
+    { name = "calibrax", extras = ["vision"], marker = "extra == 'image'" },
     { name = "click", specifier = ">=8.0" },
     { name = "codecarbon", marker = "extra == 'codecarbon'", specifier = ">=2.0" },
     { name = "codecarbon", marker = "extra == 'test'", specifier = ">=2.0" },
@@ -759,6 +770,8 @@ requires-dist = [
     { name = "nvidia-nccl-cu12", marker = "extra == 'cuda12'", specifier = ">=2.20" },
     { name = "nvidia-nvjitlink-cu12", marker = "extra == 'cuda12'", specifier = ">=12.6" },
     { name = "nvidia-nvtx-cu12", marker = "extra == 'cuda12'", specifier = ">=12.6" },
+    { name = "pooch", marker = "extra == 'test'", specifier = ">=1.8" },
+    { name = "pooch", marker = "extra == 'vision'", specifier = ">=1.8" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.2" },
     { name = "psutil", specifier = ">=5.9.5" },
     { name = "pydantic", specifier = ">=2.10" },
@@ -803,7 +816,7 @@ requires-dist = [
     { name = "wandb", marker = "extra == 'test'", specifier = ">=0.18" },
     { name = "wandb", marker = "extra == 'wandb'", specifier = ">=0.18" },
 ]
-provides-extras = ["all", "all-cpu", "all-macos", "changepoint", "codecarbon", "cuda-dev", "cuda12", "dev", "docs", "image", "metal", "mlflow", "performance", "publication", "test", "text", "wandb"]
+provides-extras = ["all", "all-cpu", "all-macos", "changepoint", "codecarbon", "cuda-dev", "cuda12", "dev", "docs", "image", "metal", "mlflow", "performance", "publication", "test", "text", "vision", "wandb"]
 
 [[package]]
 name = "cbor2"
@@ -4267,6 +4280,20 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/f9/e2/3e91f31a7d2b083fe6ef3fa267035b518369d9511ffab804f839851d2779/pluggy-1.6.0.tar.gz", hash = "sha256:7dcc130b76258d33b90f61b658791dede3486c3e6bfb003ee5c9bfb396dd22f3", size = 69412, upload-time = "2025-05-15T12:30:07.975Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/54/20/4d324d65cc6d9205fabedc306948156824eb9f0ee1633355a8f7ec5c66bf/pluggy-1.6.0-py3-none-any.whl", hash = "sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746", size = 20538, upload-time = "2025-05-15T12:30:06.134Z" },
+]
+
+[[package]]
+name = "pooch"
+version = "1.9.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "packaging" },
+    { name = "platformdirs" },
+    { name = "requests" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/83/43/85ef45e8b36c6a48546af7b266592dc32d7f67837a6514d111bced6d7d75/pooch-1.9.0.tar.gz", hash = "sha256:de46729579b9857ffd3e741987a2f6d5e0e03219892c167c6578c0091fb511ed", size = 61788, upload-time = "2026-01-30T19:15:09.649Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2a/2d/d4bf65e47cea8ff2c794a600c4fd1273a7902f268757c531e0ee9f18aa58/pooch-1.9.0-py3-none-any.whl", hash = "sha256:f265597baa9f760d25ceb29d0beb8186c243d6607b0f60b83ecf14078dbc703b", size = 67175, upload-time = "2026-01-30T19:15:08.36Z" },
 ]
 
 [[package]]

@@ -12,9 +12,12 @@ and uses semantic versioning while the public API stabilizes.
 - `calibrax.metrics.plugins.vision_backbones`: added pretrained Flax NNX vision feature
   extractors `AlexNetFeatures` (`relu1`..`relu5`), `VGG16Features` (`relu1_2`..`relu5_3`),
   `SqueezeNetFeatures` (`slice1`..`slice7`, with exact `ceil_mode=True` max pooling),
-  `InceptionV3Features` (2048-D `pool3` features and 1000-class logits/probabilities),
-  and `load_lpips_backbone`, backed by HTTPS-only SHA-256-verified cached weight loading
-  and zero-pickle `.safetensors` and PyTorch ZIP parsers (#145).
+  `InceptionV3Features` (TensorFlow 2015-12-05 `fid_inception_v3` with 2048-D `pool3`
+  features, 1008-class logits/probabilities, `count_include_pad=False` average pooling in
+  `Mixed_5b..7b`, max pooling in `Mixed_7c`, and `antialias=False` bilinear resizing matching
+  `pytorch-fid` per Parmar et al., CVPR 2022), and `load_lpips_backbone`, backed by `pooch`
+  SHA-256-verified cached weight loading (`calibrax[vision]` extra) and zero-pickle
+  `.safetensors` and PyTorch ZIP parsers (#145).
 
 ### Changed
 
