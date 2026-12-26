@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from substrax.math import safe_norm
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics.plugins.image import (
+    load_lpips_backbone,
     LPIPS_BACKBONE_CHANNELS,
     LPIPSBackbone,
     LPIPSMetric,
@@ -22,6 +24,7 @@ from calibrax.metrics.plugins.image import (
 
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "lpips_v01_reference.npz"
+_VISION_FIXTURE_PATH = Path(__file__).parent / "fixtures" / "vision_backbones_reference.npz"
 
 
 def _lpips_eq1_jax_float64(
@@ -347,3 +350,97 @@ def test_lpips_transforms_jit_vmap_grad_jvp_and_nnx_jit() -> None:
         for leaf in jax.tree.leaves(param_grads):
             assert bool(jnp.all(jnp.isfinite(leaf)))
             assert bool(jnp.all(leaf >= 0.0))
+
+
+@pytest.mark.parametrize("backbone", ["alex", "vgg", "squeeze"])
+def test_lpips_end_to_end_matches_torchvision_lpips_float64(backbone: LPIPSBackbone) -> None:
+    """End-to-end LPIPSMetric image evaluation matches float64 lpips 0.1.4 and gives 0 on equal."""
+    fixture = np.load(_VISION_FIXTURE_PATH, allow_pickle=False)
+    img_a = jnp.asarray(fixture["lpips_img_a"], dtype=jnp.float32)
+    img_b = jnp.asarray(fixture["lpips_img_b"], dtype=jnp.float32)
+    expected = fixture[f"lpips_{backbone}_expected"]
+    assert expected.dtype == np.float64
+
+    metric = LPIPSMetric(backbone=backbone, load_backbone=True)
+    with jax.enable_x64(True):
+        metric64 = LPIPSMetric(
+            backbone=backbone,
+            feature_extractor=load_lpips_backbone(backbone, pretrained=True, dtype=jnp.float64),
+        )
+        a64 = jnp.asarray(fixture["lpips_img_a"], dtype=jnp.float64)
+        b64 = jnp.asarray(fixture["lpips_img_b"], dtype=jnp.float64)
+        cond = float(
+            mixed_condition_number(
+                lambda x, y: metric64.compute_from_images(x, y, normalize=False),
+                a64,
+                b64,
+            )
+        )
+
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        got = metric.compute_from_images(img_a, img_b, normalize=False)
+        assert got.shape == expected.shape
+        assert got.dtype == jnp.float32
+        assert_forward_error(
+            got,
+            expected,
+            condition=cond,
+            what=f"LPIPS end-to-end {backbone} vs float64 lpips 0.1.4",
+        )
+
+        identical = metric.compute_from_images(img_a, img_a, normalize=False)
+        assert float(jnp.max(jnp.abs(identical))) == 0.0
+
+        # [0, 1] inputs with normalize=True match [-1, 1] inputs.
+        img_a_01 = (img_a + jnp.float32(1.0)) * jnp.float32(0.5)
+        img_b_01 = (img_b + jnp.float32(1.0)) * jnp.float32(0.5)
+        got_norm = metric.compute_from_images(img_a_01, img_b_01, normalize=True)
+        assert_forward_error(
+            got_norm,
+            expected,
+            condition=cond,
+            what=f"LPIPS end-to-end {backbone} normalize=True",
+        )
+
+
+def test_lpips_squeezenet_even_spatial_ceil_mode_matches_float64() -> None:
+    """SqueezeNet 1.1 ceil_mode=True max-pooling matches float64 lpips 0.1.4 on even feature maps."""
+    fixture = np.load(_VISION_FIXTURE_PATH, allow_pickle=False)
+    seed = int(fixture["squeeze_even_seed"])
+    img_a_np = (
+        np.random.default_rng(seed).uniform(-1.0, 1.0, size=(1, 66, 66, 3)).astype(np.float32)
+    )
+    img_b_np = (
+        np.random.default_rng(seed + 1).uniform(-1.0, 1.0, size=(1, 66, 66, 3)).astype(np.float32)
+    )
+    assert hashlib.sha256(img_a_np.tobytes() + img_b_np.tobytes()).hexdigest() == str(
+        fixture["squeeze_even_sha256"]
+    )
+    expected = fixture["lpips_squeeze_even_expected"]
+
+    metric = LPIPSMetric(backbone="squeeze", load_backbone=True)
+    with jax.enable_x64(True):
+        metric64 = LPIPSMetric(
+            backbone="squeeze",
+            feature_extractor=load_lpips_backbone("squeeze", pretrained=True, dtype=jnp.float64),
+        )
+        cond = float(
+            mixed_condition_number(
+                lambda x, y: metric64.compute_from_images(x, y, normalize=False),
+                jnp.asarray(img_a_np, dtype=jnp.float64),
+                jnp.asarray(img_b_np, dtype=jnp.float64),
+            )
+        )
+
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        got = metric.compute_from_images(
+            jnp.asarray(img_a_np, dtype=jnp.float32),
+            jnp.asarray(img_b_np, dtype=jnp.float32),
+            normalize=False,
+        )
+    assert_forward_error(
+        got,
+        expected,
+        condition=cond,
+        what="LPIPS squeeze even spatial ceil_mode=True vs float64 lpips 0.1.4",
+    )
