@@ -19,8 +19,11 @@ from substrax.testing.accuracy import assert_forward_error, mixed_condition_numb
 from calibrax.metrics.plugins import _vision_weights
 from calibrax.metrics.plugins._vision_weights import (
     ALL_VISION_WEIGHTS,
+    INCEPTION_V3_WEIGHTS,
+    load_pytorch_legacy_tensors,
     load_pytorch_zip_tensors,
     load_safetensors_numpy,
+    load_vision_weight_tensors,
     resolve_vision_weights,
     VisionWeightSpec,
 )
@@ -537,6 +540,135 @@ def test_vision_weight_loaders_enforce_sha256_https_and_zero_pickle(tmp_path: Pa
     }
     assert set(ALL_VISION_WEIGHTS) == defined_specs
     assert len(ALL_VISION_WEIGHTS) == len(defined_specs)
+
+
+def _encode_binunicode(text: str) -> bytes:
+    encoded = text.encode("utf-8")
+    return b"X" + struct.pack("<I", len(encoded)) + encoded
+
+
+def _build_synthetic_legacy_checkpoint(
+    *,
+    magic: int = 119547037146038801333356,
+    protocol_version: int = 1001,
+    state_dict_stream: bytes | None = None,
+) -> bytes:
+    """Build a minimal PyTorch legacy non-ZIP checkpoint with a transposed f32 and scalar i64."""
+    magic_bytes = magic.to_bytes((magic.bit_length() + 8) // 8, "little", signed=True)
+    stream0 = b"\x80\x02\x8a" + bytes([len(magic_bytes)]) + magic_bytes + b"."
+    stream1 = b"\x80\x02M" + struct.pack("<H", protocol_version) + b"."
+    stream2 = (
+        b"\x80\x02}("
+        + _encode_binunicode("protocol_version")
+        + b"M"
+        + struct.pack("<H", protocol_version)
+        + _encode_binunicode("little_endian")
+        + b"\x88u."
+    )
+    if state_dict_stream is None:
+        # Two tensors:
+        # - "w": shape (2, 3), stride (1, 2) (non-contiguous transposed layout), FloatStorage(6)
+        # - "n": shape (), stride (), LongStorage(1)
+        state_dict_stream = (
+            b"\x80\x02}("
+            + _encode_binunicode("w")
+            + b"ctorch._utils\n_rebuild_tensor_v2\n(("
+            + _encode_binunicode("storage")
+            + b"ctorch\nFloatStorage\n"
+            + _encode_binunicode("s0")
+            + _encode_binunicode("cpu")
+            + b"K\x06NtQ"
+            + b"K\x00"
+            + b"K\x02K\x03\x86"
+            + b"K\x01K\x02\x86"
+            + b"\x89NtR"
+            + _encode_binunicode("n")
+            + b"ctorch._utils\n_rebuild_tensor_v2\n(("
+            + _encode_binunicode("storage")
+            + b"ctorch\nLongStorage\n"
+            + _encode_binunicode("s1")
+            + _encode_binunicode("cpu")
+            + b"K\x01NtQ"
+            + b"K\x00"
+            + b")"
+            + b")"
+            + b"\x89NtR"
+            + b"u."
+        )
+    stream4 = b"\x80\x02](" + _encode_binunicode("s0") + _encode_binunicode("s1") + b"e."
+    raw_f32 = np.array([1.0, 4.0, 2.0, 5.0, 3.0, 6.0], dtype=np.float32).tobytes()
+    raw_i64 = np.array([42], dtype=np.int64).tobytes()
+    tail = struct.pack("<q", 6) + raw_f32 + struct.pack("<q", 1) + raw_i64
+    return stream0 + stream1 + stream2 + state_dict_stream + stream4 + tail
+
+
+def test_pytorch_legacy_reader_handles_strided_tensors_and_rejects_disallowed_globals(
+    tmp_path: Path,
+) -> None:
+    """Legacy PyTorch reader reconstructs strided/scalar tensors and blocks disallowed globals."""
+    valid_path = tmp_path / "valid_legacy.pth"
+    valid_path.write_bytes(_build_synthetic_legacy_checkpoint())
+    loaded = load_pytorch_legacy_tensors(valid_path)
+    expected_w = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+    assert set(loaded.keys()) == {"w", "n"}
+    assert loaded["w"].flags.c_contiguous
+    assert np.array_equal(loaded["w"], expected_w)
+    assert loaded["n"].shape == ()
+    assert loaded["n"].dtype == np.int64
+    assert int(loaded["n"]) == 42
+
+    # Disallowed pickle global in state_dict stream rejected without executing code.
+    malicious_stream = b"\x80\x02cos\nsystem\nX\x08\x00\x00\x00echo pwn\x85R."
+    malicious_path = tmp_path / "malicious_legacy.pth"
+    malicious_path.write_bytes(
+        _build_synthetic_legacy_checkpoint(state_dict_stream=malicious_stream)
+    )
+    with pytest.raises(ValueError, match="Disallowed pickle global"):
+        load_pytorch_legacy_tensors(malicious_path)
+
+    # Disallowed pickle global in header stream rejected without executing code.
+    header_malicious = tmp_path / "malicious_header.pth"
+    header_malicious.write_bytes(malicious_stream)
+    with pytest.raises(ValueError, match="Disallowed pickle global"):
+        load_pytorch_legacy_tensors(header_malicious)
+
+    # Corrupt magic number and unsupported protocol version rejected.
+    bad_magic = tmp_path / "bad_magic.pth"
+    bad_magic.write_bytes(_build_synthetic_legacy_checkpoint(magic=12345))
+    with pytest.raises(ValueError, match="magic"):
+        load_pytorch_legacy_tensors(bad_magic)
+
+    bad_proto = tmp_path / "bad_proto.pth"
+    bad_proto.write_bytes(_build_synthetic_legacy_checkpoint(protocol_version=999))
+    with pytest.raises(ValueError, match="protocol version"):
+        load_pytorch_legacy_tensors(bad_proto)
+
+
+def test_inception_v3_upstream_legacy_weights_match_all_566_reference_tensors_bit_exact() -> None:
+    """Upstream pytorch-fid legacy checkpoint reproduces all 566 reference tensors bit-exact."""
+    assert INCEPTION_V3_WEIGHTS.url == (
+        "https://github.com/mseitzer/pytorch-fid/releases/download/"
+        "fid_weights/pt_inception-2015-12-05-6726825d.pth"
+    )
+    assert INCEPTION_V3_WEIGHTS.format == "pytorch_legacy"
+    assert (
+        INCEPTION_V3_WEIGHTS.sha256
+        == "6726825d0af5f729cebd5821db510b11b1cfad8faad88a03f1befd49fb9129b2"
+    )
+
+    tensors = load_vision_weight_tensors(INCEPTION_V3_WEIGHTS)
+    fixture = np.load(_VISION_FIXTURE_PATH, allow_pickle=False)
+    expected_names = [str(name) for name in fixture["inception_tensor_names"]]
+    expected_digests = [str(digest) for digest in fixture["inception_tensor_digests"]]
+    assert len(expected_names) == 566
+    assert sorted(tensors.keys()) == expected_names
+    for name, expected_digest in zip(expected_names, expected_digests, strict=True):
+        arr = tensors[name]
+        assert arr.flags.c_contiguous
+        actual_digest = hashlib.sha256(
+            f"{arr.dtype.str}:{arr.shape}:".encode() + arr.tobytes()
+        ).hexdigest()
+        assert actual_digest == expected_digest, f"Bit mismatch for tensor {name!r}"
 
 
 def test_importing_without_pooch_names_the_extra() -> None:
