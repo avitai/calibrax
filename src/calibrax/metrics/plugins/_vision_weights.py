@@ -2,8 +2,8 @@
 
 Downloads official MIT / BSD-3-Clause / Apache-2.0 ImageNet and FID InceptionV3
 weights on first use via ``pooch`` with SHA-256 verification and atomic cache
-placement, and parses both ``.safetensors`` and PyTorch ZIP checkpoints
-statically without importing ``pickle`` or ``pickletools``. This module is the
+placement, and parses ``.safetensors``, PyTorch ZIP, and PyTorch legacy
+non-ZIP checkpoints statically without importing ``pickle`` or ``pickletools``. This module is the
 ``pooch`` integration: it requires the ``vision`` extra, and importing it
 without ``pooch`` raises ``ImportError`` naming ``calibrax[vision]``.
 """
@@ -17,9 +17,9 @@ import struct
 import urllib.parse
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeGuard
 
 import numpy as np
 
@@ -34,7 +34,11 @@ except ImportError as error:
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap
 _SAFETENSORS_LEN_PREFIX_BYTES = 8
 _STORAGE_WRAPPER_LEN = 2
-_STORAGE_PID_LEN = 5
+_ZIP_STORAGE_PID_LEN = 5
+_LEGACY_STORAGE_PID_LEN = 6
+_PYTORCH_LEGACY_MAGIC_NUMBER = 0x1950A86A20F9469CFC6C  # torch.serialization.MAGIC_NUMBER
+_PYTORCH_LEGACY_PROTOCOL_VERSION = 1001  # torch.serialization.PROTOCOL_VERSION
+_LEGACY_NUMEL_PREFIX_BYTES = 8
 _HASH_CHUNK_BYTES = 1024 * 1024
 
 _SAFETENSORS_DTYPES: dict[str, type[np.generic]] = {
@@ -63,7 +67,8 @@ class VisionWeightSpec:
         url: HTTPS URL hosting the checkpoint artifact.
         filename: Local filename inside the cache directory.
         sha256: Lowercase hexadecimal SHA-256 digest of the checkpoint bytes.
-        format: Binary container format (``"safetensors"`` or ``"pytorch_zip"``).
+        format: Binary container format (``"safetensors"``, ``"pytorch_zip"``, or
+            ``"pytorch_legacy"``).
         license_id: SPDX license identifier of the upstream weight artifact.
     """
 
@@ -71,7 +76,7 @@ class VisionWeightSpec:
     url: str
     filename: str
     sha256: str
-    format: Literal["safetensors", "pytorch_zip"]
+    format: Literal["safetensors", "pytorch_zip", "pytorch_legacy"]
     license_id: str
 
 
@@ -115,12 +120,12 @@ SQUEEZENET1_1_WEIGHTS = VisionWeightSpec(
 INCEPTION_V3_WEIGHTS = VisionWeightSpec(
     name="fid_inception_v3",
     url=(
-        "https://huggingface.co/nikhilr01/sen-bridge-weights/resolve/"
-        "1761854f6d9e6aac2e918a3bff18f89a377db1ce/fid_inception.safetensors"
+        "https://github.com/mseitzer/pytorch-fid/releases/download/"
+        "fid_weights/pt_inception-2015-12-05-6726825d.pth"
     ),
-    filename="fid_inception_b7a528bf.safetensors",
-    sha256="b7a528bf4051f62c057bc14657865abf180a23eb1748d00ff0933d84698202ed",
-    format="safetensors",
+    filename="pt_inception-2015-12-05-6726825d.pth",
+    sha256="6726825d0af5f729cebd5821db510b11b1cfad8faad88a03f1befd49fb9129b2",
+    format="pytorch_legacy",
     license_id="Apache-2.0",
 )
 
@@ -264,22 +269,28 @@ def load_safetensors_numpy(path: Path) -> dict[str, np.ndarray]:
     return tensors
 
 
+@dataclass(frozen=True)
+class _TensorDescriptor:
+    """Deferred tensor metadata parsed statically from PyTorch state_dict bytecode."""
+
+    storage_key: str
+    dtype: np.dtype[np.generic]
+    numel: int
+    offset: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+
+
 @dataclass
 class _PyTorchVM:
-    """Minimal static stack machine for reading PyTorch ZIP state_dict bytecode."""
+    """Minimal static stack machine for reading PyTorch state_dict bytecode."""
 
     data: bytes
-    archive: zipfile.ZipFile
-    prefix: str
     pos: int = 0
-    stack: list[object] = None  # type: ignore[assignment]
-    memo: dict[int, object] = None  # type: ignore[assignment]
-    mark: object = None
-
-    def __post_init__(self) -> None:
-        self.stack = []
-        self.memo = {}
-        self.mark = object()
+    stack: list[object] = field(default_factory=list)
+    memo: dict[int, object] = field(default_factory=dict)
+    storages: dict[str, tuple[np.dtype[np.generic], int]] = field(default_factory=dict)
+    mark: object = field(default_factory=object)
 
     def read_exact(self, n: int) -> bytes:
         end = self.pos + n
@@ -308,9 +319,13 @@ class _PyTorchVM:
         return items
 
 
-def _rebuild_pytorch_tensor(vm: _PyTorchVM, args: tuple[object, ...]) -> np.ndarray:
-    """Materialize one tensor from a PyTorch ZIP storage entry without executing pickle."""
-    storage, offset, shape, _stride, _req_grad, _hooks = args
+def _is_plain_nonneg_int(value: object) -> TypeGuard[int]:
+    """Return True if ``value`` is a non-negative plain ``int`` (excluding ``bool``)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _parse_storage_pid(storage: object) -> tuple[str, np.dtype[np.generic], int]:
+    """Validate a PyTorch persistent storage descriptor for ZIP or legacy containers."""
     if (
         not isinstance(storage, tuple)
         or len(storage) != _STORAGE_WRAPPER_LEN
@@ -318,19 +333,84 @@ def _rebuild_pytorch_tensor(vm: _PyTorchVM, args: tuple[object, ...]) -> np.ndar
     ):
         raise ValueError(f"Unexpected tensor storage descriptor: {storage!r}")
     pid = storage[1]
-    if not isinstance(pid, tuple) or len(pid) != _STORAGE_PID_LEN or pid[0] != "storage":
+    if not isinstance(pid, tuple) or not pid or pid[0] != "storage":
         raise ValueError(f"Unexpected persistent storage id: {pid!r}")
-    _, storage_type, key, _device, numel = pid
+    if len(pid) == _ZIP_STORAGE_PID_LEN:
+        _, storage_type, key, _device, numel = pid
+    elif len(pid) == _LEGACY_STORAGE_PID_LEN:
+        _, storage_type, key, _device, numel, view_metadata = pid
+        if view_metadata is not None:
+            raise ValueError(f"Unsupported legacy storage view metadata: {view_metadata!r}")
+    else:
+        raise ValueError(f"Unexpected persistent storage id length {len(pid)}: {pid!r}")
     if not isinstance(storage_type, tuple) or storage_type[1] not in _TORCH_STORAGE_DTYPES:
         raise ValueError(f"Unsupported PyTorch storage type: {storage_type!r}")
-    if not isinstance(shape, tuple) or not isinstance(offset, int) or not isinstance(numel, int):
-        raise TypeError("Malformed tensor shape, offset, or numel in PyTorch checkpoint.")
-    np_dtype = np.dtype(_TORCH_STORAGE_DTYPES[storage_type[1]])
-    shape_tuple = tuple(int(dim) for dim in shape)
-    raw = vm.archive.read(f"{vm.prefix}data/{key}")
-    flat = np.frombuffer(raw, dtype=np_dtype, count=numel)
-    size = int(np.prod(shape_tuple, dtype=np.int64)) if shape_tuple else 1
-    return flat[offset : offset + size].reshape(shape_tuple).copy()
+    if not isinstance(key, str) or not _is_plain_nonneg_int(numel):
+        raise TypeError("Malformed storage key or numel in PyTorch checkpoint.")
+    return key, np.dtype(_TORCH_STORAGE_DTYPES[storage_type[1]]), int(numel)
+
+
+def _build_tensor_descriptor(vm: _PyTorchVM, args: tuple[object, ...]) -> _TensorDescriptor:
+    """Parse one ``_rebuild_tensor_v2`` call into a validated deferred descriptor."""
+    storage, offset, shape, stride, _req_grad, _hooks = args
+    key, np_dtype, numel = _parse_storage_pid(storage)
+    if (
+        not _is_plain_nonneg_int(offset)
+        or not isinstance(shape, tuple)
+        or not isinstance(stride, tuple)
+    ):
+        raise TypeError("Malformed tensor shape, stride, or offset in PyTorch checkpoint.")
+    if len(shape) != len(stride):
+        raise TypeError("Malformed tensor shape, stride, or offset in PyTorch checkpoint.")
+    shape_ints: list[int] = []
+    stride_ints: list[int] = []
+    for dim, step in zip(shape, stride, strict=True):
+        if not _is_plain_nonneg_int(dim) or not _is_plain_nonneg_int(step):
+            raise TypeError("Malformed tensor shape, stride, or offset in PyTorch checkpoint.")
+        shape_ints.append(dim)
+        stride_ints.append(step)
+    prev = vm.storages.get(key)
+    if prev is not None and prev != (np_dtype, numel):
+        raise ValueError(
+            f"Conflicting storage metadata for key {key!r}: {prev} vs {(np_dtype, numel)}"
+        )
+    vm.storages[key] = (np_dtype, numel)
+    return _TensorDescriptor(
+        storage_key=key,
+        dtype=np_dtype,
+        numel=numel,
+        offset=offset,
+        shape=tuple(shape_ints),
+        stride=tuple(stride_ints),
+    )
+
+
+def _materialize_tensor(raw: bytes | memoryview, desc: _TensorDescriptor) -> np.ndarray:
+    """Materialize a contiguous C-order NumPy array from raw storage bytes and strides."""
+    itemsize = desc.dtype.itemsize
+    required_bytes = desc.numel * itemsize
+    if len(raw) < required_bytes:
+        raise ValueError(
+            f"Truncated storage {desc.storage_key!r}: expected {required_bytes} bytes, got {len(raw)}."
+        )
+    if any(dim == 0 for dim in desc.shape):
+        return np.empty(desc.shape, dtype=desc.dtype)
+    max_idx = desc.offset + sum(
+        (dim - 1) * step for dim, step in zip(desc.shape, desc.stride, strict=True)
+    )
+    if max_idx >= desc.numel:
+        raise ValueError(
+            f"Tensor index {max_idx} out of bounds for storage {desc.storage_key!r} (numel={desc.numel})."
+        )
+    byte_strides = tuple(step * itemsize for step in desc.stride)
+    view: np.ndarray = np.ndarray(
+        shape=desc.shape,
+        dtype=desc.dtype,
+        buffer=raw,
+        offset=desc.offset * itemsize,
+        strides=byte_strides,
+    )
+    return view.copy(order="C")
 
 
 def _op_proto(vm: _PyTorchVM) -> bool:
@@ -359,6 +439,35 @@ def _op_empty_tuple(vm: _PyTorchVM) -> bool:
 
 def _op_empty_dict(vm: _PyTorchVM) -> bool:
     vm.stack.append({})
+    return True
+
+
+def _op_empty_list(vm: _PyTorchVM) -> bool:
+    vm.stack.append([])
+    return True
+
+
+def _op_append(vm: _PyTorchVM) -> bool:
+    val = vm.stack.pop()
+    target = vm.stack[-1]
+    if not isinstance(target, list):
+        raise TypeError("Malformed PyTorch checkpoint: APPEND target is not a list.")
+    target.append(val)
+    return True
+
+
+def _op_appends(vm: _PyTorchVM) -> bool:
+    items = vm.pop_to_mark()
+    target = vm.stack[-1]
+    if not isinstance(target, list):
+        raise TypeError("Malformed PyTorch checkpoint: APPENDS target is not a list.")
+    target.extend(items)
+    return True
+
+
+def _op_long1(vm: _PyTorchVM) -> bool:
+    length = vm.read_exact(1)[0]
+    vm.stack.append(int.from_bytes(vm.read_exact(length), "little", signed=True))
     return True
 
 
@@ -448,7 +557,7 @@ def _op_reduce(vm: _PyTorchVM) -> bool:
         vm.stack.append({})
         return True
     if fn == ("GLOBAL", "torch._utils _rebuild_tensor_v2") and isinstance(args, tuple):
-        vm.stack.append(_rebuild_pytorch_tensor(vm, args))
+        vm.stack.append(_build_tensor_descriptor(vm, args))
         return True
     raise ValueError(f"Disallowed pickle global in PyTorch checkpoint: {fn!r}")
 
@@ -493,7 +602,7 @@ def _op_build(vm: _PyTorchVM) -> bool:
     return True
 
 
-# Protocol 2/4 byte opcodes used by PyTorch ZIP state_dict archives.
+# Protocol 2/4 byte opcodes used by PyTorch ZIP and legacy state_dict archives.
 _OPCODE_DISPATCH: dict[int, Callable[[_PyTorchVM], bool]] = {
     0x28: _op_mark,
     0x29: _op_empty_tuple,
@@ -505,8 +614,11 @@ _OPCODE_DISPATCH: dict[int, Callable[[_PyTorchVM], bool]] = {
     0x51: _op_binpersid,
     0x52: _op_reduce,
     0x58: _op_binunicode,
+    0x5D: _op_empty_list,
+    0x61: _op_append,
     0x62: _op_build,
     0x63: _op_global,
+    0x65: _op_appends,
     0x68: _op_binget,
     0x6A: _op_long_binget,
     0x71: _op_binput,
@@ -521,9 +633,42 @@ _OPCODE_DISPATCH: dict[int, Callable[[_PyTorchVM], bool]] = {
     0x87: _op_tuple3,
     0x88: _op_newtrue,
     0x89: _op_newfalse,
+    0x8A: _op_long1,
     0x8C: _op_short_binunicode,
     0x95: _op_frame,
 }
+
+
+def _run_pytorch_stream(
+    data: bytes,
+    pos: int = 0,
+) -> tuple[object, dict[str, tuple[np.dtype[np.generic], int]], int]:
+    """Execute one PyTorch pickle bytecode stream statically without importing ``pickle``."""
+    vm = _PyTorchVM(data=data, pos=pos)
+    stopped = False
+    while vm.pos < len(vm.data):
+        opcode = vm.data[vm.pos]
+        vm.pos += 1
+        handler = _OPCODE_DISPATCH.get(opcode)
+        if handler is None:
+            raise ValueError(f"Unsupported opcode 0x{opcode:02x} in PyTorch checkpoint.")
+        if not handler(vm):
+            stopped = True
+            break
+    if not stopped or not vm.stack:
+        raise ValueError("Truncated or empty PyTorch checkpoint bytecode stream.")
+    return vm.stack[-1], vm.storages, vm.pos
+
+
+def _validate_descriptor_state_dict(raw_obj: object, path: Path) -> dict[str, _TensorDescriptor]:
+    """Verify a parsed state dict maps string keys solely to ``_TensorDescriptor`` values."""
+    if not isinstance(raw_obj, dict):
+        raise TypeError(f"PyTorch checkpoint did not yield a state dict: {path}")
+    if not all(
+        isinstance(key, str) and isinstance(val, _TensorDescriptor) for key, val in raw_obj.items()
+    ):
+        raise ValueError(f"PyTorch checkpoint contains non-tensor entries: {path}")
+    return raw_obj
 
 
 def load_pytorch_zip_tensors(path: Path) -> dict[str, np.ndarray]:
@@ -537,7 +682,7 @@ def load_pytorch_zip_tensors(path: Path) -> dict[str, np.ndarray]:
         path: Path to a PyTorch ZIP ``.pth`` checkpoint.
 
     Returns:
-        Dictionary mapping parameter names to NumPy arrays.
+        Dictionary mapping parameter names to contiguous NumPy arrays.
 
     Raises:
         ValueError: If the archive is malformed or references any disallowed global.
@@ -547,21 +692,102 @@ def load_pytorch_zip_tensors(path: Path) -> dict[str, np.ndarray]:
         if pkl_name is None:
             raise ValueError(f"PyTorch ZIP checkpoint missing data.pkl: {path}")
         prefix = pkl_name[: -len("data.pkl")]
-        vm = _PyTorchVM(data=archive.read(pkl_name), archive=archive, prefix=prefix)
-        while vm.pos < len(vm.data):
-            opcode = vm.data[vm.pos]
-            vm.pos += 1
-            handler = _OPCODE_DISPATCH.get(opcode)
-            if handler is None:
-                raise ValueError(f"Unsupported opcode 0x{opcode:02x} in PyTorch checkpoint.")
-            if not handler(vm):
-                break
-        if not vm.stack or not isinstance(vm.stack[-1], dict):
-            raise ValueError(f"PyTorch checkpoint did not yield a state dict: {path}")
-        result = vm.stack[-1]
-        if not all(isinstance(k, str) and isinstance(v, np.ndarray) for k, v in result.items()):
-            raise ValueError(f"PyTorch checkpoint contains non-tensor entries: {path}")
+        raw_obj, _storages, _end = _run_pytorch_stream(archive.read(pkl_name))
+        descriptors = _validate_descriptor_state_dict(raw_obj, path)
+        storage_bytes: dict[str, bytes] = {}
+        result: dict[str, np.ndarray] = {}
+        for name, desc in descriptors.items():
+            if desc.storage_key not in storage_bytes:
+                storage_bytes[desc.storage_key] = archive.read(f"{prefix}data/{desc.storage_key}")
+            result[name] = _materialize_tensor(storage_bytes[desc.storage_key], desc)
         return result
+
+
+def _read_legacy_storage_buffers(
+    raw: bytes,
+    pos: int,
+    storage_keys: list[str],
+    storages: dict[str, tuple[np.dtype[np.generic], int]],
+    path: Path,
+) -> dict[str, memoryview]:
+    """Read length-prefixed sequential storage payloads from a legacy PyTorch archive."""
+    view = memoryview(raw)
+    storage_buffers: dict[str, memoryview] = {}
+    for key in storage_keys:
+        if key not in storages:
+            raise ValueError(
+                f"Storage key {key!r} missing from parsed tensor descriptors in {path}."
+            )
+        np_dtype, expected_numel = storages[key]
+        if pos + _LEGACY_NUMEL_PREFIX_BYTES > len(raw):
+            raise ValueError(f"Truncated legacy storage header for key {key!r} in {path}.")
+        (stored_numel,) = struct.unpack_from("<q", raw, pos)
+        pos += _LEGACY_NUMEL_PREFIX_BYTES
+        if stored_numel != expected_numel:
+            raise ValueError(
+                f"Storage numel mismatch for key {key!r} in {path}: "
+                f"header={stored_numel}, descriptor={expected_numel}."
+            )
+        nbytes = expected_numel * np_dtype.itemsize
+        if pos + nbytes > len(raw):
+            raise ValueError(f"Truncated legacy storage payload for key {key!r} in {path}.")
+        storage_buffers[key] = view[pos : pos + nbytes]
+        pos += nbytes
+    if pos != len(raw):
+        raise ValueError(
+            f"Trailing bytes after PyTorch legacy storages in {path}: {len(raw) - pos} bytes."
+        )
+    return storage_buffers
+
+
+def load_pytorch_legacy_tensors(path: Path) -> dict[str, np.ndarray]:
+    """Read tensors from a PyTorch legacy non-ZIP state-dict checkpoint without ``pickle``.
+
+    Follows the 5-stream multi-pickle layout and length-prefixed raw storage tail
+    of ``torch.serialization._legacy_load`` (magic number, protocol version 1001,
+    system info, state dict, storage-key list, and raw storages), interpreting
+    each stream statically over the same restricted opcode dispatch table used
+    by :func:`load_pytorch_zip_tensors`.
+
+    Args:
+        path: Path to a PyTorch legacy non-ZIP ``.pth`` checkpoint.
+
+    Returns:
+        Dictionary mapping parameter names to contiguous NumPy arrays.
+
+    Raises:
+        ValueError: If the container header, streams, storage layout, or globals
+            are invalid or disallowed.
+    """
+    raw = path.read_bytes()
+    magic, _, pos = _run_pytorch_stream(raw, 0)
+    if magic != _PYTORCH_LEGACY_MAGIC_NUMBER:
+        raise ValueError(f"Invalid PyTorch legacy magic number in {path}: {magic!r}")
+    protocol_version, _, pos = _run_pytorch_stream(raw, pos)
+    if protocol_version != _PYTORCH_LEGACY_PROTOCOL_VERSION:
+        raise ValueError(
+            f"Unsupported PyTorch legacy protocol version in {path}: {protocol_version!r}"
+        )
+    sys_info, _, pos = _run_pytorch_stream(raw, pos)
+    if (
+        not isinstance(sys_info, dict)
+        or sys_info.get("little_endian") is not True
+        or sys_info.get("protocol_version") != _PYTORCH_LEGACY_PROTOCOL_VERSION
+    ):
+        raise ValueError(f"Unsupported PyTorch legacy system metadata in {path}: {sys_info!r}")
+
+    raw_state_dict, storages, pos = _run_pytorch_stream(raw, pos)
+    descriptors = _validate_descriptor_state_dict(raw_state_dict, path)
+
+    storage_keys, _, pos = _run_pytorch_stream(raw, pos)
+    if not isinstance(storage_keys, list) or not all(isinstance(k, str) for k in storage_keys):
+        raise ValueError(f"Malformed PyTorch legacy storage key list in {path}.")
+
+    storage_buffers = _read_legacy_storage_buffers(raw, pos, storage_keys, storages, path)
+    return {
+        name: _materialize_tensor(storage_buffers[desc.storage_key], desc)
+        for name, desc in descriptors.items()
+    }
 
 
 def load_vision_weight_tensors(
@@ -574,4 +800,6 @@ def load_vision_weight_tensors(
     resolved = resolve_vision_weights(spec, weights_path=weights_path, cache_dir=cache_dir)
     if spec.format == "safetensors":
         return load_safetensors_numpy(resolved)
+    if spec.format == "pytorch_legacy":
+        return load_pytorch_legacy_tensors(resolved)
     return load_pytorch_zip_tensors(resolved)

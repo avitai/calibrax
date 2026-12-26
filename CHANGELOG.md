@@ -17,7 +17,7 @@ and uses semantic versioning while the public API stabilizes.
   `Mixed_5b..7b`, max pooling in `Mixed_7c`, and `antialias=False` bilinear resizing matching
   `pytorch-fid` rather than `clean-fid` antialiased resizing, Parmar et al., CVPR 2022), and `load_lpips_backbone`, backed by `pooch`
   SHA-256-verified cached weight loading (`calibrax[vision]` extra) and zero-pickle
-  `.safetensors` and PyTorch ZIP parsers (#145).
+  `.safetensors`, PyTorch ZIP, and PyTorch legacy non-ZIP parsers (#145).
 
 ### Changed
 
