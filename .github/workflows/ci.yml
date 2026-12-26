@@ -137,10 +137,18 @@ jobs:
         run: uv sync --locked --extra dev --extra test --extra changepoint --extra mlflow --extra vision
 
       - name: Cache pretrained vision weights
+        id: vision-weights-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/calibrax/vision
-          key: ${{ runner.os }}-calibrax-vision-${{ hashFiles('src/calibrax/metrics/plugins/_vision_weights.py') }}
+          key: ${{ runner.os }}-calibrax-vision-${{ hashFiles('src/calibrax/metrics/plugins/_vision_weights.py', '.github/workflows/ci.yml') }}
+
+      - name: Prefetch pretrained vision weights
+        if: steps.vision-weights-cache.outputs.cache-hit != 'true'
+        run: >-
+          uv run --no-sync python -c
+          "from calibrax.metrics.plugins._vision_weights import ALL_VISION_WEIGHTS, resolve_vision_weights;
+          [resolve_vision_weights(spec) for spec in ALL_VISION_WEIGHTS]"
 
       - name: Create temp directory
         run: mkdir -p temp

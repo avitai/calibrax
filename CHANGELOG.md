@@ -15,7 +15,7 @@ and uses semantic versioning while the public API stabilizes.
   `InceptionV3Features` (TensorFlow 2015-12-05 `fid_inception_v3` with 2048-D `pool3`
   features, 1008-class logits/probabilities, `count_include_pad=False` average pooling in
   `Mixed_5b..7b`, max pooling in `Mixed_7c`, and `antialias=False` bilinear resizing matching
-  `pytorch-fid` per Parmar et al., CVPR 2022), and `load_lpips_backbone`, backed by `pooch`
+  `pytorch-fid` rather than `clean-fid` antialiased resizing, Parmar et al., CVPR 2022), and `load_lpips_backbone`, backed by `pooch`
   SHA-256-verified cached weight loading (`calibrax[vision]` extra) and zero-pickle
   `.safetensors` and PyTorch ZIP parsers (#145).
 

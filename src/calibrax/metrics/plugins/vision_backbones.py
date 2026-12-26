@@ -809,8 +809,10 @@ class InceptionV3Features(nnx.Module):
     and ``matthias-wright/jax-fid``: ``count_include_pad=False`` average pooling
     in ``Mixed_5b..5d``, ``Mixed_6b..6e``, and ``Mixed_7b``; ``3x3`` max pooling
     in ``Mixed_7c``; bilinear resizing with ``antialias=False`` matching
-    ``F.interpolate(..., mode="bilinear", align_corners=False)``; and the
-    1008-class TensorFlow classifier head.
+    ``F.interpolate(..., mode="bilinear", align_corners=False)`` (so scores are
+    comparable with ``pytorch-fid`` and differ from ``clean-fid`` antialiased
+    resizing; Parmar et al., CVPR 2022); and the 1008-class TensorFlow
+    classifier head.
 
     Provides 2048-D ``pool3`` features via :meth:`extract_features` and
     1008-class logits/probabilities via :meth:`predict_logits` and
@@ -898,7 +900,8 @@ class InceptionV3Features(nnx.Module):
         x, was_unbatched = _as_batched_rgb(images, self._dtype)
         if resize and (x.shape[1], x.shape[2]) != _INCEPTION_DEFAULT_SIZE:
             # Match pytorch-fid F.interpolate(..., size=(299, 299), mode="bilinear",
-            # align_corners=False) with antialias=False (Parmar et al., CVPR 2022).
+            # align_corners=False) with antialias=False so scores match pytorch-fid
+            # (they differ from clean-fid antialiased resizing; Parmar et al., CVPR 2022).
             x = jax.image.resize(
                 x,
                 (x.shape[0], _INCEPTION_DEFAULT_SIZE[0], _INCEPTION_DEFAULT_SIZE[1], _RGB_CHANNELS),

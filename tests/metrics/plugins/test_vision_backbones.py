@@ -16,7 +16,9 @@ import pytest
 from flax import nnx
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
+from calibrax.metrics.plugins import _vision_weights
 from calibrax.metrics.plugins._vision_weights import (
+    ALL_VISION_WEIGHTS,
     load_pytorch_zip_tensors,
     load_safetensors_numpy,
     resolve_vision_weights,
@@ -183,6 +185,53 @@ def test_inception_v3_non299_resize_matches_pytorch_fid_float64() -> None:
 
     assert_forward_error(pool3_64, pool3_ref, condition=cond, what="non-299 resized pool3 f64")
     assert_forward_error(pool3_32, pool3_ref, condition=cond, what="non-299 resized pool3 f32")
+
+
+def test_inception_v3_downsample_resize_matches_pytorch_fid_and_rejects_antialias_true() -> None:
+    """Downsampling (>299 px) matches pytorch-fid antialias=False and rejects antialias=True."""
+    fixture = np.load(_VISION_FIXTURE_PATH, allow_pickle=False)
+    seed = int(fixture["inception_downsample_seed"])
+    u8 = np.random.default_rng(seed).integers(0, 256, size=(2, 384, 512, 3), dtype=np.uint8)
+    assert hashlib.sha256(u8.tobytes()).hexdigest() == str(
+        fixture["inception_downsample_u8_sha256"]
+    )
+    img_np = u8.astype(np.float64) / 255.0
+    pool3_ref = fixture["inception_downsample_pool3_expected"]
+
+    model = InceptionV3Features(pretrained=True)
+    with jax.enable_x64(True):
+        model64 = InceptionV3Features(pretrained=True, dtype=jnp.float64)
+        img64 = jnp.asarray(img_np, dtype=jnp.float64)
+        pool3_64 = np.asarray(model64.extract_features(img64, resize=True, normalize=True))
+        cond = float(
+            mixed_condition_number(
+                lambda x: jnp.linalg.norm(
+                    model64.extract_features(x, resize=True, normalize=True), axis=-1
+                ),
+                img64,
+            )
+        )
+        aa_img64 = jax.image.resize(img64, (2, 299, 299, 3), method="bilinear", antialias=True)
+        pool3_aa_64 = np.asarray(model64.extract_features(aa_img64, resize=False, normalize=True))
+
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        img32 = jnp.asarray(img_np, dtype=jnp.float32)
+        pool3_32 = model.extract_features(img32, resize=True, normalize=True)
+        aa_img32 = jax.image.resize(img32, (2, 299, 299, 3), method="bilinear", antialias=True)
+        pool3_aa_32 = model.extract_features(aa_img32, resize=False, normalize=True)
+
+    assert_forward_error(pool3_64, pool3_ref, condition=cond, what="384x512 resized pool3 f64")
+    assert_forward_error(pool3_32, pool3_ref, condition=cond, what="384x512 resized pool3 f32")
+
+    # Positive control: antialias=True diverges from pytorch-fid when downsampling >299 px.
+    with pytest.raises(AssertionError):
+        assert_forward_error(
+            pool3_aa_64, pool3_ref, condition=cond, what="384x512 antialias=True pool3 f64"
+        )
+    with pytest.raises(AssertionError):
+        assert_forward_error(
+            pool3_aa_32, pool3_ref, condition=cond, what="384x512 antialias=True pool3 f32"
+        )
 
 
 def test_fid_raw_image_end_to_end_matches_pytorch_fid() -> None:
@@ -481,6 +530,13 @@ def test_vision_weight_loaders_enforce_sha256_https_and_zero_pickle(tmp_path: Pa
     )
     with pytest.raises(ValueError, match="HTTPS"):
         resolve_vision_weights(http_spec, cache_dir=tmp_path)
+
+    # 6. ALL_VISION_WEIGHTS enumerates every module-level VisionWeightSpec for CI prefetch.
+    defined_specs = {
+        value for value in vars(_vision_weights).values() if isinstance(value, VisionWeightSpec)
+    }
+    assert set(ALL_VISION_WEIGHTS) == defined_specs
+    assert len(ALL_VISION_WEIGHTS) == len(defined_specs)
 
 
 def test_importing_without_pooch_names_the_extra() -> None:
