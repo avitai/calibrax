@@ -2371,6 +2371,28 @@ class TestExpandedDivergencesAndEnergyDistance:
             with pytest.raises(ValueError, match="chunk_size"):
                 energy_distance(x, y, chunk_size=0)
 
+    def test_energy_distance_chunk_size_validation(self) -> None:
+        """energy_distance validates chunk_size via substrax.validation.validate_positive_int."""
+        rng = np.random.default_rng(79)
+        with jax.enable_x64(True):
+            x = jnp.asarray(rng.normal(size=(7, 4)), dtype=jnp.float64)
+            y = jnp.asarray(rng.normal(size=(11, 4)), dtype=jnp.float64)
+            with pytest.raises(TypeError, match="chunk_size"):
+                energy_distance(x, y, chunk_size=True)
+            with pytest.raises(TypeError, match="chunk_size"):
+                energy_distance(x, y, chunk_size=1.5)  # type: ignore[arg-type]
+            assert jnp.array_equal(
+                energy_distance(x, y, chunk_size=np.int64(3)),  # type: ignore[arg-type]
+                energy_distance(x, y, chunk_size=3),
+            )
+            chunk_jnp = jnp.int32(3)
+            assert jnp.array_equal(
+                jax.jit(lambda a, b: energy_distance(a, b, chunk_size=chunk_jnp))(x, y),  # type: ignore[arg-type]
+                jax.jit(lambda a, b: energy_distance(a, b, chunk_size=3))(x, y),
+            )
+            with pytest.raises(TypeError, match="chunk_size"):
+                jax.jit(lambda a, b, c: energy_distance(a, b, chunk_size=c))(x, y, chunk_jnp)
+
     def test_divergence_registry_true_metric_triangle_inequality(self) -> None:
         """Every divergence registered with is_true_metric=True satisfies the triangle inequality."""
         registry = MetricRegistry()

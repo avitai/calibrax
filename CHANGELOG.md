@@ -16,6 +16,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics.functional`: switched `energy_distance` (`chunk_size`), `energy_score`
+  (`member_chunk_size`), and `variogram_score` (`feature_chunk_size`) optional chunk-size
+  validation onto `substrax.validation.validate_positive_int`. Booleans, floats, non-scalar
+  arrays, and JAX tracers now raise `TypeError` instead of `ValueError`, and PEP 357 `__index__`
+  integers (including `numpy` and concrete 0-D `jax` integers) are accepted and normalized to
+  `int`.
 - `calibrax.statistics.bootstrap`: switched `batch_size`, `num_resamples`, and `block_length`
   validation onto `substrax.control_flow.check_batch_size` and
   `substrax.validation.validate_positive_int`. Booleans, floats, non-scalar arrays, and JAX
