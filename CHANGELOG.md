@@ -7,8 +7,22 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.metrics.plugins.vision_backbones`: added pretrained Flax NNX vision feature
+  extractors `AlexNetFeatures` (`relu1`..`relu5`), `VGG16Features` (`relu1_2`..`relu5_3`),
+  `SqueezeNetFeatures` (`slice1`..`slice7`, with exact `ceil_mode=True` max pooling),
+  `InceptionV3Features` (2048-D `pool3` features and 1000-class logits/probabilities),
+  and `load_lpips_backbone`, backed by HTTPS-only SHA-256-verified cached weight loading
+  and zero-pickle `.safetensors` and PyTorch ZIP parsers (#145).
+
 ### Changed
 
+- `calibrax.metrics.plugins.image`: wired end-to-end raw RGB image evaluation into
+  `LPIPSMetric` (`compute_from_images`, `load_backbone`, and `update(images_a=..., images_b=...)`),
+  `FIDMetric` (replacing the raw-image flattening fallback with `InceptionV3Features` `pool3`
+  extraction), and `InceptionScoreMetric` (`update(images=...)` via `InceptionV3Features`
+  class probabilities) (#145).
 - Dependencies: raised `substrax` floor to `>=0.1.55,<0.1.56` across core, `dev`, and `test`
   dependency tables and relocked `uv.lock`.
 - `calibrax.metrics.functional._crps`: replaced inline `@jax.checkpoint` + `jax.lax.map` in

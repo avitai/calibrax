@@ -14,15 +14,21 @@ Vendi Score -- all pure JAX with no external dependencies.
 
 ## Plugin Metrics (Tier 1-2)
 
-!!! warning "Optional Dependency"
+FID, Inception Score, and LPIPS ship with built-in pretrained Flax NNX vision
+backbones (`AlexNetFeatures`, `VGG16Features`, `SqueezeNetFeatures`, and
+`InceptionV3Features`) whose ImageNet checkpoints are cached on first use with
+SHA-256 verification and zero-pickle loading.
 
-    FID, Inception Score, and LPIPS require pretrained backbones:
-    `uv pip install "calibrax[image]"`
-
-    Import directly from the plugin module:
-
-    ```python
-    from calibrax.metrics.plugins.image import FIDMetric, InceptionScoreMetric, LPIPSMetric
-    ```
+```python
+from calibrax.metrics.plugins.image import (
+    AlexNetFeatures,
+    FIDMetric,
+    InceptionScoreMetric,
+    InceptionV3Features,
+    LPIPSMetric,
+    SqueezeNetFeatures,
+    VGG16Features,
+)
+```
 
 See [Stateful Metrics](stateful.md) for the base class API.

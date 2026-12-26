@@ -1,28 +1,33 @@
-"""Image quality metrics requiring pretrained backbones.
-
-Requires: calibrax[image] extra for full InceptionV3 feature extraction.
-Tests use pre-extracted features to avoid requiring model weights.
+"""Image quality metrics with pretrained Flax NNX vision backbones.
 
 Tier 1: FIDMetric (InceptionV3), InceptionScoreMetric (InceptionV3)
-Tier 2: LPIPSMetric (VGG with learned calibration weights)
+Tier 2: LPIPSMetric (AlexNet / VGG16 / SqueezeNet 1.1 with v0.1 calibration weights)
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib import resources
+from pathlib import Path
 from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
-from jax.typing import ArrayLike
+from jax.core import Tracer
+from jax.typing import ArrayLike, DTypeLike
 from substrax.math import safe_norm, working_float_dtype
 
 from calibrax.metrics._utils import _FEATURE_MATRIX_NDIM
 from calibrax.metrics.functional.generative import frechet_feature_distance, inception_score
+from calibrax.metrics.plugins.vision_backbones import (
+    AlexNetFeatures,
+    InceptionV3Features,
+    load_lpips_backbone,
+    SqueezeNetFeatures,
+    VGG16Features,
+)
 from calibrax.metrics.stateful._base import FrozenBackboneMetric, LearnedMetric
 
 
@@ -145,7 +150,30 @@ def _validate_lpips_feature_pair(
 # Feature inputs are (samples, features); anything deeper is raw images.
 
 
-logger = logging.getLogger(__name__)
+def _extract_inception_features(
+    extractor: InceptionV3Features | Callable[[jax.Array], jax.Array],
+    images: jax.Array,
+    *,
+    resize: bool,
+    normalize: bool,
+) -> jax.Array:
+    """Run an InceptionV3 extractor or custom callable on raw images."""
+    if isinstance(extractor, InceptionV3Features):
+        return extractor.extract_features(images, resize=resize, normalize=normalize)
+    return jnp.asarray(extractor(images))
+
+
+def _extract_inception_probabilities(
+    extractor: InceptionV3Features | Callable[[jax.Array], jax.Array],
+    images: jax.Array,
+    *,
+    resize: bool,
+    normalize: bool,
+) -> jax.Array:
+    """Run an InceptionV3 classifier or custom callable to obtain class probabilities."""
+    if isinstance(extractor, InceptionV3Features):
+        return extractor.predict_probabilities(images, resize=resize, normalize=normalize)
+    return jnp.asarray(extractor(images))
 
 
 class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
@@ -153,7 +181,9 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
 
     Accumulates real and generated feature batches, then computes the
     Fréchet distance between the Gaussians fitted to them through
-    ``generative.frechet_feature_distance``.
+    ``generative.frechet_feature_distance``. Accepts either 2D pre-extracted
+    feature matrices ``(N, D)`` or 4D channels-last RGB images ``(N, H, W, 3)``
+    extracted through :class:`InceptionV3Features`.
 
     FID = |mu_r - mu_g|^2 + Tr(Sigma_r + Sigma_g - 2(Sigma_r Sigma_g)^0.5)
 
@@ -165,14 +195,32 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         >>> result = fid.compute()  # {"fid": 12.5}
     """
 
-    def __init__(self, *, feature_dim: int = 2048) -> None:
+    def __init__(
+        self,
+        *,
+        feature_dim: int = 2048,
+        feature_extractor: InceptionV3Features | Callable[[jax.Array], jax.Array] | None = None,
+        resize: bool = True,
+        normalize: bool = True,
+        weights_path: str | Path | None = None,
+    ) -> None:
         """Initialize FID metric.
 
         Args:
             feature_dim: Expected dimensionality of features.
+            feature_extractor: Optional feature extractor for raw 4D image inputs.
+                When ``None`` and raw images are passed, a pretrained
+                :class:`InceptionV3Features` backbone is loaded on first image use.
+            resize: Resize raw images to ``(299, 299)`` before InceptionV3.
+            normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
+            weights_path: Optional local InceptionV3 checkpoint path for offline use.
         """
         super().__init__(name="fid")
         self._feature_dim = feature_dim
+        self._feature_extractor = feature_extractor
+        self._resize = resize
+        self._normalize = normalize
+        self._weights_path = weights_path
         self._real_features: list[jax.Array] = []
         self._gen_features: list[jax.Array] = []
 
@@ -181,30 +229,38 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         self._real_features = []
         self._gen_features = []
 
+    def _get_extractor(self) -> InceptionV3Features | Callable[[jax.Array], jax.Array]:
+        """Return the configured feature extractor, loading InceptionV3 on demand."""
+        if self._feature_extractor is None:
+            self._feature_extractor = InceptionV3Features(
+                pretrained=True, weights_path=self._weights_path
+            )
+        return self._feature_extractor
+
     def _extract_features(self, **kwargs: ArrayLike) -> dict[str, jax.Array]:
         """Extract or pass through features.
 
-        Accepts either raw images (with backbone extraction) or
-        pre-extracted features. For testing, pre-extracted features
-        are used to avoid loading InceptionV3.
+        Accepts either 4D raw channels-last RGB images (extracted via
+        :class:`InceptionV3Features`) or 2D pre-extracted feature matrices.
 
         Args:
             **kwargs: Must include "real" and "generated" arrays.
-                If arrays have >2 dims, treats as images (would need backbone).
-                If 2D, treats as pre-extracted features.
 
         Returns:
             Dict with "real" and "generated" feature arrays.
         """
         real = jnp.asarray(kwargs["real"])
         generated = jnp.asarray(kwargs["generated"])
-        if real.ndim > _FEATURE_MATRIX_NDIM:
-            logger.warning(
-                "Raw image input detected. Install calibrax[image] for "
-                "InceptionV3 feature extraction. Using flattened features."
-            )
-            real = real.reshape(real.shape[0], -1)
-            generated = generated.reshape(generated.shape[0], -1)
+        if real.ndim > _FEATURE_MATRIX_NDIM or generated.ndim > _FEATURE_MATRIX_NDIM:
+            extractor = self._get_extractor()
+            if real.ndim > _FEATURE_MATRIX_NDIM:
+                real = _extract_inception_features(
+                    extractor, real, resize=self._resize, normalize=self._normalize
+                )
+            if generated.ndim > _FEATURE_MATRIX_NDIM:
+                generated = _extract_inception_features(
+                    extractor, generated, resize=self._resize, normalize=self._normalize
+                )
         return {"real": real, "generated": generated}
 
     def _accumulate(self, features: dict[str, jax.Array]) -> None:
@@ -239,7 +295,9 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
     IS = exp(E[KL(p(y|x) || p(y))])
 
     Measures quality (low entropy per-image) and diversity
-    (high entropy marginal). Higher is better.
+    (high entropy marginal). Higher is better. Accepts either pre-computed
+    class probabilities via ``update(probabilities=...)`` or raw channels-last
+    RGB images via ``update(images=...)``.
 
     Examples:
         >>> is_metric = InceptionScoreMetric()
@@ -247,26 +305,66 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
         >>> result = is_metric.compute()  # {"inception_score": 8.5}
     """
 
-    def __init__(self) -> None:
-        """Initialize Inception Score metric."""
+    def __init__(
+        self,
+        *,
+        feature_extractor: InceptionV3Features | Callable[[jax.Array], jax.Array] | None = None,
+        resize: bool = True,
+        normalize: bool = True,
+        weights_path: str | Path | None = None,
+    ) -> None:
+        """Initialize Inception Score metric.
+
+        Args:
+            feature_extractor: Optional InceptionV3 classifier or callable
+                returning class probabilities from raw 4D RGB images.
+            resize: Resize raw images to ``(299, 299)`` before InceptionV3.
+            normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
+            weights_path: Optional local InceptionV3 checkpoint path for offline use.
+        """
         super().__init__(name="inception_score")
+        self._feature_extractor = feature_extractor
+        self._resize = resize
+        self._normalize = normalize
+        self._weights_path = weights_path
         self._all_probs: list[jax.Array] = []
 
     def reset(self) -> None:
         """Reset accumulated probabilities."""
         self._all_probs = []
 
+    def _get_extractor(self) -> InceptionV3Features | Callable[[jax.Array], jax.Array]:
+        """Return the configured classifier, loading InceptionV3 on demand."""
+        if self._feature_extractor is None:
+            self._feature_extractor = InceptionV3Features(
+                pretrained=True, weights_path=self._weights_path
+            )
+        return self._feature_extractor
+
     def _extract_features(self, **kwargs: ArrayLike) -> jax.Array:
         """Extract or pass through class probabilities.
 
         Args:
-            **kwargs: Must include "probabilities" -- softmax output from
-                InceptionV3 (or mock probabilities for testing).
+            **kwargs: Either ``probabilities`` of shape ``(batch_size, num_classes)``
+                or ``images`` of shape ``(batch_size, H, W, 3)``.
 
         Returns:
-            Probability array of shape (batch_size, num_classes).
+            Probability array of shape ``(batch_size, num_classes)``.
+
+        Raises:
+            ValueError: If neither ``probabilities`` nor ``images`` is provided,
+                or if both are provided simultaneously.
         """
-        return jnp.asarray(kwargs["probabilities"])
+        has_probs = "probabilities" in kwargs
+        has_images = "images" in kwargs
+        if has_probs == has_images:
+            raise ValueError("Specify exactly one of 'probabilities' or 'images'.")
+        if has_probs:
+            return jnp.asarray(kwargs["probabilities"])
+        images = jnp.asarray(kwargs["images"])
+        return _extract_inception_probabilities(
+            self._get_extractor(), images, resize=self._resize, normalize=self._normalize
+        )
 
     def _accumulate(self, features: jax.Array) -> None:
         """Accumulate probability batches.
@@ -322,6 +420,9 @@ class LPIPSMetric(LearnedMetric):
         pretrained: bool = True,
         rngs: nnx.Rngs | None = None,
         eps: float = 1e-10,
+        feature_extractor: nnx.Module | None = None,
+        load_backbone: bool = False,
+        weights_path: str | Path | None = None,
     ) -> None:
         """Initialize LPIPS metric.
 
@@ -338,10 +439,17 @@ class LPIPSMetric(LearnedMetric):
                 ``pretrained=False``. Optional when ``pretrained=True``.
             eps: Normalization denominator offset matching ``lpips`` 0.1.4
                 (``1e-10``).
+            feature_extractor: Optional Flax NNX feature extractor module for
+                end-to-end raw image evaluation via :meth:`compute_from_images`.
+            load_backbone: If ``True`` and ``feature_extractor`` is ``None``,
+                eagerly load the pretrained torchvision backbone for ``backbone``
+                so ``nnx.jit`` and ``jax.jit`` can trace directly from the first call.
+            weights_path: Optional local backbone checkpoint path for offline use.
 
         Raises:
             ValueError: If backbone/channel arguments are invalid, ``eps <= 0``,
-                or ``pretrained=False`` is requested without ``rngs``.
+                ``load_backbone=True`` without a named ``backbone``, or
+                ``pretrained=False`` is requested without ``rngs``.
         """
         super().__init__(name="lpips")
         if eps <= 0.0:
@@ -350,8 +458,21 @@ class LPIPSMetric(LearnedMetric):
         self._backbone: LPIPSBackbone | None = backbone
         self._feature_channels: tuple[int, ...] = channels
         self._eps: float = float(eps)
+        self._weights_path: str | Path | None = weights_path
         self.deterministic: bool = True
         self._calibrated: bool = False
+        if feature_extractor is not None:
+            self._feature_extractor: nnx.Module | None = feature_extractor
+        elif load_backbone:
+            if backbone is None:
+                raise ValueError("load_backbone=True requires a named backbone.")
+            self._feature_extractor = load_lpips_backbone(
+                backbone,
+                pretrained=True,
+                weights_path=weights_path,
+            )
+        else:
+            self._feature_extractor = None
         if pretrained and backbone is not None:
             self._layer_weights = nnx.List(
                 [nnx.Param(jnp.zeros((ch, 1), dtype=jnp.float32)) for ch in channels]
@@ -500,14 +621,109 @@ class LPIPSMetric(LearnedMetric):
             raise ValueError("LPIPSMetric requires at least one feature layer.")
         return total.astype(out_dtype)
 
-    def update(self, *, features_a: Sequence[ArrayLike], features_b: Sequence[ArrayLike]) -> None:
-        """Accumulate per-sample LPIPS scores from pre-extracted backbone features.
+    def load_backbone(
+        self, *, weights_path: str | Path | None = None, dtype: DTypeLike | None = None
+    ) -> nnx.Module:
+        """Load and attach the pretrained feature extractor for ``self.backbone``.
+
+        Args:
+            weights_path: Optional local checkpoint path for offline use.
+            dtype: Optional compute dtype override.
+
+        Returns:
+            The attached feature extractor module.
+
+        Raises:
+            ValueError: If ``self.backbone`` is ``None``.
+        """
+        if self._backbone is None:
+            raise ValueError("Cannot load a pretrained backbone when backbone=None.")
+        self._feature_extractor = load_lpips_backbone(
+            self._backbone,
+            pretrained=True,
+            weights_path=self._weights_path if weights_path is None else weights_path,
+            dtype=dtype,
+        )
+        return self._feature_extractor
+
+    def compute_from_images(
+        self,
+        images_a: ArrayLike,
+        images_b: ArrayLike,
+        *,
+        normalize: bool = False,
+    ) -> jax.Array:
+        """Compute end-to-end per-sample LPIPS distances directly from RGB images.
+
+        Applies :func:`scale_lpips_images`, extracts backbone feature maps, and
+        evaluates :meth:`compute_per_sample`.
+
+        Args:
+            images_a: Channels-last RGB images of shape ``(B, H, W, 3)`` or
+                ``(H, W, 3)`` in ``[-1, 1]`` (or ``[0, 1]`` when ``normalize=True``).
+            images_b: Second channels-last RGB image batch matching ``images_a``.
+            normalize: Map inputs from ``[0, 1]`` to ``[-1, 1]`` before scaling.
+
+        Returns:
+            Per-sample LPIPS distances of shape ``(B,)`` or scalar ``()``.
+
+        Raises:
+            RuntimeError: If no feature extractor is attached when called inside
+                a JAX trace (pass ``load_backbone=True`` or call :meth:`load_backbone`
+                before tracing).
+        """
+        extractor = self._feature_extractor
+        if extractor is None:
+            if isinstance(images_a, Tracer) or isinstance(images_b, Tracer):
+                raise RuntimeError(
+                    "LPIPSMetric backbone is not loaded; pass load_backbone=True, "
+                    "supply feature_extractor=..., or call load_backbone() before tracing."
+                )
+            extractor = self.load_backbone()
+        scaled_a = scale_lpips_images(images_a, normalize=normalize)
+        scaled_b = scale_lpips_images(images_b, normalize=normalize)
+        features_a = extractor(scaled_a)
+        features_b = extractor(scaled_b)
+        return self.compute_per_sample(features_a, features_b)
+
+    def update(
+        self,
+        *,
+        features_a: Sequence[ArrayLike] | None = None,
+        features_b: Sequence[ArrayLike] | None = None,
+        images_a: ArrayLike | None = None,
+        images_b: ArrayLike | None = None,
+        normalize: bool = False,
+    ) -> None:
+        """Accumulate per-sample LPIPS scores from features or raw RGB images.
 
         Args:
             features_a: Per-layer channels-last feature maps of the first images.
             features_b: Per-layer channels-last feature maps of the second images.
+            images_a: Channels-last RGB images of the first batch.
+            images_b: Channels-last RGB images of the second batch.
+            normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before scaling.
+
+        Raises:
+            ValueError: If neither a feature pair nor an image pair is provided,
+                or if both pairs are supplied simultaneously.
         """
-        per_sample = jnp.atleast_1d(self.compute_per_sample(features_a, features_b))
+        has_any_features = features_a is not None or features_b is not None
+        has_any_images = images_a is not None or images_b is not None
+        if has_any_features and has_any_images:
+            raise ValueError(
+                "Specify either (features_a, features_b) or (images_a, images_b), not both."
+            )
+        if features_a is not None and features_b is not None:
+            per_sample = jnp.atleast_1d(self.compute_per_sample(features_a, features_b))
+        elif images_a is not None and images_b is not None:
+            per_sample = jnp.atleast_1d(
+                self.compute_from_images(images_a, images_b, normalize=normalize)
+            )
+        else:
+            raise ValueError(
+                "Specify both features_a and features_b, or both images_a and images_b."
+            )
         self._average.update(values=per_sample.astype(jnp.float32))
 
     def compute(self) -> dict[str, float]:
@@ -520,3 +736,18 @@ class LPIPSMetric(LearnedMetric):
         if count == 0:
             return {"lpips": float("nan")}
         return {"lpips": float(self._average.total[...] / jnp.asarray(count, dtype=jnp.float32))}
+
+
+__all__ = [
+    "LPIPS_BACKBONE_CHANNELS",
+    "AlexNetFeatures",
+    "FIDMetric",
+    "InceptionScoreMetric",
+    "InceptionV3Features",
+    "LPIPSBackbone",
+    "LPIPSMetric",
+    "SqueezeNetFeatures",
+    "VGG16Features",
+    "load_lpips_backbone",
+    "scale_lpips_images",
+]
