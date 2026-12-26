@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-26
+
 ### Added
 
 - `calibrax.metrics.plugins.vision_backbones`: added pretrained Flax NNX vision feature
