@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
@@ -277,7 +278,7 @@ def test_a_batch_size_above_the_resample_count_is_exact() -> None:
 @pytest.mark.parametrize("num_resamples", [0, -1])
 def test_a_resample_count_below_one_is_refused(num_resamples: int) -> None:
     """No resample would leave no distribution to take an interval from."""
-    with pytest.raises(ValueError, match="num_resamples must be at least 1"):
+    with pytest.raises(ValueError, match="num_resamples must be a positive integer >= 1"):
         bootstrap_interval(
             _mean, jnp.arange(8.0), key=jax.random.key(0), num_resamples=num_resamples
         )
@@ -286,8 +287,56 @@ def test_a_resample_count_below_one_is_refused(num_resamples: int) -> None:
 @pytest.mark.parametrize("batch_size", [0, -1])
 def test_a_batch_size_below_one_is_refused(batch_size: int) -> None:
     """Zero would divide the resamples into no groups and evaluate nothing."""
-    with pytest.raises(ValueError, match="batch_size must be at least 1"):
+    with pytest.raises(ValueError, match="batch_size must be a positive integer >= 1"):
         bootstrap_interval(_mean, jnp.arange(8.0), key=jax.random.key(0), batch_size=batch_size)
+
+
+@pytest.mark.parametrize("bad_value", [True, 2.5])
+def test_non_integer_and_bool_bootstrap_counts_raise_type_error(bad_value: object) -> None:
+    """Booleans and floats are refused with TypeError by shared substrax integer validators."""
+    data = jnp.arange(8.0)
+    key = jax.random.key(0)
+    with pytest.raises(TypeError, match="batch_size"):
+        bootstrap_interval(_mean, data, key=key, num_resamples=16, batch_size=bad_value)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="num_resamples"):
+        bootstrap_interval(_mean, data, key=key, num_resamples=bad_value)  # type: ignore[arg-type]
+
+
+def test_numpy_and_jax_int_batch_size_and_chunked_grad_match_unbatched() -> None:
+    """PEP 357 integer batch_size works under jit and chunked bootstrap_interval differentiates."""
+    data = jnp.linspace(0.0, 1.0, 16, dtype=jnp.float32)
+    key = jax.random.key(5)
+    expected = bootstrap_interval(_mean, data, key=key, num_resamples=32, batch_size=8)
+
+    for scalar_bs in (np.int64(8), jnp.int32(8)):
+        eager = bootstrap_interval(_mean, data, key=key, num_resamples=32, batch_size=scalar_bs)  # type: ignore[arg-type]
+        compiled = jax.jit(
+            lambda x, k, bs=scalar_bs: bootstrap_interval(
+                _mean,
+                x,
+                key=k,
+                num_resamples=32,
+                batch_size=bs,  # type: ignore[arg-type]
+            )
+        )(data, key)
+        assert bool(jnp.array_equal(eager.samples, expected.samples))
+        assert bool(jnp.array_equal(compiled.samples, expected.samples))
+
+    def _grad_lower(m: Literal["percentile", "bca"], bs: int | None) -> jax.Array:
+        return jax.grad(
+            lambda x: (
+                bootstrap_interval(
+                    _mean, x, key=key, num_resamples=32, batch_size=bs, method=m
+                ).lower
+            )
+        )(data)
+
+    methods: tuple[Literal["percentile", "bca"], ...] = ("percentile", "bca")
+    for method in methods:
+        grad_full = _grad_lower(method, None)
+        grad_chunked = _grad_lower(method, 8)
+        assert bool(jnp.all(jnp.isfinite(grad_chunked)))
+        assert bool(jnp.allclose(grad_chunked, grad_full, rtol=1e-5, atol=1e-6))
 
 
 def _efron_bca_reference_f64(
