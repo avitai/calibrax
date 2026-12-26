@@ -348,8 +348,10 @@ def _draw_bootstrap_samples(
         return jnp.asarray(statistic(*(a[index] for a in arrays)))
 
     # `batch_size=None` evaluates every resample in one `jax.vmap`. With a batch size,
-    # `jax.lax.map` vmaps one group at a time without a `jax.checkpoint` boundary (bootstrap
-    # resampling is forward-only and preserves bitwise equality when batch_size >= num_resamples).
+    # `jax.lax.map` vmaps one group at a time, so a reduction inside the statistic accumulates
+    # over a group instead of over every resample (differing by a few ULP when
+    # `batch_size < num_resamples`), without a `jax.checkpoint` boundary (bootstrap resampling
+    # is forward-only and preserves bitwise equality when `batch_size >= num_resamples`).
     if batch_size is None:
         samples = jax.vmap(one_resample)(resample_keys)
     else:

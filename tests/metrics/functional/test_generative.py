@@ -178,7 +178,7 @@ class TestInceptionScore:
 
     def test_invalid_splits_raise(self) -> None:
         probabilities = jnp.full((4, 3), 1 / 3)
-        with pytest.raises(ValueError, match="splits must be between 1"):
+        with pytest.raises(ValueError, match="splits must be"):
             inception_score(probabilities, splits=0)
         with pytest.raises(ValueError, match="splits must be between 1"):
             inception_score(probabilities, splits=5)

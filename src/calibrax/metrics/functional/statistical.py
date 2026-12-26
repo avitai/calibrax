@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from jax.scipy.stats import rankdata
 from jax.typing import ArrayLike
 from substrax.math import as_bool_mask, working_float_dtype
+from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
     _EPSILON,
@@ -498,14 +499,17 @@ def autocorrelation(series: ArrayLike, *, max_lag: int) -> jax.Array:
         msg = f"series must have shape (batch, sequence, features), got {data.shape}"
         raise ValueError(msg)
     sequence_length = data.shape[1]
-    if max_lag < 1 or max_lag > sequence_length:
+    valid_max_lag = validate_positive_int(max_lag, "max_lag")
+    if valid_max_lag > sequence_length:
         msg = (
             f"max_lag must be between 1 and the sequence length ({sequence_length}), got {max_lag}"
         )
         raise ValueError(msg)
     centred = data - jnp.mean(data, axis=1, keepdims=True)
     values = [jnp.mean(centred**2)]
-    values.extend(jnp.mean(centred[:, :-lag, :] * centred[:, lag:, :]) for lag in range(1, max_lag))
+    values.extend(
+        jnp.mean(centred[:, :-lag, :] * centred[:, lag:, :]) for lag in range(1, valid_max_lag)
+    )
     function = jnp.stack(values)
     return jnp.where(function[0] > 0.0, function / (function[0] + _EPSILON), function)
 

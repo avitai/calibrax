@@ -296,7 +296,7 @@ class TestDieboldMarianoTest:
             diebold_mariano_test(a, a, horizon=0)
         with pytest.raises(ValueError, match="horizon must be"):
             diebold_mariano_test(a, a, horizon=5)
-        with pytest.raises(ValueError, match="horizon must be"):
+        with pytest.raises(TypeError, match="horizon"):
             diebold_mariano_test(a, a, horizon=True)
         with pytest.raises(ValueError, match="variance_estimator"):
             diebold_mariano_test(a, a, variance_estimator="unknown")  # type: ignore[arg-type]
