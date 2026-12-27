@@ -2,7 +2,7 @@
 
 Calibrax provides a 4-tier metric system that covers everything from stateless
 pure functions to trainable embedding losses. The current `MetricRegistry`
-contains 177 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
+contains 178 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
 optional plugin metrics, and metric-learning losses are part of the package
 architecture, but they are not all registry entries today.
 
@@ -225,7 +225,7 @@ metrics with a shared evaluation context.
 | `manifold` | 5 | SPD affine-invariant, log-Euclidean, Grassmann, Stiefel |
 | `forecasting` | 9 | Fair & almost-fair CRPS, twCRPS, energy & variogram scores, spread-skill, RPS, reliability |
 | `uncertainty` | 10 | PICP, MPIW, interval score, Gaussian NLL, ANEES, NCI, AURC, E-AURC, interval violation rate |
-| `generative` | 9 | Fréchet distance, inception score, manifold precision/recall, memorization |
+| `generative` | 10 | Fréchet distance, inception score, manifold precision/recall, closest-record distance, DCR share, memorization |
 | `seismic` | 10 | L2 data misfit, relative model misfit, cross-correlation, velocity SSIM, Wasserstein-2, soft-DTW, Hilbert envelope, AWI, unbalanced OT |
 
 !!! tip "Domain-Based Collection"

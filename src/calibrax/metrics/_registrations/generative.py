@@ -7,6 +7,7 @@ from calibrax.metrics._registrations._spec import _BuiltinMetricSpec, _register_
 from calibrax.metrics._registry import MetricRegistry
 from calibrax.metrics._types import MetricProperties, MetricSignature
 from calibrax.metrics.functional.generative import (
+    dcr_share,
     density_weighted_precision,
     density_weighted_recall,
     distance_to_closest_record,
@@ -46,7 +47,7 @@ def register() -> None:
         _BuiltinMetricSpec(
             "correlation_preservation",
             correlation_preservation,
-            "One minus the mean absolute difference of real and generated feature correlations",
+            "Mean pair-level correlation similarity 1 - |r_real - r_gen| / 2 across defined off-diagonal pairs",
             MetricDirection.HIGHER,
             smooth,
             signature=MetricSignature.SAMPLES,
@@ -91,16 +92,25 @@ def register() -> None:
         _BuiltinMetricSpec(
             "distance_to_closest_record",
             distance_to_closest_record,
-            "Mean normalised distance from generated to closest real record",
+            "Mean record-level normalised closest-record distance in [0, 1]",
             MetricDirection.HIGHER,
             MetricProperties(is_differentiable=True, is_jit_compatible=True),
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
         _BuiltinMetricSpec(
+            "dcr_share",
+            dcr_share,
+            "Share of generated records closer to training than to holdout under training ranges",
+            MetricDirection.INFO,
+            counting,
+            signature=MetricSignature.CUSTOM,
+            domain="generative",
+        ),
+        _BuiltinMetricSpec(
             "memorization_rate",
             memorization_rate,
-            "Fraction of generated records identical to a real record",
+            "Fraction of generated records identical to a real record across all columns",
             MetricDirection.LOWER,
             counting,
             signature=MetricSignature.SAMPLES,

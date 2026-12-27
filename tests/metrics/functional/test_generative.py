@@ -10,6 +10,8 @@ import pytest
 from hypothesis import given, settings, strategies as st
 
 from calibrax.metrics.functional.generative import (
+    closest_record_distances,
+    dcr_share,
     density_weighted_precision,
     density_weighted_recall,
     distance_to_closest_record,
@@ -91,6 +93,20 @@ class TestDensityWeighted:
 
 
 class TestPrivacy:
+    # Hand-derived mixed-type fixture:
+    # real: a=[0, 1, 2, 3] (range 3), b=[0, 2, 4, 6] (range 6), categorical c=[0, 1, 2, 3]
+    # generated: a=[2, 3, 4, 5], b=[4, 6, 8, 10], categorical c=[0, 1, 0, 0]
+    # Per-record closest distances: [1/3, 1/3, 5/9, 2/3], mean = 17/36, exact-match = 0.0.
+    MIXED_REAL = jnp.array(
+        [[0.0, 0.0, 0.0], [1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [3.0, 6.0, 3.0]],
+        dtype=jnp.float32,
+    )
+    MIXED_GEN = jnp.array(
+        [[2.0, 4.0, 0.0], [3.0, 6.0, 1.0], [4.0, 8.0, 0.0], [5.0, 10.0, 0.0]],
+        dtype=jnp.float32,
+    )
+    MIXED_CAT = jnp.array([False, False, True])
+
     def test_copies_have_zero_distance_and_full_memorization(self, real: jax.Array) -> None:
         assert distance_to_closest_record(real, real) == pytest.approx(0.0, abs=1e-6)
         assert memorization_rate(real, real) == pytest.approx(1.0, abs=1e-6)
@@ -100,16 +116,144 @@ class TestPrivacy:
         assert memorization_rate(real, generated) == pytest.approx(0.0, abs=1e-6)
         assert float(distance_to_closest_record(real, generated)) > 0.0
 
-    def test_closest_record_distance_is_normalised(self) -> None:
-        real_records = jnp.array([[0.0, 0.0], [10.0, 100.0]])
-        generated = jnp.array([[5.0, 50.0]])
-        # both features span [0, 1] after normalisation; the point sits at (0.5, 0.5)
-        assert distance_to_closest_record(real_records, generated) == pytest.approx(0.5, abs=1e-5)
+    def test_closest_record_distance_is_normalised_and_column_count_invariant(self) -> None:
+        # Offset by 0.5 of the real range in every column gives 0.5 regardless of column count.
+        real_2 = jnp.array([[0.0, 0.0], [10.0, 100.0]])
+        gen_2 = jnp.array([[5.0, 50.0]])
+        real_4 = jnp.array([[0.0, 0.0, 0.0, 0.0], [10.0, 100.0, 2.0, 4.0]])
+        gen_4 = jnp.array([[5.0, 50.0, 1.0, 2.0]])
+        assert distance_to_closest_record(real_2, gen_2) == pytest.approx(0.5, abs=1e-6)
+        assert distance_to_closest_record(real_4, gen_4) == pytest.approx(0.5, abs=1e-6)
+
+    def test_mixed_type_hand_derived_fixture(self) -> None:
+        expected = np.array([1.0 / 3.0, 1.0 / 3.0, 5.0 / 9.0, 2.0 / 3.0], dtype=np.float64)
+        distances = closest_record_distances(
+            self.MIXED_REAL, self.MIXED_GEN, categorical=self.MIXED_CAT
+        )
+        np.testing.assert_allclose(np.asarray(distances, dtype=np.float64), expected, atol=1e-6)
+        assert distance_to_closest_record(
+            self.MIXED_REAL, self.MIXED_GEN, categorical=self.MIXED_CAT
+        ) == pytest.approx(17.0 / 36.0, abs=1e-6)
+        assert memorization_rate(
+            self.MIXED_REAL, self.MIXED_GEN, categorical=self.MIXED_CAT
+        ) == pytest.approx(0.0, abs=1e-6)
+
+    def test_zero_range_column_uses_exact_match(self) -> None:
+        # Column 0 is constant 5.0 in reference; matching scores 0, differing scores 1.
+        # Column 1 has range 4.0; exact match scores 0.
+        real_records = jnp.array([[5.0, 0.0], [5.0, 4.0]])
+        generated = jnp.array([[5.0, 0.0], [5.1, 0.0]])
+        distances = closest_record_distances(real_records, generated)
+        np.testing.assert_allclose(np.asarray(distances), np.array([0.0, 0.5]), atol=1e-6)
+        assert memorization_rate(real_records, generated) == pytest.approx(0.5, abs=1e-6)
 
     def test_partial_memorization(self) -> None:
         real_records = jnp.array([[1.0, 2.0], [3.0, 4.0]])
         generated = jnp.array([[1.0, 2.0], [9.0, 9.0], [3.0, 4.0], [0.0, 0.0]])
         assert memorization_rate(real_records, generated) == pytest.approx(0.5, abs=1e-6)
+
+    def test_zero_columns_and_zero_rows_raise_value_error(self) -> None:
+        empty_cols = jnp.zeros((4, 0), dtype=jnp.float32)
+        empty_rows = jnp.zeros((0, 3), dtype=jnp.float32)
+        non_empty = jnp.ones((4, 3), dtype=jnp.float32)
+        for fn in (closest_record_distances, distance_to_closest_record, memorization_rate):
+            with pytest.raises(ValueError, match="at least one column"):
+                fn(empty_cols, empty_cols)
+            with pytest.raises(ValueError, match="at least one sample"):
+                fn(empty_rows, non_empty)
+            with pytest.raises(ValueError, match="at least one sample"):
+                fn(non_empty, empty_rows)
+
+    def test_dcr_share_uses_training_ranges_and_half_ties(self) -> None:
+        train = jnp.array([[0.0, 0.0], [10.0, 10.0]])
+        holdout = jnp.array([[2.0, 2.0], [2.0, 2.0]])
+        # When holdout == train, all distances tie -> share is 0.5.
+        assert dcr_share(train, train, self.MIXED_REAL[:, :2]) == pytest.approx(0.5, abs=1e-6)
+        # Generated copies of train (disjoint from holdout) -> share is 1.0.
+        assert dcr_share(train, holdout, train) == pytest.approx(1.0, abs=1e-6)
+        # Generated copies of holdout (disjoint from train) -> share is 0.0.
+        assert dcr_share(train, holdout, holdout) == pytest.approx(0.0, abs=1e-6)
+        # Holdout has zero range (all [2, 2]), so training range (10.0) must scale holdout
+        # distances too: gen = [3, 3] is at distance 0.3 from train [0, 0] and 0.1 from
+        # holdout [2, 2] under training ranges -> closer to holdout (share 0.0).
+        # Under holdout's own zero range it would wrongly score 1.0 from holdout and flip!
+        gen_near_holdout = jnp.array([[3.0, 3.0]])
+        assert dcr_share(train, holdout, gen_near_holdout) == pytest.approx(0.0, abs=1e-6)
+
+    def test_chunked_and_jit_match_eager_and_preserve_float64(self) -> None:
+        eager_d = closest_record_distances(
+            self.MIXED_REAL, self.MIXED_GEN, categorical=self.MIXED_CAT, chunk_size=None
+        )
+        for chunk_size in (1, 2, 3, 512):
+            chunked_d = closest_record_distances(
+                self.MIXED_REAL,
+                self.MIXED_GEN,
+                categorical=self.MIXED_CAT,
+                chunk_size=chunk_size,
+            )
+            np.testing.assert_array_equal(np.asarray(chunked_d), np.asarray(eager_d))
+
+        jit_crd = jax.jit(
+            lambda r, g, c: closest_record_distances(r, g, categorical=c, chunk_size=2)
+        )(self.MIXED_REAL, self.MIXED_GEN, self.MIXED_CAT)
+        np.testing.assert_allclose(np.asarray(jit_crd), np.asarray(eager_d), atol=1e-6)
+
+        jit_dcr = jax.jit(lambda r, g, c: distance_to_closest_record(r, g, categorical=c))(
+            self.MIXED_REAL, self.MIXED_GEN, self.MIXED_CAT
+        )
+        assert float(jit_dcr) == pytest.approx(17.0 / 36.0, abs=1e-6)
+
+        jit_mem = jax.jit(lambda r, g, c: memorization_rate(r, g, categorical=c))(
+            self.MIXED_REAL, self.MIXED_GEN, self.MIXED_CAT
+        )
+        assert float(jit_mem) == pytest.approx(0.0, abs=1e-6)
+
+        train = self.MIXED_REAL
+        holdout = self.MIXED_REAL + jnp.array([0.5, 0.5, 0.0])
+        eager_share = dcr_share(train, holdout, self.MIXED_GEN, categorical=self.MIXED_CAT)
+        jit_share = jax.jit(lambda t, h, g, c: dcr_share(t, h, g, categorical=c))(
+            train, holdout, self.MIXED_GEN, self.MIXED_CAT
+        )
+        assert float(jit_share) == pytest.approx(float(eager_share), abs=1e-6)
+
+        with jax.enable_x64(True):
+            real64 = jnp.asarray(np.asarray(self.MIXED_REAL), dtype=jnp.float64)
+            gen64 = jnp.asarray(np.asarray(self.MIXED_GEN), dtype=jnp.float64)
+            out64 = closest_record_distances(real64, gen64, categorical=self.MIXED_CAT)
+            assert out64.dtype == jnp.float64
+            np.testing.assert_allclose(
+                np.asarray(out64),
+                np.array([1.0 / 3.0, 1.0 / 3.0, 5.0 / 9.0, 2.0 / 3.0], dtype=np.float64),
+                atol=1e-15,
+            )
+            # Sub-float32-ULP dyadic offset collapses to zero range if truncated to float32,
+            # while remaining exact in float64 (diff = 2**-30, range = 2**-29 -> 0.5).
+            step = 2.0**-30
+            tiny_ref = jnp.asarray([[1.0, 0.0], [1.0 + 2.0 * step, 2.0]], dtype=jnp.float64)
+            tiny_gen = jnp.asarray([[1.0 + step, 1.0]], dtype=jnp.float64)
+            assert float(distance_to_closest_record(tiny_ref, tiny_gen)) == pytest.approx(
+                0.5, abs=1e-15
+            )
+
+        # vmap and grad over tiled and untiled paths (with constant & categorical columns).
+        vmapped = jax.jit(
+            jax.vmap(lambda r, g: distance_to_closest_record(r, g, categorical=self.MIXED_CAT))
+        )(
+            jnp.stack([self.MIXED_REAL, self.MIXED_REAL]),
+            jnp.stack([self.MIXED_REAL, self.MIXED_GEN]),
+        )
+        np.testing.assert_allclose(
+            np.asarray(vmapped), np.array([0.0, 17.0 / 36.0], dtype=np.float32), atol=1e-6
+        )
+        const_ref = jnp.array([[5.0, 0.0], [5.0, 4.0]], dtype=jnp.float32)
+        const_gen = jnp.array([[5.0, 1.0], [6.0, 3.0]], dtype=jnp.float32)
+        for cs in (None, 1):
+            grad_ref, grad_gen = jax.grad(
+                lambda r, g, c=cs: distance_to_closest_record(r, g, chunk_size=c), argnums=(0, 1)
+            )(const_ref, const_gen)
+            assert bool(jnp.all(jnp.isfinite(grad_ref)))
+            assert bool(jnp.all(jnp.isfinite(grad_gen)))
+            assert bool(jnp.any(grad_gen[:, 1] != 0.0))
 
 
 class TestFrechetDistance:

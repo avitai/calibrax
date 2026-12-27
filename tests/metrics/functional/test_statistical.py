@@ -297,15 +297,60 @@ class TestCorrelationPreservation:
         real = jnp.array([[1.0, 2.0, 3.0], [2.0, 4.1, 5.9], [3.0, 5.9, 9.2], [4.0, 8.2, 12.0]])
         assert correlation_preservation(real, real) == pytest.approx(1.0, abs=1e-5)
 
-    def test_flipped_correlation_scores_low(self) -> None:
-        real = jnp.array([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]])
-        generated = jnp.array([[1.0, 4.0], [2.0, 3.0], [3.0, 2.0], [4.0, 1.0]])
-        assert correlation_preservation(real, generated) == pytest.approx(0.0, abs=1e-5)
+    def test_uncorrelated_vs_perfectly_correlated_scores_half(self) -> None:
+        # r_real = 1, r_gen = 0 -> 1 - |1 - 0| / 2 = 0.5 (not clipped to 0.0).
+        real = jnp.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+        generated = jnp.array([[0.0, 0.0], [1.0, 1.0], [2.0, 1.0], [3.0, 0.0]])
+        assert correlation_preservation(real, generated) == pytest.approx(0.5, abs=1e-6)
 
-    def test_constant_feature_yields_a_finite_score(self) -> None:
+    def test_flipped_correlation_scores_zero(self) -> None:
+        # r_real = 1, r_gen = -1 -> 1 - |1 - (-1)| / 2 = 0.0.
+        real = jnp.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+        generated = jnp.array([[0.0, 3.0], [1.0, 2.0], [2.0, 1.0], [3.0, 0.0]])
+        assert correlation_preservation(real, generated) == pytest.approx(0.0, abs=1e-6)
+
+    def test_single_feature_returns_nan(self) -> None:
+        real = jnp.array([[0.0], [1.0], [2.0], [3.0]])
+        out = correlation_preservation(real, real)
+        assert bool(jnp.isnan(out))
+        assert bool(jnp.isnan(jax.jit(correlation_preservation)(real, real)))
+
+    def test_constant_column_makes_only_pair_nan(self) -> None:
         real = jnp.array([[1.0, 5.0], [2.0, 5.0], [3.0, 5.0]])
         generated = jnp.array([[1.0, 5.0], [2.0, 6.0], [3.0, 7.0]])
-        assert bool(jnp.isfinite(correlation_preservation(real, generated)))
+        assert bool(jnp.isnan(correlation_preservation(real, generated)))
+        assert bool(jnp.isnan(correlation_preservation(generated, real)))
+
+    def test_three_columns_with_one_constant_scores_the_defined_pair(self) -> None:
+        # Columns 0 and 1 have r_real = 1, r_gen = 0 -> pair score 0.5; column 2 is constant in real.
+        real = jnp.array([[0.0, 0.0, 5.0], [1.0, 1.0, 5.0], [2.0, 2.0, 5.0], [3.0, 3.0, 5.0]])
+        generated = jnp.array([[0.0, 0.0, 1.0], [1.0, 1.0, 2.0], [2.0, 1.0, 3.0], [3.0, 0.0, 4.0]])
+        assert correlation_preservation(real, generated) == pytest.approx(0.5, abs=1e-6)
+
+    def test_preserves_float64_and_jit_vmap_grad(self) -> None:
+        real = jnp.array([[0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [2.0, 2.0, 3.0], [3.0, 3.0, 2.0]])
+        gen = jnp.array([[0.0, 0.0, 2.0], [1.0, 1.0, 1.0], [2.0, 1.0, 0.0], [3.0, 0.0, 3.0]])
+        eager = correlation_preservation(real, gen)
+        jitted = jax.jit(correlation_preservation)(real, gen)
+        assert float(jitted) == pytest.approx(float(eager), abs=1e-6)
+        batched = jax.jit(jax.vmap(correlation_preservation))(
+            jnp.stack([real, real]), jnp.stack([real, gen])
+        )
+        np.testing.assert_allclose(
+            np.asarray(batched), np.array([1.0, float(eager)], dtype=np.float32), atol=1e-6
+        )
+        # Constant column must not poison reverse-mode gradients of non-constant columns.
+        real_const = jnp.array([[0.0, 0.0, 5.0], [1.0, 1.0, 5.0], [2.0, 2.0, 5.0], [3.0, 3.0, 5.0]])
+        grad_gen = jax.grad(lambda g: correlation_preservation(real_const, g))(gen)
+        assert bool(jnp.all(jnp.isfinite(grad_gen)))
+        # Sub-float32-ULP dyadic signal collapses to constant if truncated to float32 -> NaN.
+        with jax.enable_x64(True):
+            step = 2.0**-30
+            col = 1.0 + step * np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
+            real64 = jnp.asarray(np.column_stack([col, col]), dtype=jnp.float64)
+            out64 = correlation_preservation(real64, real64)
+            assert out64.dtype == jnp.float64
+            assert float(out64) == pytest.approx(1.0, abs=1e-15)
 
     def test_mismatched_features_raise(self) -> None:
         with pytest.raises(ValueError, match="feature dimension"):

@@ -7,6 +7,28 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.metrics.functional.generative`: added `closest_record_distances` (2D-tiled
+  record-level Gower / SDMetrics distance in `[0, 1]` supporting mixed numerical and
+  categorical columns via `categorical`, scaled from `reference` only) and `dcr_share`
+  (holdout DCR share `mean(d_train < d_holdout) + mean(d_train == d_holdout) / 2` using
+  training column ranges, registered in `MetricRegistry` under `"generative"`) (#151).
+
+### Breaking
+
+- `calibrax.metrics.functional.statistical.correlation_preservation`: now scores each defined
+  off-diagonal feature pair as `1 - |r_real - r_gen| / 2` in `[0, 1]` without clipping or
+  `nan_to_num`, returns `NaN` when fewer than two features or samples exist or no pair is
+  defined (instead of `1.0` or treating undefined correlations as `0.0`), and preserves
+  `float64` via `working_float_dtype` (#151).
+- `calibrax.metrics.functional.generative`: `_prepare_feature_arrays` now preserves `float64`
+  via `_promote_working_float` and raises `ValueError` for zero columns or zero samples;
+  `distance_to_closest_record` and `memorization_rate` now delegate to
+  `closest_record_distances` with optional `categorical` column mask and `chunk_size` (2D
+  tiling), putting `distance_to_closest_record` on `[0, 1]` independently of column count
+  (#151).
+
 ## [0.1.41] - 2026-12-26
 
 ### Added
