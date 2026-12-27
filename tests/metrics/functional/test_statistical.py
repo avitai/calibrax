@@ -321,6 +321,16 @@ class TestCorrelationPreservation:
         assert bool(jnp.isnan(correlation_preservation(real, generated)))
         assert bool(jnp.isnan(correlation_preservation(generated, real)))
 
+    @pytest.mark.parametrize("n_rows", [3, 5, 7, 100])
+    def test_constant_non_dyadic_column_returns_nan_for_every_row_count(self, n_rows: int) -> None:
+        # 0.1 repeated in float32 has mean != 0.1 for n in {3, 7, 100}; constancy must be
+        # decided by exact column equality (max == min), not by centred sum of squares.
+        col = jnp.arange(n_rows, dtype=jnp.float32)
+        real = jnp.stack([col, jnp.full((n_rows,), 0.1, dtype=jnp.float32)], axis=1)
+        generated = jnp.stack([col, col], axis=1)
+        assert bool(jnp.isnan(correlation_preservation(real, generated)))
+        assert bool(jnp.isnan(correlation_preservation(generated, real)))
+
     def test_three_columns_with_one_constant_scores_the_defined_pair(self) -> None:
         # Columns 0 and 1 have r_real = 1, r_gen = 0 -> pair score 0.5; column 2 is constant in real.
         real = jnp.array([[0.0, 0.0, 5.0], [1.0, 1.0, 5.0], [2.0, 2.0, 5.0], [3.0, 3.0, 5.0]])
