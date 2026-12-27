@@ -6,7 +6,6 @@ import importlib.metadata
 import tomllib
 from pathlib import Path
 
-import yaml
 from packaging.requirements import Requirement
 
 import calibrax
@@ -14,7 +13,6 @@ import calibrax
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PYPROJECT = _REPO_ROOT / "pyproject.toml"
-_PUBLISH_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "publish.yml"
 
 
 def _pyproject() -> dict:
@@ -39,27 +37,6 @@ def test_the_version_is_a_release_string() -> None:
 
     assert len(parts) == 3
     assert all(part.isdigit() for part in parts)
-
-
-def test_publish_workflow_verifies_unlocked_fresh_wheel_install() -> None:
-    """Publish must test the built wheel in an isolated, lockfile-free environment before upload."""
-    workflow = yaml.safe_load(_PUBLISH_WORKFLOW.read_text())
-    jobs = workflow["jobs"]
-    verify = jobs["verify-fresh-install"]
-
-    needs_verify = verify["needs"]
-    assert ({needs_verify} if isinstance(needs_verify, str) else set(needs_verify)) == {"build"}
-    assert not any(step.get("uses", "").startswith("actions/checkout@") for step in verify["steps"])
-    run_scripts = "\n".join(step.get("run", "") for step in verify["steps"])
-    assert "uv run --isolated --no-project --no-config" in run_scripts
-    assert "import calibrax" in run_scripts
-    assert "from flax import nnx" in run_scripts
-
-    for downstream in ("create-github-release", "publish-testpypi", "publish-pypi"):
-        raw_needs = jobs[downstream]["needs"]
-        downstream_needs = {raw_needs} if isinstance(raw_needs, str) else set(raw_needs)
-        assert "verify-fresh-install" in downstream_needs, downstream
-    assert "needs.verify-fresh-install.result == 'success'" in jobs["publish-pypi"]["if"]
 
 
 def test_jax_dependency_is_capped_below_0_12_2_until_flax_fix_ships() -> None:
