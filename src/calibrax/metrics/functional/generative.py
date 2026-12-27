@@ -248,34 +248,65 @@ def _validate_categorical_mask(categorical: ArrayLike | None, n_features: int) -
     return mask
 
 
-def _record_block_distances(
+def _column_ranges(reference: jax.Array) -> jax.Array:
+    """Per-column ``nanmax - nanmin`` over finite entries; ``0.0`` if a column is all ``NaN``."""
+    dtype = reference.dtype
+    zero = jnp.zeros((), dtype=dtype)
+    is_nan = jnp.isnan(reference)
+    has_obs = jnp.any(~is_nan, axis=0)
+    finfo = jnp.finfo(dtype)
+    col_max = jnp.max(jnp.where(is_nan, jnp.asarray(finfo.min, dtype=dtype), reference), axis=0)
+    col_min = jnp.min(jnp.where(is_nan, jnp.asarray(finfo.max, dtype=dtype), reference), axis=0)
+    safe_max = jnp.where(has_obs, col_max, zero)
+    safe_min = jnp.where(has_obs, col_min, zero)
+    return safe_max - safe_min
+
+
+def _record_block_distances_and_matches(
     gen_block: jax.Array,
     ref_block: jax.Array,
     *,
     is_exact: jax.Array,
     safe_range: jax.Array,
-) -> jax.Array:
-    """Mean per-column mixed-type distance in ``[0, 1]`` for one ``(q, r)`` tile."""
+) -> tuple[jax.Array, jax.Array]:
+    """Per-pair mixed-type distance in ``[0, 1]`` and exact-match flags for one ``(q, r)`` tile.
+
+    Follows SDMetrics ``dcr_utils._process_dcr_chunk`` for missing (``NaN``) cells:
+    both missing scores ``0.0`` (and matches), one missing scores ``1.0`` (and does not
+    match). Exact record equality is decided from per-column equality rather than float
+    distance, so arbitrarily small numeric gaps never underflow into false matches.
+    """
     dtype = gen_block.dtype
     one = jnp.ones((), dtype=dtype)
     zero = jnp.zeros((), dtype=dtype)
-    diff = jnp.abs(gen_block[:, None, :] - ref_block[None, :, :])
+    g_nan = jnp.isnan(gen_block)[:, None, :]
+    r_nan = jnp.isnan(ref_block)[None, :, :]
+    both_nan = g_nan & r_nan
+    one_nan = g_nan ^ r_nan
+    safe_g = jnp.where(g_nan, zero, gen_block[:, None, :])
+    safe_r = jnp.where(r_nan, zero, ref_block[None, :, :])
+    diff = jnp.abs(safe_g - safe_r)
     numeric = jnp.minimum(diff / safe_range[None, None, :], one)
     exact = (diff != zero).astype(dtype)
-    return jnp.mean(jnp.where(is_exact[None, None, :], exact, numeric), axis=-1)
+    finite_dist = jnp.where(is_exact[None, None, :], exact, numeric)
+    col_dist = jnp.where(both_nan, zero, jnp.where(one_nan, one, finite_dist))
+    pair_dist = jnp.mean(col_dist, axis=-1)
+    col_equal = both_nan | ((~one_nan) & (safe_g == safe_r))
+    pair_equal = jnp.all(col_equal, axis=-1)
+    return pair_dist, pair_equal
 
 
-def _closest_record_distances_with_ranges(
+def _closest_record_search_with_ranges(
     reference: jax.Array,
     generated: jax.Array,
     *,
     ranges: jax.Array,
     categorical: jax.Array | None,
     chunk_size: int | None,
-) -> jax.Array:
-    """Per-record closest distance using precomputed column ranges and 2D tiling."""
+) -> tuple[jax.Array, jax.Array]:
+    """Per-record closest distance and exact-match flags via 2D tiling."""
     dtype = reference.dtype
-    is_exact = ranges == jnp.zeros((), dtype=dtype)
+    is_exact = (ranges == jnp.zeros((), dtype=dtype)) | ~jnp.isfinite(ranges)
     if categorical is not None:
         is_exact = is_exact | categorical
     safe_range = jnp.where(is_exact, jnp.ones_like(ranges), ranges)
@@ -283,10 +314,10 @@ def _closest_record_distances_with_ranges(
     n_gen, n_features = generated.shape
     n_ref = reference.shape[0]
     if chunk_size is None or (chunk_size >= n_gen and chunk_size >= n_ref):
-        return jnp.min(
-            _record_block_distances(generated, reference, is_exact=is_exact, safe_range=safe_range),
-            axis=-1,
+        dists, matches = _record_block_distances_and_matches(
+            generated, reference, is_exact=is_exact, safe_range=safe_range
         )
+        return jnp.min(dists, axis=-1), jnp.any(matches, axis=-1)
 
     rq = min(chunk_size, n_gen)
     rr = min(chunk_size, n_ref)
@@ -319,24 +350,32 @@ def _closest_record_distances_with_ranges(
     valid_blocks = ref_valid.reshape(nr, rr)
     sentinel = jnp.asarray(2.0, dtype=dtype)
 
-    def _one_query_block(gen_blk: jax.Array) -> jax.Array:
+    def _one_query_block(gen_blk: jax.Array) -> tuple[jax.Array, jax.Array]:
         @jax.checkpoint
         def _step_ref(
-            best: jax.Array, ref_and_valid: tuple[jax.Array, jax.Array]
-        ) -> tuple[jax.Array, None]:
+            carry: tuple[jax.Array, jax.Array], ref_and_valid: tuple[jax.Array, jax.Array]
+        ) -> tuple[tuple[jax.Array, jax.Array], None]:
+            best_dist, has_match = carry
             ref_blk, rv_blk = ref_and_valid
-            dists = _record_block_distances(
+            dists, matches = _record_block_distances_and_matches(
                 gen_blk, ref_blk, is_exact=is_exact, safe_range=safe_range
             )
             dists = jnp.where(rv_blk[None, :], dists, sentinel)
-            return jnp.minimum(best, jnp.min(dists, axis=-1)), None
+            matches = matches & rv_blk[None, :]
+            return (
+                jnp.minimum(best_dist, jnp.min(dists, axis=-1)),
+                has_match | jnp.any(matches, axis=-1),
+            ), None
 
-        init = jnp.full((rq,), sentinel, dtype=dtype)
-        best, _ = jax.lax.scan(_step_ref, init, (ref_blocks, valid_blocks))
-        return best
+        init = (
+            jnp.full((rq,), sentinel, dtype=dtype),
+            jnp.zeros((rq,), dtype=jnp.bool_),
+        )
+        (best_dist, has_match), _ = jax.lax.scan(_step_ref, init, (ref_blocks, valid_blocks))
+        return best_dist, has_match
 
-    out = jax.lax.map(_one_query_block, gen_blocks)
-    return out.reshape(nq * rq)[:n_gen]
+    out_dists, out_matches = jax.lax.map(_one_query_block, gen_blocks)
+    return out_dists.reshape(nq * rq)[:n_gen], out_matches.reshape(nq * rq)[:n_gen]
 
 
 def closest_record_distances(  # noqa: DOC502  # raised by _prepare_feature_arrays / helpers
@@ -351,10 +390,12 @@ def closest_record_distances(  # noqa: DOC502  # raised by _prepare_feature_arra
     Computes the mixed-type Gower / SDMetrics per-column distance across the full
     record:
 
-    - Numeric columns with positive reference range ``range_ref = max(ref) - min(ref)``
+    - Numeric columns with positive reference range ``range_ref = nanmax(ref) - nanmin(ref)``
       contribute ``min(|x - y| / range_ref, 1.0)``, scaled from ``reference`` only.
     - Numeric columns with zero reference range and columns flagged in ``categorical``
       contribute ``0.0`` on exact equality and ``1.0`` otherwise.
+    - Missing values (``NaN``) follow SDMetrics ``dcr_utils._process_dcr_chunk``: both
+      missing scores ``0.0``, exactly one missing scores ``1.0``.
     - Per-column distances are averaged over all columns, so every record distance lies
       in ``[0, 1]`` independently of column count.
 
@@ -363,8 +404,7 @@ def closest_record_distances(  # noqa: DOC502  # raised by _prepare_feature_arra
     independent of table size.
 
     Note:
-        Direction: HIGHER (0.0 = generated record equals a reference record in every
-        column).
+        Direction: HIGHER (0.0 = generated record has zero distance to a reference record).
         Range: [0, 1] per record.
         Caveat: Distance-to-closest-record metrics are empirical similarity checks, not
         privacy guarantees (Yao et al. 2025, arXiv:2505.01524).
@@ -389,14 +429,15 @@ def closest_record_distances(  # noqa: DOC502  # raised by _prepare_feature_arra
     valid_chunk = check_batch_size(chunk_size)
     ref_arr, gen_arr = _prepare_feature_arrays(reference, generated)
     cat_mask = _validate_categorical_mask(categorical, ref_arr.shape[1])
-    ranges = jnp.max(ref_arr, axis=0) - jnp.min(ref_arr, axis=0)
-    return _closest_record_distances_with_ranges(
+    ranges = _column_ranges(ref_arr)
+    distances, _ = _closest_record_search_with_ranges(
         ref_arr,
         gen_arr,
         ranges=ranges,
         categorical=cat_mask,
         chunk_size=valid_chunk,
     )
+    return distances
 
 
 def distance_to_closest_record(  # noqa: DOC502  # raised by closest_record_distances
@@ -439,7 +480,7 @@ def distance_to_closest_record(  # noqa: DOC502  # raised by closest_record_dist
     )
 
 
-def memorization_rate(  # noqa: DOC502  # raised by closest_record_distances
+def memorization_rate(  # noqa: DOC502  # raised by _prepare_feature_arrays / helpers
     real: ArrayLike,
     generated: ArrayLike,
     *,
@@ -448,9 +489,10 @@ def memorization_rate(  # noqa: DOC502  # raised by closest_record_distances
 ) -> jax.Array:
     """Fraction of generated records that exactly match a real record in every column.
 
-    Computed as ``mean(closest_record_distances(...) == 0)`` over the whole record:
-    because every per-column distance is non-negative and zero only on exact column
-    equality, zero record distance holds if and only if every column matches.
+    Decided from per-column equality (including both-missing ``NaN`` cells, matching
+    SDMetrics ``NewRowSynthesis`` / ``dcr_utils``) carried in the same 2D-tiled pass as
+    :func:`closest_record_distances`, rather than testing ``d == 0`` on the float distance
+    (which can underflow to zero when ``|x - y| / range_ref`` is below subnormal range).
 
     Note:
         Direction: LOWER (0.0 = no generated record duplicates a real record).
@@ -473,10 +515,18 @@ def memorization_rate(  # noqa: DOC502  # raised by closest_record_distances
         TypeError: If ``chunk_size`` is not ``None`` and not a plain integer.
         ValueError: If inputs are incompatible, empty, or have zero columns.
     """
-    distances = closest_record_distances(
-        real, generated, categorical=categorical, chunk_size=chunk_size
+    valid_chunk = check_batch_size(chunk_size)
+    ref_arr, gen_arr = _prepare_feature_arrays(real, generated)
+    cat_mask = _validate_categorical_mask(categorical, ref_arr.shape[1])
+    ranges = _column_ranges(ref_arr)
+    _, exact_matches = _closest_record_search_with_ranges(
+        ref_arr,
+        gen_arr,
+        ranges=ranges,
+        categorical=cat_mask,
+        chunk_size=valid_chunk,
     )
-    return jnp.mean((distances == jnp.zeros((), dtype=distances.dtype)).astype(distances.dtype))
+    return jnp.mean(exact_matches.astype(ref_arr.dtype))
 
 
 def dcr_share(  # noqa: DOC502, DOC503  # TypeError raised by check_batch_size
@@ -551,11 +601,11 @@ def dcr_share(  # noqa: DOC502, DOC503  # TypeError raised by check_batch_size
         )
         raise ValueError(msg)
     cat_mask = _validate_categorical_mask(categorical, n_features)
-    train_ranges = jnp.max(train_arr, axis=0) - jnp.min(train_arr, axis=0)
-    d_train = _closest_record_distances_with_ranges(
+    train_ranges = _column_ranges(train_arr)
+    d_train, _ = _closest_record_search_with_ranges(
         train_arr, gen_arr, ranges=train_ranges, categorical=cat_mask, chunk_size=valid_chunk
     )
-    d_holdout = _closest_record_distances_with_ranges(
+    d_holdout, _ = _closest_record_search_with_ranges(
         holdout_arr, gen_arr, ranges=train_ranges, categorical=cat_mask, chunk_size=valid_chunk
     )
     dtype = train_arr.dtype

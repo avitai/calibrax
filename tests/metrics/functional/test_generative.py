@@ -152,6 +152,47 @@ class TestPrivacy:
         generated = jnp.array([[1.0, 2.0], [9.0, 9.0], [3.0, 4.0], [0.0, 0.0]])
         assert memorization_rate(real_records, generated) == pytest.approx(0.5, abs=1e-6)
 
+    def test_memorization_rate_does_not_underflow_small_numeric_gap(self) -> None:
+        # |1e-20 - 0.0| / 1e30 underflows to 0.0 in float32, yet no generated row equals
+        # any reference row; exact-match must read per-column equality, not d == 0.
+        ref = jnp.array([[0.0], [1e30]], dtype=jnp.float32)
+        gen = jnp.array([[1e-20]], dtype=jnp.float32)
+        assert memorization_rate(ref, gen) == pytest.approx(0.0, abs=1e-6)
+        assert memorization_rate(ref, gen, chunk_size=1) == pytest.approx(0.0, abs=1e-6)
+        assert float(jax.jit(memorization_rate)(ref, gen)) == pytest.approx(0.0, abs=1e-6)
+
+    def test_missing_values_follow_sdmetrics_rules(self) -> None:
+        # One NaN in a reference cell must not poison column ranges or finite rows.
+        ref = jnp.array([[0.0, 0.0], [1.0, jnp.nan], [2.0, 2.0]], dtype=jnp.float32)
+        gen = jnp.array([[0.0, 0.0], [2.0, 2.0]], dtype=jnp.float32)
+        np.testing.assert_allclose(
+            np.asarray(closest_record_distances(ref, gen)),
+            np.array([0.0, 0.0], dtype=np.float32),
+            atol=1e-6,
+        )
+        assert distance_to_closest_record(ref, gen) == pytest.approx(0.0, abs=1e-6)
+        assert memorization_rate(ref, gen) == pytest.approx(1.0, abs=1e-6)
+
+        # Both missing -> 0.0 (and counts as column match); one missing -> 1.0 (not a match).
+        ref_nan = jnp.array([[0.0, jnp.nan], [2.0, 2.0]], dtype=jnp.float32)
+        gen_nan = jnp.array([[0.0, jnp.nan], [0.0, 1.0], [2.0, jnp.nan]], dtype=jnp.float32)
+        np.testing.assert_allclose(
+            np.asarray(closest_record_distances(ref_nan, gen_nan)),
+            np.array([0.0, 0.5, 0.5], dtype=np.float32),
+            atol=1e-6,
+        )
+        assert memorization_rate(ref_nan, gen_nan) == pytest.approx(1.0 / 3.0, abs=1e-6)
+
+        # All-NaN reference column: both-NaN scores 0, finite vs NaN scores 1.
+        ref_all_nan = jnp.array([[0.0, jnp.nan], [2.0, jnp.nan]], dtype=jnp.float32)
+        gen_all_nan = jnp.array([[0.0, jnp.nan], [0.0, 5.0]], dtype=jnp.float32)
+        np.testing.assert_allclose(
+            np.asarray(closest_record_distances(ref_all_nan, gen_all_nan)),
+            np.array([0.0, 0.5], dtype=np.float32),
+            atol=1e-6,
+        )
+        assert memorization_rate(ref_all_nan, gen_all_nan) == pytest.approx(0.5, abs=1e-6)
+
     def test_zero_columns_and_zero_rows_raise_value_error(self) -> None:
         empty_cols = jnp.zeros((4, 0), dtype=jnp.float32)
         empty_rows = jnp.zeros((0, 3), dtype=jnp.float32)

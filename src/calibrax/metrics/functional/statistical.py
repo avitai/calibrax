@@ -433,16 +433,25 @@ def concordance_correlation(
     return nan_when_empty(2.0 * cov / (denom + _EPSILON), w)
 
 
+# Minimum sample count for a defined sample Pearson correlation.
+_MIN_CORRELATION_SAMPLES = 2
+
+
 def _pearson_correlation_matrix(matrix: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Compute the feature Pearson correlation matrix and per-column validity mask.
 
-    Constant or non-finite columns are zeroed before the matrix product so both
-    the correlation matrix and its reverse-mode gradients stay finite everywhere;
-    callers mask out invalid columns using the returned boolean vector.
+    Constancy is decided by exact column equality (``max == min`` per column, matching
+    ``scipy.stats.pearsonr``) rather than centred sum of squares, so repeated non-dyadic
+    values (such as ``0.1`` in float32) are always recognised as constant regardless of
+    row count. Constant or non-finite columns are zeroed before the matrix product so both
+    the correlation matrix and its reverse-mode gradients stay finite everywhere; callers
+    mask out invalid columns using the returned boolean vector.
     """
+    all_finite = jnp.all(jnp.isfinite(matrix), axis=0)
+    non_constant = jnp.max(matrix, axis=0) != jnp.min(matrix, axis=0)
     centered = matrix - jnp.mean(matrix, axis=0, keepdims=True)
     sum_sq = jnp.sum(jnp.square(centered), axis=0)
-    valid = (sum_sq > 0.0) & jnp.isfinite(sum_sq)
+    valid = all_finite & non_constant & (sum_sq > 0.0) & jnp.isfinite(sum_sq)
     safe_std = jnp.where(valid, safe_root(sum_sq), jnp.ones_like(sum_sq))
     zero = jnp.zeros((), dtype=matrix.dtype)
     normed = jnp.where(valid[None, :], centered / safe_std[None, :], zero)
@@ -492,8 +501,8 @@ def correlation_preservation(real: ArrayLike, generated: ArrayLike) -> jax.Array
     n_features = real_matrix.shape[1]
     if (
         n_features < _MIN_CORRELATED_FEATURES
-        or real_matrix.shape[0] < _MIN_CORRELATED_FEATURES
-        or generated_matrix.shape[0] < _MIN_CORRELATED_FEATURES
+        or real_matrix.shape[0] < _MIN_CORRELATION_SAMPLES
+        or generated_matrix.shape[0] < _MIN_CORRELATION_SAMPLES
     ):
         return jnp.array(jnp.nan, dtype=out_dtype)
 
