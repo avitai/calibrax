@@ -27,6 +27,7 @@ from calibrax.metrics._utils import (
     _EPSILON,
     _FEATURE_MATRIX_NDIM,
     _MIN_CORRELATED_FEATURES,
+    _promote_working_float,
     _SERIES_NDIM,
     nan_when_empty,
     safe_root,
@@ -432,30 +433,52 @@ def concordance_correlation(
     return nan_when_empty(2.0 * cov / (denom + _EPSILON), w)
 
 
+def _pearson_correlation_matrix(matrix: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Compute the feature Pearson correlation matrix and per-column validity mask.
+
+    Constant or non-finite columns are zeroed before the matrix product so both
+    the correlation matrix and its reverse-mode gradients stay finite everywhere;
+    callers mask out invalid columns using the returned boolean vector.
+    """
+    centered = matrix - jnp.mean(matrix, axis=0, keepdims=True)
+    sum_sq = jnp.sum(jnp.square(centered), axis=0)
+    valid = (sum_sq > 0.0) & jnp.isfinite(sum_sq)
+    safe_std = jnp.where(valid, safe_root(sum_sq), jnp.ones_like(sum_sq))
+    zero = jnp.zeros((), dtype=matrix.dtype)
+    normed = jnp.where(valid[None, :], centered / safe_std[None, :], zero)
+    corr = jnp.clip(normed.T @ normed, -1.0, 1.0)
+    return corr, valid
+
+
 def correlation_preservation(real: ArrayLike, generated: ArrayLike) -> jax.Array:
     """How closely generated data reproduces the feature correlations of real data.
 
-    One minus the mean absolute difference of the two Pearson correlation
-    matrices over their off-diagonal entries, clipped to ``[0, 1]``. A constant
-    feature has an undefined correlation, which counts as zero.
+    Scores each off-diagonal feature pair as ``1 - |r_real - r_generated| / 2``
+    (SDMetrics ``CorrelationSimilarity``), which lies in ``[0, 1]`` with ``1.0``
+    for identical correlations, ``0.5`` when a unit correlation collapses to zero,
+    and ``0.0`` for opposite signs. Any pair involving a constant or non-finite
+    column in either dataset has an undefined correlation and is omitted from the
+    average; when fewer than two features exist, fewer than two samples are
+    provided, or no off-diagonal pair is defined, returns ``NaN``.
 
     Note:
         Direction: HIGHER (1.0 = identical correlation structure).
-        Range: [0, 1].
+        Range: [0, 1]; ``NaN`` when no off-diagonal feature pair is defined.
 
     Args:
         real: Real records with shape ``(n_real, n_features)``.
         generated: Generated records with shape ``(n_generated, n_features)``.
 
     Returns:
-        Scalar preservation score as a JAX array; ``1.0`` below two features.
+        Scalar preservation score as a JAX array, or ``NaN`` when undefined.
 
     Raises:
         ValueError: If either input is not two-dimensional or the feature
             dimensions differ.
     """
-    real_matrix = jnp.asarray(real, dtype=jnp.float32)
-    generated_matrix = jnp.asarray(generated, dtype=jnp.float32)
+    real_matrix, generated_matrix = _promote_working_float(
+        jnp.asarray(real), jnp.asarray(generated)
+    )
     if real_matrix.ndim != _FEATURE_MATRIX_NDIM or generated_matrix.ndim != _FEATURE_MATRIX_NDIM:
         msg = f"records must be 2-dimensional, got {real_matrix.shape} and {generated_matrix.shape}"
         raise ValueError(msg)
@@ -465,16 +488,33 @@ def correlation_preservation(real: ArrayLike, generated: ArrayLike) -> jax.Array
             f"{real_matrix.shape[1]} != {generated_matrix.shape[1]}"
         )
         raise ValueError(msg)
+    out_dtype = real_matrix.dtype
     n_features = real_matrix.shape[1]
-    if n_features < _MIN_CORRELATED_FEATURES:
-        return jnp.asarray(1.0, dtype=jnp.float32)
-    real_corr = jnp.nan_to_num(jnp.corrcoef(real_matrix, rowvar=False))
-    generated_corr = jnp.nan_to_num(jnp.corrcoef(generated_matrix, rowvar=False))
-    off_diagonal = 1.0 - jnp.eye(n_features)
-    mean_abs_diff = jnp.sum(jnp.abs(real_corr - generated_corr) * off_diagonal) / jnp.sum(
+    if (
+        n_features < _MIN_CORRELATED_FEATURES
+        or real_matrix.shape[0] < _MIN_CORRELATED_FEATURES
+        or generated_matrix.shape[0] < _MIN_CORRELATED_FEATURES
+    ):
+        return jnp.array(jnp.nan, dtype=out_dtype)
+
+    real_corr, valid_real = _pearson_correlation_matrix(real_matrix)
+    generated_corr, valid_gen = _pearson_correlation_matrix(generated_matrix)
+
+    off_diagonal = ~jnp.eye(n_features, dtype=jnp.bool_)
+    defined = (
         off_diagonal
+        & valid_real[:, None]
+        & valid_real[None, :]
+        & valid_gen[:, None]
+        & valid_gen[None, :]
     )
-    return 1.0 - jnp.clip(mean_abs_diff, 0.0, 1.0)
+    pair_scores = 1.0 - jnp.abs(real_corr - generated_corr) / 2.0
+    weights = defined.astype(out_dtype)
+    total_weight = jnp.sum(weights)
+    safe_total = jnp.where(total_weight > 0.0, total_weight, jnp.ones((), dtype=out_dtype))
+    zero = jnp.zeros((), dtype=out_dtype)
+    mean_score = jnp.sum(jnp.where(defined, pair_scores, zero)) / safe_total
+    return nan_when_empty(mean_score, weights)
 
 
 def autocorrelation(series: ArrayLike, *, max_lag: int) -> jax.Array:

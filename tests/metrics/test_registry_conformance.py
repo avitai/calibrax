@@ -351,6 +351,14 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         ),
         {"threshold": 0.0, "num_bins": 5},
     ),
+    "dcr_share": lambda: (
+        (
+            _f32(_Stream.rng.normal(size=(_N, 3))),
+            _f32(_Stream.rng.normal(size=(_N, 3)) + 0.25),
+            _f32(_Stream.rng.normal(size=(_N, 3)) + 0.5),
+        ),
+        {},
+    ),
 }
 
 
@@ -408,7 +416,7 @@ def _close(a: object, b: object) -> bool:
 
 
 def test_every_registered_metric_is_covered() -> None:
-    assert len(ENTRIES) == 177
+    assert len(ENTRIES) == 178
     stale = sorted(set(FIXTURES) - set(IDS))
     assert stale == [], f"fixtures for unregistered metrics: {stale}"
 

@@ -103,6 +103,8 @@ from calibrax.metrics.functional.forecasting import (
     variogram_score,
 )
 from calibrax.metrics.functional.generative import (
+    closest_record_distances,
+    dcr_share,
     density_weighted_precision,
     density_weighted_recall,
     distance_to_closest_record,
@@ -277,6 +279,7 @@ __all__ = [
     "chi2_confidence_interval",
     "chi_squared_divergence",
     "classwise_ece",
+    "closest_record_distances",
     "cohen_kappa",
     "concordance_correlation",
     "conditional_entropy",
@@ -287,6 +290,7 @@ __all__ = [
     "cross_entropy",
     "crps",
     "davies_bouldin_score",
+    "dcr_share",
     "delta_auprc",
     "demographic_parity_ratio",
     "density_weighted_precision",

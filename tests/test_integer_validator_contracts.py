@@ -8,7 +8,13 @@ import pytest
 
 from calibrax.metrics.functional._unbalanced_sinkhorn import unbalanced_sinkhorn_plan
 from calibrax.metrics.functional.calibration import exceedance_calibration
-from calibrax.metrics.functional.generative import inception_score_per_split
+from calibrax.metrics.functional.generative import (
+    closest_record_distances,
+    dcr_share,
+    distance_to_closest_record,
+    inception_score_per_split,
+    memorization_rate,
+)
 from calibrax.metrics.functional.seismic import seismic_unbalanced_ot_misfit
 from calibrax.metrics.functional.statistical import autocorrelation
 from calibrax.profiling.timing import compare_calls, time_calls, TimingCollector
@@ -230,3 +236,25 @@ def test_generative_statistical_and_dm_integer_validation() -> None:
     dm_py = diebold_mariano_test(losses_a, losses_b, horizon=2)
     assert np.isfinite(dm_py.statistic)
     assert dm_np.statistic == dm_py.statistic
+
+    real = jnp.array([[0.0, 1.0], [2.0, 3.0]], dtype=jnp.float32)
+    gen = jnp.array([[1.0, 2.0], [2.0, 3.0]], dtype=jnp.float32)
+    for fn in (closest_record_distances, distance_to_closest_record, memorization_rate):
+        with pytest.raises(TypeError, match="batch_size"):
+            fn(real, gen, chunk_size=True)
+        with pytest.raises(TypeError, match="batch_size"):
+            fn(real, gen, chunk_size=1.5)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="batch_size"):
+            fn(real, gen, chunk_size=0)
+        assert jnp.array_equal(
+            fn(real, gen, chunk_size=np.int64(1)),  # type: ignore[arg-type]
+            fn(real, gen, chunk_size=1),
+        )
+    with pytest.raises(TypeError, match="batch_size"):
+        dcr_share(real, real, gen, chunk_size=True)
+    with pytest.raises(ValueError, match="batch_size"):
+        dcr_share(real, real, gen, chunk_size=0)
+    assert jnp.array_equal(
+        dcr_share(real, real, gen, chunk_size=np.int64(1)),  # type: ignore[arg-type]
+        dcr_share(real, real, gen, chunk_size=1),
+    )
