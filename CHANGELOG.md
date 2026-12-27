@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.42] - 2026-12-27
+
 ### Added
 
 - `calibrax.metrics.functional.generative`: added `closest_record_distances` (2D-tiled
@@ -15,6 +17,13 @@ and uses semantic versioning while the public API stabilizes.
   `reference` only via non-missing ranges) and `dcr_share`
   (holdout DCR share `mean(d_train < d_holdout) + mean(d_train == d_holdout) / 2` using
   training column ranges, registered in `MetricRegistry` under `"generative"`) (#151).
+
+### Changed
+
+- Dependencies: capped `jax>=0.12.1,<0.12.2`, `jaxlib>=0.12.1,<0.12.2`, and
+  `jax[cuda12]>=0.12.1,<0.12.2` until a `flax` release ships commit `b3243f77` for
+  `google/flax#5709` (tracked in `avitai/substrax#186`), and added the unlocked
+  `verify-fresh-install` wheel-import gate to `.github/workflows/publish.yml`.
 
 ### Breaking
 
