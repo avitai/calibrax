@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -48,15 +49,38 @@ def test_manual_release_target_generates_release_notes() -> None:
 
 
 def test_publish_pypi_waits_for_manual_release_creation() -> None:
-    """Manual generated-release publishing must wait for release creation."""
+    """Manual generated-release publishing must wait for release creation and fresh-install."""
     workflow = _load_publish_workflow()
 
     publish_job = workflow["jobs"]["publish-pypi"]  # type: ignore[index]
     condition = publish_job["if"]
 
-    assert publish_job["needs"] == ["build", "create-github-release"]
+    assert publish_job["needs"] == ["build", "verify-fresh-install", "create-github-release"]
     assert "github.event.inputs.target == 'github-release'" in condition
     assert "needs.create-github-release.result == 'success'" in condition
+    assert "needs.verify-fresh-install.result == 'success'" in condition
+
+
+def test_publish_workflow_verifies_unlocked_fresh_wheel_install() -> None:
+    """Publish must test the built wheel in an isolated, lockfile-free environment before upload."""
+    workflow = _load_publish_workflow()
+    jobs: dict[str, Any] = workflow["jobs"]  # type: ignore[assignment]
+    verify = jobs["verify-fresh-install"]
+
+    needs_verify = verify["needs"]
+    assert ({needs_verify} if isinstance(needs_verify, str) else set(needs_verify)) == {"build"}
+    assert not any(
+        str(step.get("uses", "")).startswith("actions/checkout@") for step in verify["steps"]
+    )
+    run_scripts = "\n".join(str(step.get("run", "")) for step in verify["steps"])
+    assert "uv run --isolated --no-project --no-config" in run_scripts
+    assert "import calibrax" in run_scripts
+    assert "from flax import nnx" in run_scripts
+
+    for downstream in ("create-github-release", "publish-testpypi", "publish-pypi"):
+        raw_needs = jobs[downstream]["needs"]
+        downstream_needs = {raw_needs} if isinstance(raw_needs, str) else set(raw_needs)
+        assert "verify-fresh-install" in downstream_needs, downstream
 
 
 def test_releasing_docs_describe_generated_release_note_automation() -> None:
