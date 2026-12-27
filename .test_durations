@@ -3368,6 +3368,8 @@
   "tests/test_metric_registry_state.py::test_a_built_in_replaced_inside_is_restored_after": 0.0009314684999850442,
   "tests/test_metric_registry_state.py::test_a_metric_registered_inside_is_gone_after": 0.001115258499979177,
   "tests/test_metric_registry_state.py::test_the_names_and_their_order_are_restored": 0.0010661449999673778,
+  "tests/test_package.py::test_jax_dependency_is_capped_below_0_12_2_until_flax_fix_ships": 0.01,
+  "tests/test_package.py::test_publish_workflow_verifies_unlocked_fresh_wheel_install": 0.01,
   "tests/test_package.py::test_the_version_is_a_release_string": 0.00116857399998338,
   "tests/test_package.py::test_the_version_is_the_installed_distributions": 0.0133705355000302,
   "tests/test_package.py::test_the_version_is_the_one_pyproject_declares": 0.004335644999997612,
