@@ -6,6 +6,8 @@ all metric modules. Private module — not part of the public API.
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike, DTypeLike
@@ -41,7 +43,36 @@ __all__ = [
     "safe_norm",
     "safe_root",
     "scaled_norm",
+    "relative_l2_norm_ratio",
 ]
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("axis",))
+def relative_l2_norm_ratio(
+    predictions: jax.Array,
+    targets: jax.Array,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+) -> jax.Array:
+    """Scale-independent ``||predictions - targets||_2 / ||targets||_2`` with ``NaN`` at zero.
+
+    Scales the numerator and denominator norms independently via
+    :func:`substrax.math.scaled_norm` so neither overflows nor underflows even when
+    ``predictions`` and ``targets`` differ by many orders of magnitude, and divides via
+    :func:`substrax.math.safe_divide` with ``fill_value=jnp.nan`` so a zero-norm target
+    returns ``NaN`` with finite zero gradient.
+
+    Args:
+        predictions: Floating-point prediction array.
+        targets: Floating-point target array matching ``predictions.shape``.
+        axis: Axis or axes to reduce for each norm; ``None`` reduces all elements.
+
+    Returns:
+        Relative L2 norm ratio array, with ``NaN`` where ``||targets||_2 == 0``.
+    """
+    diff_norm = scaled_norm(predictions - targets, axis=axis)
+    target_norm = scaled_norm(targets, axis=axis)
+    return safe_divide(diff_norm, target_norm, fill_value=jnp.nan)
 
 
 def _shape_mismatch_message(predictions: jax.Array, targets: jax.Array) -> str:

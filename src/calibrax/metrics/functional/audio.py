@@ -13,11 +13,15 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.signal import stft as jax_stft
 from jax.typing import ArrayLike
-from substrax.math import safe_hypot, scaled_norm
-from substrax.solver import nan_when_false
+from substrax.math import safe_hypot
 from substrax.validation import validate_positive_int
 
-from calibrax.metrics._utils import _EPSILON, _prepare_arrays, _promote_working_float
+from calibrax.metrics._utils import (
+    _EPSILON,
+    _prepare_arrays,
+    _promote_working_float,
+    relative_l2_norm_ratio,
+)
 
 
 _DEFAULT_STFT_N_FFT = 1024
@@ -36,17 +40,24 @@ def spectral_convergence(  # noqa: DOC502, DOC503  # raised by _prepare_arrays /
 
     Computes the Frobenius-norm ratio over short-time Fourier transform (STFT)
     magnitude spectrograms (Arik et al. 2018, *Fast Spectrogram Inversion using
-    Multi-head Convolutional Neural Networks*, arXiv:1808.06719, Eq. 1;
-    ``auraloss`` ``SpectralConvergenceLoss``; ``ParallelWaveGAN``
-    ``SpectralConvergenceLoss``):
+    Multi-head Convolutional Neural Networks*, arXiv:1808.06719, Eq. 1):
 
     ``|| |STFT(targets)| - |STFT(predictions)| ||_F / || |STFT(targets)| ||_F``.
 
-    Both spectrogram magnitudes (via :func:`substrax.math.safe_hypot`) and
-    Frobenius norms (via :func:`substrax.math.scaled_norm`) are evaluated without
-    additive epsilon bias or intermediate square overflow/underflow. Returns
-    ``NaN`` when the reference spectrogram norm is zero. For batched inputs of
-    shape ``(..., length)``, per-signal ratios are averaged with
+    The defaults (``n_fft=1024``, ``hop_length=256``, periodic ``"hann"`` window,
+    reflect-padded ``boundary="even"`` and ``padded=False``) match ``auraloss``
+    ``STFTLoss`` (``fft_size=1024``, ``hop_size=256``, ``win_length=1024``) and
+    the ``torch.stft(..., center=True, pad_mode="reflect")`` framing used by
+    ``auraloss`` and ``ParallelWaveGAN`` ``SpectralConvergenceLoss``.
+
+    Unlike ``auraloss`` and ``ParallelWaveGAN``, which clamp squared magnitudes
+    at ``1e-8`` / ``1e-7`` and therefore return a finite value on silent
+    references, this metric read-out intentionally returns ``NaN`` when the
+    reference spectrogram norm is zero (matching Calibrax's rule for undefined
+    statistics). Both Frobenius norms are scaled independently via
+    :func:`substrax.math.scaled_norm` and divided via
+    :func:`substrax.math.safe_divide` with ``fill_value=jnp.nan``. For batched
+    inputs of shape ``(..., length)``, per-signal ratios are averaged with
     :func:`jax.numpy.mean` so any silent reference propagates ``NaN``; use
     :func:`jax.vmap` for per-signal values.
 
@@ -56,7 +67,7 @@ def spectral_convergence(  # noqa: DOC502, DOC503  # raised by _prepare_arrays /
         targets: Target real waveform array matching ``predictions.shape``.
         n_fft: FFT frame size for ``jax.scipy.signal.stft`` (at least ``2``).
         hop_length: Hop size between adjacent STFT frames in ``[1, n_fft]``.
-            Defaults to ``max(1, n_fft // 4)``.
+            Defaults to ``max(1, n_fft // 4)`` (``256`` when ``n_fft=1024``).
         window: Window name accepted by ``jax.scipy.signal.stft``.
 
     Returns:
@@ -97,18 +108,26 @@ def spectral_convergence(  # noqa: DOC502, DOC503  # raised by _prepare_arrays /
 
     pred, target = _promote_working_float(pred_raw, tgt_raw)
     noverlap = n_fft_int - hop_int
-    _, _, pred_stft = jax_stft(pred, window=window, nperseg=n_fft_int, noverlap=noverlap)
-    _, _, tgt_stft = jax_stft(target, window=window, nperseg=n_fft_int, noverlap=noverlap)
+    _, _, pred_stft = jax_stft(
+        pred,
+        window=window,
+        nperseg=n_fft_int,
+        noverlap=noverlap,
+        boundary="even",
+        padded=False,
+    )
+    _, _, tgt_stft = jax_stft(
+        target,
+        window=window,
+        nperseg=n_fft_int,
+        noverlap=noverlap,
+        boundary="even",
+        padded=False,
+    )
 
     pred_mag = safe_hypot(jnp.real(pred_stft), jnp.imag(pred_stft))
     tgt_mag = safe_hypot(jnp.real(tgt_stft), jnp.imag(tgt_stft))
-
-    diff_norm = scaled_norm(tgt_mag - pred_mag, axis=(-2, -1))
-    tgt_norm = scaled_norm(tgt_mag, axis=(-2, -1))
-
-    is_zero = tgt_norm == jnp.zeros((), dtype=tgt_norm.dtype)
-    safe_denom = jnp.where(is_zero, jnp.ones_like(tgt_norm), tgt_norm)
-    per_signal = nan_when_false(~is_zero, diff_norm / safe_denom)
+    per_signal = relative_l2_norm_ratio(pred_mag, tgt_mag, axis=(-2, -1))
     return per_signal if pred.ndim == 1 else jnp.mean(per_signal)
 
 
