@@ -312,6 +312,12 @@ def test_fid_raw_image_end_to_end_matches_pytorch_fid() -> None:
         generated=jnp.asarray(set_b_f64, dtype=jnp.float32),
     )
     fid32_val = fid_e2e.compute()["fid"]
+    fid_loaded = FIDMetric(load_backbone=True, resize=True, normalize=True)
+    fid_loaded.update(
+        real=jnp.asarray(set_a_f64, dtype=jnp.float32),
+        generated=jnp.asarray(set_b_f64, dtype=jnp.float32),
+    )
+    assert fid_loaded.compute()["fid"] == fid32_val
     # Compare float64 factored FID against the exact float64 factored FID of pytorch-fid's
     # pool3 features (pytorch-fid's scipy.linalg.sqrtm on rank-3 2048x2048 covariances adds
     # ~1.45e-5 O(sqrt(u_f64)) noise from the 2045 zero eigenvalues), and compare float32
@@ -344,6 +350,9 @@ def test_inception_score_raw_image_end_to_end_matches_pytorch_fid() -> None:
     is_metric = InceptionScoreMetric(feature_extractor=extractor, resize=False, normalize=True)
     is_metric.update(images=images)
     got_is = is_metric.compute()["inception_score"]
+    is_loaded = InceptionScoreMetric(load_backbone=True, resize=False, normalize=True)
+    is_loaded.update(images=images)
+    assert is_loaded.compute()["inception_score"] == got_is
     with jax.enable_x64(True):
 
         def _is_f64(probs: jax.Array) -> jax.Array:

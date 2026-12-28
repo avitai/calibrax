@@ -202,6 +202,7 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         *,
         feature_dim: int = 2048,
         feature_extractor: InceptionV3Features | Callable[[jax.Array], jax.Array] | None = None,
+        load_backbone: bool = False,
         resize: bool = True,
         normalize: bool = True,
         weights_path: str | Path | None = None,
@@ -211,22 +212,33 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         Args:
             feature_dim: Expected dimensionality of features.
             feature_extractor: Optional feature extractor for raw 4D image inputs.
-                When ``None`` and raw images are passed, a pretrained
-                :class:`InceptionV3Features` backbone is loaded on first image use.
+            load_backbone: If ``True`` and ``feature_extractor`` is ``None``,
+                load a pretrained :class:`InceptionV3Features` backbone at
+                construction for raw 4D image evaluation. Default ``False``
+                keeps pre-extracted feature evaluation lightweight.
             resize: Resize raw images to ``(299, 299)`` using bilinear interpolation
                 with ``antialias=False`` (matching ``pytorch-fid``
                 ``F.interpolate(..., mode="bilinear", align_corners=False)``;
                 results differ from ``clean-fid`` antialiased resizing,
                 Parmar et al., CVPR 2022).
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
-            weights_path: Optional local InceptionV3 checkpoint path for offline use.
+            weights_path: Optional local InceptionV3 checkpoint path for offline use
+                when ``load_backbone=True``.
         """
         super().__init__(name="fid")
         self._feature_dim = feature_dim
-        self._feature_extractor = feature_extractor
+        if feature_extractor is not None:
+            self._feature_extractor: (
+                InceptionV3Features | Callable[[jax.Array], jax.Array] | None
+            ) = feature_extractor
+        elif load_backbone:
+            self._feature_extractor = InceptionV3Features(
+                pretrained=True, weights_path=weights_path
+            )
+        else:
+            self._feature_extractor = None
         self._resize = resize
         self._normalize = normalize
-        self._weights_path = weights_path
         self._real_features: list[jax.Array] = []
         self._gen_features: list[jax.Array] = []
 
@@ -235,30 +247,32 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         self._real_features = []
         self._gen_features = []
 
-    def _get_extractor(self) -> InceptionV3Features | Callable[[jax.Array], jax.Array]:
-        """Return the configured feature extractor, loading InceptionV3 on demand."""
-        if self._feature_extractor is None:
-            self._feature_extractor = InceptionV3Features(
-                pretrained=True, weights_path=self._weights_path
-            )
-        return self._feature_extractor
-
     def _extract_features(self, **kwargs: ArrayLike) -> dict[str, jax.Array]:
         """Extract or pass through features.
 
-        Accepts either 4D raw channels-last RGB images (extracted via
-        :class:`InceptionV3Features`) or 2D pre-extracted feature matrices.
+        Accepts either 4D raw channels-last RGB images (using the extractor
+        configured at construction) or 2D pre-extracted feature matrices.
 
         Args:
             **kwargs: Must include "real" and "generated" arrays.
 
         Returns:
             Dict with "real" and "generated" feature arrays.
+
+        Raises:
+            RuntimeError: If raw 4D images are passed when no feature extractor
+                was attached at construction (pass ``load_backbone=True`` or
+                ``feature_extractor=...`` to ``FIDMetric(...)``).
         """
         real = jnp.asarray(kwargs["real"])
         generated = jnp.asarray(kwargs["generated"])
         if real.ndim > _FEATURE_MATRIX_NDIM or generated.ndim > _FEATURE_MATRIX_NDIM:
-            extractor = self._get_extractor()
+            extractor = self._feature_extractor
+            if extractor is None:
+                raise RuntimeError(
+                    "FIDMetric requires a feature extractor for raw images; pass "
+                    "load_backbone=True or feature_extractor=... at construction."
+                )
             if real.ndim > _FEATURE_MATRIX_NDIM:
                 real = _extract_inception_features(
                     extractor, real, resize=self._resize, normalize=self._normalize
@@ -315,6 +329,7 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
         self,
         *,
         feature_extractor: InceptionV3Features | Callable[[jax.Array], jax.Array] | None = None,
+        load_backbone: bool = False,
         resize: bool = True,
         normalize: bool = True,
         weights_path: str | Path | None = None,
@@ -324,32 +339,37 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
         Args:
             feature_extractor: Optional InceptionV3 classifier or callable
                 returning class probabilities from raw 4D RGB images.
+            load_backbone: If ``True`` and ``feature_extractor`` is ``None``,
+                load a pretrained :class:`InceptionV3Features` backbone at
+                construction for raw 4D image evaluation. Default ``False``
+                keeps pre-computed class-probability evaluation lightweight.
             resize: Resize raw images to ``(299, 299)`` using bilinear interpolation
                 with ``antialias=False`` (matching ``pytorch-fid``
                 ``F.interpolate(..., mode="bilinear", align_corners=False)``;
                 results differ from ``clean-fid`` antialiased resizing,
                 Parmar et al., CVPR 2022).
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
-            weights_path: Optional local InceptionV3 checkpoint path for offline use.
+            weights_path: Optional local InceptionV3 checkpoint path for offline use
+                when ``load_backbone=True``.
         """
         super().__init__(name="inception_score")
-        self._feature_extractor = feature_extractor
+        if feature_extractor is not None:
+            self._feature_extractor: (
+                InceptionV3Features | Callable[[jax.Array], jax.Array] | None
+            ) = feature_extractor
+        elif load_backbone:
+            self._feature_extractor = InceptionV3Features(
+                pretrained=True, weights_path=weights_path
+            )
+        else:
+            self._feature_extractor = None
         self._resize = resize
         self._normalize = normalize
-        self._weights_path = weights_path
         self._all_probs: list[jax.Array] = []
 
     def reset(self) -> None:
         """Reset accumulated probabilities."""
         self._all_probs = []
-
-    def _get_extractor(self) -> InceptionV3Features | Callable[[jax.Array], jax.Array]:
-        """Return the configured classifier, loading InceptionV3 on demand."""
-        if self._feature_extractor is None:
-            self._feature_extractor = InceptionV3Features(
-                pretrained=True, weights_path=self._weights_path
-            )
-        return self._feature_extractor
 
     def _extract_features(self, **kwargs: ArrayLike) -> jax.Array:
         """Extract or pass through class probabilities.
@@ -364,6 +384,9 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
         Raises:
             ValueError: If neither ``probabilities`` nor ``images`` is provided,
                 or if both are provided simultaneously.
+            RuntimeError: If ``images`` is passed when no feature extractor was
+                attached at construction (pass ``load_backbone=True`` or
+                ``feature_extractor=...`` to ``InceptionScoreMetric(...)``).
         """
         has_probs = "probabilities" in kwargs
         has_images = "images" in kwargs
@@ -371,9 +394,15 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
             raise ValueError("Specify exactly one of 'probabilities' or 'images'.")
         if has_probs:
             return jnp.asarray(kwargs["probabilities"])
+        extractor = self._feature_extractor
+        if extractor is None:
+            raise RuntimeError(
+                "InceptionScoreMetric requires a feature extractor for raw images; pass "
+                "load_backbone=True or feature_extractor=... at construction."
+            )
         images = jnp.asarray(kwargs["images"])
         return _extract_inception_probabilities(
-            self._get_extractor(), images, resize=self._resize, normalize=self._normalize
+            extractor, images, resize=self._resize, normalize=self._normalize
         )
 
     def _accumulate(self, features: jax.Array) -> None:

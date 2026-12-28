@@ -71,6 +71,13 @@ class TestFIDMetric:
         fid = FIDMetric()
         assert isinstance(fid, StatefulMetricProtocol)
 
+    def test_raw_images_without_extractor_raises_runtime_error(self) -> None:
+        fid = FIDMetric()
+        imgs = jnp.zeros((2, 32, 32, 3), dtype=jnp.float32)
+        with pytest.raises(RuntimeError, match="load_backbone=True") as exc_info:
+            fid.update(real=imgs, generated=imgs)
+        assert "feature_extractor=" in str(exc_info.value)
+
 
 class TestInceptionScoreMetric:
     """Tests for InceptionScoreMetric."""
@@ -121,6 +128,13 @@ class TestInceptionScoreMetric:
     def test_conforms_to_protocol(self) -> None:
         is_metric = InceptionScoreMetric()
         assert isinstance(is_metric, StatefulMetricProtocol)
+
+    def test_raw_images_without_extractor_raises_runtime_error(self) -> None:
+        is_metric = InceptionScoreMetric()
+        imgs = jnp.zeros((2, 32, 32, 3), dtype=jnp.float32)
+        with pytest.raises(RuntimeError, match="load_backbone=True") as exc_info:
+            is_metric.update(images=imgs)
+        assert "feature_extractor=" in str(exc_info.value)
 
 
 class TestLPIPSMetric:

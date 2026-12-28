@@ -9,6 +9,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics.plugins.image.FIDMetric` and `InceptionScoreMetric`: require the InceptionV3
+  feature extractor to be configured at construction (`load_backbone=True` or
+  `feature_extractor=...`), removing implicit first-use backbone loading from `_extract_features`
+  so all three image plugin metrics follow one fixed-structure policy (#156).
 - `calibrax.metrics.plugins.image.LPIPSMetric`: require the feature extractor to be configured at
   construction (`load_backbone=True` or `feature_extractor=...`) so module structure stays fixed
   after initialization and behaves identically eagerly and under `jax.jit`/`nnx.jit`. Removed
