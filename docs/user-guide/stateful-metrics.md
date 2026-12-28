@@ -90,9 +90,10 @@ fid.reset()  # Ready for next evaluation
 
 !!! note "Feature Extraction"
 
-    `FIDMetric` accepts pre-extracted features (2D arrays) or raw images.
-    For raw images, install `calibrax[image]` for InceptionV3 backbone
-    support. In testing, pass pre-extracted features directly.
+    `FIDMetric` and `InceptionScoreMetric` accept pre-extracted features or
+    class probabilities (2D arrays) by default without loading InceptionV3.
+    For raw 4D RGB images, install `calibrax[vision]` and attach the backbone
+    at construction with `load_backbone=True` or `feature_extractor=...`.
 
 ### Plotting Computed Values
 
