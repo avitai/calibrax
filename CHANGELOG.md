@@ -9,6 +9,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics.functional.audio.spectral_convergence`: replaced the whole-signal complex
+  `rfft` + `_EPSILON` formula with the published STFT magnitude-spectrogram Frobenius-norm ratio
+  `|| |STFT(targets)| - |STFT(predictions)| ||_F / || |STFT(targets)| ||_F` (Arik et al. 2018,
+  arXiv:1808.06719, Eq. 1) via `jax.scipy.signal.stft` (`n_fft=1024`, `hop_length=None`
+  defaulting to `max(1, n_fft // 4)`, `window="hann"`), using `substrax.math.safe_hypot` and
+  `substrax.math.scaled_norm` (preserving exact `1.0` for silent predictions against `1e-6` and
+  `1e-30` references), returning `NaN` via `substrax.solver.nan_when_false` when the reference
+  spectrogram norm is zero, propagating `NaN` across batched `jnp.mean` (use `jax.vmap` for
+  per-signal values), raising `ValueError` for `length < n_fft` or invalid STFT parameters, and
+  updating the registry entry to `is_symmetric=False` (#154).
+- `calibrax.metrics.functional.generative.dcr_share`: now raises `ValueError` naming both sample
+  counts when `train.shape[0] != holdout.shape[0]`, enforcing the equal-size split precondition
+  required for the calibrated `0.5` baseline (#154).
 - `calibrax.metrics.plugins.image.FIDMetric` and `InceptionScoreMetric`: require the InceptionV3
   feature extractor to be configured at construction (`load_backbone=True` or
   `feature_extractor=...`), removing implicit first-use backbone loading from `_extract_features`
