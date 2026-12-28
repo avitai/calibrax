@@ -78,6 +78,12 @@ class TestFIDMetric:
             fid.update(real=imgs, generated=imgs)
         assert "feature_extractor=" in str(exc_info.value)
 
+    def test_conflicting_constructor_arguments_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="weights_path"):
+            FIDMetric(weights_path="fake_inception.pth")
+        with pytest.raises(ValueError, match="load_backbone"):
+            FIDMetric(feature_extractor=lambda x: x, load_backbone=True)
+
 
 class TestInceptionScoreMetric:
     """Tests for InceptionScoreMetric."""
@@ -136,6 +142,12 @@ class TestInceptionScoreMetric:
             is_metric.update(images=imgs)
         assert "feature_extractor=" in str(exc_info.value)
 
+    def test_conflicting_constructor_arguments_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="weights_path"):
+            InceptionScoreMetric(weights_path="fake_inception.pth")
+        with pytest.raises(ValueError, match="load_backbone"):
+            InceptionScoreMetric(feature_extractor=lambda x: x, load_backbone=True)
+
 
 class TestLPIPSMetric:
     """Tests for LPIPSMetric."""
@@ -151,6 +163,16 @@ class TestLPIPSMetric:
     def test_has_learned_weights(self) -> None:
         lpips = LPIPSMetric(rngs=nnx.Rngs(0))
         assert len(lpips._layer_weights) == 5  # Default 5 VGG layers
+
+    def test_conflicting_constructor_arguments_raise_value_error(self) -> None:
+        with pytest.raises(ValueError, match="weights_path"):
+            LPIPSMetric(backbone="squeeze", weights_path="fake_squeeze.safetensors")
+
+        class _DummyExtractor(nnx.Module):
+            pass
+
+        with pytest.raises(ValueError, match="load_backbone"):
+            LPIPSMetric(backbone="squeeze", feature_extractor=_DummyExtractor(), load_backbone=True)
 
     def test_inherits_nnx_mode_switching(self) -> None:
         """nnx.Module provides train() for mode switching."""

@@ -175,6 +175,38 @@ def _extract_inception_probabilities(
     return jnp.asarray(extractor(images))
 
 
+def _resolve_feature_extractor[T](
+    metric_name: str,
+    *,
+    feature_extractor: T | None,
+    load_backbone: bool,
+    weights_path: str | Path | None,
+    load_fn: Callable[[], T],
+) -> T | None:
+    """Validate extractor constructor arguments and resolve the configured backbone."""
+    if load_backbone and feature_extractor is not None:
+        raise ValueError(
+            f"{metric_name} cannot accept both load_backbone=True and feature_extractor=..."
+        )
+    if weights_path is not None and not load_backbone:
+        raise ValueError(f"{metric_name} requires load_backbone=True when weights_path is given.")
+    if feature_extractor is not None:
+        return feature_extractor
+    if load_backbone:
+        return load_fn()
+    return None
+
+
+def _require_feature_extractor[T](metric_name: str, extractor: T | None) -> T:
+    """Return the configured feature extractor or raise if none was attached at construction."""
+    if extractor is None:
+        raise RuntimeError(
+            f"{metric_name} requires a feature extractor for raw images; pass "
+            "load_backbone=True or feature_extractor=... at construction."
+        )
+    return extractor
+
+
 class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
     """Frechet Inception Distance using TensorFlow 2015-12-05 InceptionV3 features.
 
@@ -197,7 +229,7 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         >>> result = fid.compute()  # {"fid": 12.5}
     """
 
-    def __init__(
+    def __init__(  # noqa: DOC502  # raised by _resolve_feature_extractor
         self,
         *,
         feature_dim: int = 2048,
@@ -224,19 +256,22 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
             weights_path: Optional local InceptionV3 checkpoint path for offline use
                 when ``load_backbone=True``.
+
+        Raises:
+            ValueError: If ``load_backbone=True`` is combined with ``feature_extractor``,
+                or ``weights_path`` is supplied without ``load_backbone=True``.
         """
         super().__init__(name="fid")
         self._feature_dim = feature_dim
-        if feature_extractor is not None:
-            self._feature_extractor: (
-                InceptionV3Features | Callable[[jax.Array], jax.Array] | None
-            ) = feature_extractor
-        elif load_backbone:
-            self._feature_extractor = InceptionV3Features(
-                pretrained=True, weights_path=weights_path
+        self._feature_extractor: InceptionV3Features | Callable[[jax.Array], jax.Array] | None = (
+            _resolve_feature_extractor(
+                "FIDMetric",
+                feature_extractor=feature_extractor,
+                load_backbone=load_backbone,
+                weights_path=weights_path,
+                load_fn=lambda: InceptionV3Features(pretrained=True, weights_path=weights_path),
             )
-        else:
-            self._feature_extractor = None
+        )
         self._resize = resize
         self._normalize = normalize
         self._real_features: list[jax.Array] = []
@@ -247,7 +282,7 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         self._real_features = []
         self._gen_features = []
 
-    def _extract_features(self, **kwargs: ArrayLike) -> dict[str, jax.Array]:
+    def _extract_features(self, **kwargs: ArrayLike) -> dict[str, jax.Array]:  # noqa: DOC502  # raised by _require_feature_extractor
         """Extract or pass through features.
 
         Accepts either 4D raw channels-last RGB images (using the extractor
@@ -267,12 +302,7 @@ class FIDMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         real = jnp.asarray(kwargs["real"])
         generated = jnp.asarray(kwargs["generated"])
         if real.ndim > _FEATURE_MATRIX_NDIM or generated.ndim > _FEATURE_MATRIX_NDIM:
-            extractor = self._feature_extractor
-            if extractor is None:
-                raise RuntimeError(
-                    "FIDMetric requires a feature extractor for raw images; pass "
-                    "load_backbone=True or feature_extractor=... at construction."
-                )
+            extractor = _require_feature_extractor("FIDMetric", self._feature_extractor)
             if real.ndim > _FEATURE_MATRIX_NDIM:
                 real = _extract_inception_features(
                     extractor, real, resize=self._resize, normalize=self._normalize
@@ -325,7 +355,7 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
         >>> result = is_metric.compute()  # {"inception_score": 8.5}
     """
 
-    def __init__(
+    def __init__(  # noqa: DOC502  # raised by _resolve_feature_extractor
         self,
         *,
         feature_extractor: InceptionV3Features | Callable[[jax.Array], jax.Array] | None = None,
@@ -351,18 +381,21 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
             normalize: Map raw images from ``[0, 1]`` to ``[-1, 1]`` before InceptionV3.
             weights_path: Optional local InceptionV3 checkpoint path for offline use
                 when ``load_backbone=True``.
+
+        Raises:
+            ValueError: If ``load_backbone=True`` is combined with ``feature_extractor``,
+                or ``weights_path`` is supplied without ``load_backbone=True``.
         """
         super().__init__(name="inception_score")
-        if feature_extractor is not None:
-            self._feature_extractor: (
-                InceptionV3Features | Callable[[jax.Array], jax.Array] | None
-            ) = feature_extractor
-        elif load_backbone:
-            self._feature_extractor = InceptionV3Features(
-                pretrained=True, weights_path=weights_path
+        self._feature_extractor: InceptionV3Features | Callable[[jax.Array], jax.Array] | None = (
+            _resolve_feature_extractor(
+                "InceptionScoreMetric",
+                feature_extractor=feature_extractor,
+                load_backbone=load_backbone,
+                weights_path=weights_path,
+                load_fn=lambda: InceptionV3Features(pretrained=True, weights_path=weights_path),
             )
-        else:
-            self._feature_extractor = None
+        )
         self._resize = resize
         self._normalize = normalize
         self._all_probs: list[jax.Array] = []
@@ -371,7 +404,7 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
         """Reset accumulated probabilities."""
         self._all_probs = []
 
-    def _extract_features(self, **kwargs: ArrayLike) -> jax.Array:
+    def _extract_features(self, **kwargs: ArrayLike) -> jax.Array:  # noqa: DOC502, DOC503  # RuntimeError raised by _require_feature_extractor
         """Extract or pass through class probabilities.
 
         Args:
@@ -394,12 +427,7 @@ class InceptionScoreMetric(FrozenBackboneMetric[jax.Array]):
             raise ValueError("Specify exactly one of 'probabilities' or 'images'.")
         if has_probs:
             return jnp.asarray(kwargs["probabilities"])
-        extractor = self._feature_extractor
-        if extractor is None:
-            raise RuntimeError(
-                "InceptionScoreMetric requires a feature extractor for raw images; pass "
-                "load_backbone=True or feature_extractor=... at construction."
-            )
+        extractor = _require_feature_extractor("InceptionScoreMetric", self._feature_extractor)
         images = jnp.asarray(kwargs["images"])
         return _extract_inception_probabilities(
             extractor, images, resize=self._resize, normalize=self._normalize
@@ -490,7 +518,9 @@ class LPIPSMetric(LearnedMetric):
 
         Raises:
             ValueError: If backbone/channel arguments are invalid, ``eps <= 0``,
-                ``load_backbone=True`` without a named ``backbone``, or
+                ``load_backbone=True`` without a named ``backbone``,
+                ``load_backbone=True`` together with ``feature_extractor``,
+                ``weights_path`` without ``load_backbone=True``, or
                 ``pretrained=False`` is requested without ``rngs``.
         """
         super().__init__(name="lpips")
@@ -502,20 +532,21 @@ class LPIPSMetric(LearnedMetric):
         self._eps: float = float(eps)
         self.deterministic: bool = True
         self._calibrated: bool = False
-        if feature_extractor is not None:
-            self._feature_extractor: nnx.Module | None = nnx.data(feature_extractor)
-        elif load_backbone:
+
+        def _load_lpips() -> nnx.Module:
             if backbone is None:
                 raise ValueError("load_backbone=True requires a named backbone.")
-            self._feature_extractor = nnx.data(
-                load_lpips_backbone(
-                    backbone,
-                    pretrained=True,
-                    weights_path=weights_path,
-                )
+            return load_lpips_backbone(backbone, pretrained=True, weights_path=weights_path)
+
+        self._feature_extractor: nnx.Module | None = nnx.data(
+            _resolve_feature_extractor(
+                "LPIPSMetric",
+                feature_extractor=feature_extractor,
+                load_backbone=load_backbone,
+                weights_path=weights_path,
+                load_fn=_load_lpips,
             )
-        else:
-            self._feature_extractor = nnx.data(None)
+        )
         if pretrained and backbone is not None:
             self._layer_weights = nnx.List(
                 [nnx.Param(jnp.zeros((ch, 1), dtype=jnp.float32)) for ch in channels]
@@ -664,7 +695,7 @@ class LPIPSMetric(LearnedMetric):
             raise ValueError("LPIPSMetric requires at least one feature layer.")
         return total.astype(out_dtype)
 
-    def compute_from_images(
+    def compute_from_images(  # noqa: DOC502  # raised by _require_feature_extractor
         self,
         images_a: ArrayLike,
         images_b: ArrayLike,
@@ -691,12 +722,7 @@ class LPIPSMetric(LearnedMetric):
                 (pass ``load_backbone=True`` or ``feature_extractor=...`` to
                 ``LPIPSMetric(...)``).
         """
-        extractor = self._feature_extractor
-        if extractor is None:
-            raise RuntimeError(
-                "LPIPSMetric requires a feature extractor for raw images; pass "
-                "load_backbone=True or feature_extractor=... at construction."
-            )
+        extractor = _require_feature_extractor("LPIPSMetric", self._feature_extractor)
         scaled_a = scale_lpips_images(images_a, normalize=normalize)
         scaled_b = scale_lpips_images(images_b, normalize=normalize)
         features_a = extractor(scaled_a)
