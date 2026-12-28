@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Breaking
+
+- `calibrax.metrics.plugins.image.LPIPSMetric`: require the feature extractor to be configured at
+  construction (`load_backbone=True` or `feature_extractor=...`) so module structure stays fixed
+  after initialization and behaves identically eagerly and under `jax.jit`/`nnx.jit`. Removed
+  implicit backbone loading in `compute_from_images`, the `Tracer`-only refusal branch, and the
+  post-construction `load_backbone()` method; calling `compute_from_images` without an extractor
+  now raises the same `RuntimeError` in eager and traced execution (#156).
+
 ## [0.1.42] - 2026-12-27
 
 ### Added

@@ -205,7 +205,12 @@ weights are trainable.
 ```python
 from calibrax.metrics.plugins.image import LPIPSMetric
 
+# Pre-extracted feature space: loads only the linear calibration head
 lpips = LPIPSMetric(backbone="vgg")
+
+# For raw RGB images (compute_from_images / update(images_a=..., images_b=...)),
+# attach the backbone at construction with load_backbone=True or feature_extractor=...:
+# lpips_img = LPIPSMetric(backbone="vgg", load_backbone=True)
 
 # Per-layer VGG features: (batch, height, width, channels) matching (64, 128, 256, 512, 512)
 layer1_a, layer1_b = jnp.ones((4, 8, 8, 64)), jnp.ones((4, 8, 8, 64)) * 0.9

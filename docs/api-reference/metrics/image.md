@@ -16,8 +16,12 @@ Vendi Score -- all pure JAX with no external dependencies.
 
 FID, Inception Score, and LPIPS ship with built-in pretrained Flax NNX vision
 backbones (`AlexNetFeatures`, `VGG16Features`, `SqueezeNetFeatures`, and
-`InceptionV3Features`) whose ImageNet checkpoints are cached on first use with
-SHA-256 verification and zero-pickle loading.
+`InceptionV3Features`) whose ImageNet checkpoints are cached with SHA-256
+verification and zero-pickle loading. For raw-image evaluation with
+`LPIPSMetric`, attach the backbone at construction via `load_backbone=True` or
+`feature_extractor=...`; default construction loads only the calibration head
+for feature-space evaluation and keeps module structure fixed under JAX/NNX
+transforms.
 
 ```python
 from calibrax.metrics.plugins.image import (
