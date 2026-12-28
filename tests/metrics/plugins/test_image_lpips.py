@@ -353,15 +353,28 @@ def test_lpips_transforms_jit_vmap_grad_jvp_and_nnx_jit() -> None:
 
 
 @pytest.mark.parametrize("backbone", ["alex", "vgg", "squeeze"])
-def test_lpips_end_to_end_matches_torchvision_lpips_float64(backbone: LPIPSBackbone) -> None:
-    """End-to-end LPIPSMetric image evaluation matches float64 lpips 0.1.4 and gives 0 on equal."""
+@pytest.mark.parametrize("attach_mode", ["load_backbone", "feature_extractor", "nnx_jit"])
+def test_lpips_end_to_end_matches_torchvision_lpips_float64(
+    backbone: LPIPSBackbone, attach_mode: str
+) -> None:
+    """End-to-end LPIPSMetric matches float64 lpips 0.1.4 with fixed NNX structure."""
     fixture = np.load(_VISION_FIXTURE_PATH, allow_pickle=False)
     img_a = jnp.asarray(fixture["lpips_img_a"], dtype=jnp.float32)
     img_b = jnp.asarray(fixture["lpips_img_b"], dtype=jnp.float32)
     expected = fixture[f"lpips_{backbone}_expected"]
     assert expected.dtype == np.float64
 
-    metric = LPIPSMetric(backbone=backbone, load_backbone=True)
+    eager = LPIPSMetric(backbone=backbone, load_backbone=True)
+    if attach_mode == "feature_extractor":
+        metric = LPIPSMetric(
+            backbone=backbone,
+            feature_extractor=load_lpips_backbone(backbone, pretrained=True),
+        )
+    else:
+        metric = eager
+
+    graphdef_before = nnx.graphdef(metric)
+
     with jax.enable_x64(True):
         metric64 = LPIPSMetric(
             backbone=backbone,
@@ -377,30 +390,66 @@ def test_lpips_end_to_end_matches_torchvision_lpips_float64(backbone: LPIPSBackb
             )
         )
 
+    def _eval(m: LPIPSMetric, a: jax.Array, b: jax.Array, *, normalize: bool) -> jax.Array:
+        if attach_mode == "nnx_jit":
+            return nnx.jit(lambda mod, x, y: mod.compute_from_images(x, y, normalize=normalize))(
+                m, a, b
+            )
+        return m.compute_from_images(a, b, normalize=normalize)
+
     with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
-        got = metric.compute_from_images(img_a, img_b, normalize=False)
+        got = _eval(metric, img_a, img_b, normalize=False)
+        assert nnx.graphdef(metric) == graphdef_before
         assert got.shape == expected.shape
         assert got.dtype == jnp.float32
         assert_forward_error(
             got,
             expected,
             condition=cond,
-            what=f"LPIPS end-to-end {backbone} vs float64 lpips 0.1.4",
+            what=f"LPIPS end-to-end {backbone} ({attach_mode}) vs float64 lpips 0.1.4",
         )
 
-        identical = metric.compute_from_images(img_a, img_a, normalize=False)
+        if attach_mode == "feature_extractor":
+            got_eager = eager.compute_from_images(img_a, img_b, normalize=False)
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(got_eager))
+
+        identical = _eval(metric, img_a, img_a, normalize=False)
         assert float(jnp.max(jnp.abs(identical))) == 0.0
 
         # [0, 1] inputs with normalize=True match [-1, 1] inputs.
         img_a_01 = (img_a + jnp.float32(1.0)) * jnp.float32(0.5)
         img_b_01 = (img_b + jnp.float32(1.0)) * jnp.float32(0.5)
-        got_norm = metric.compute_from_images(img_a_01, img_b_01, normalize=True)
+        got_norm = _eval(metric, img_a_01, img_b_01, normalize=True)
         assert_forward_error(
             got_norm,
             expected,
             condition=cond,
-            what=f"LPIPS end-to-end {backbone} normalize=True",
+            what=f"LPIPS end-to-end {backbone} ({attach_mode}) normalize=True",
         )
+
+
+def test_lpips_without_extractor_raises_identical_error_eager_jit_and_nnx_jit() -> None:
+    """LPIPSMetric without an extractor raises the same error eagerly, under jit, and nnx.jit."""
+    img_a = jnp.zeros((1, 64, 64, 3), dtype=jnp.float32)
+    img_b = jnp.zeros((1, 64, 64, 3), dtype=jnp.float32)
+    metric = LPIPSMetric(backbone="squeeze")
+    graphdef_before = nnx.graphdef(metric)
+
+    with pytest.raises(RuntimeError) as exc_eager:
+        metric.compute_from_images(img_a, img_b, normalize=False)
+
+    with pytest.raises(RuntimeError) as exc_jit:
+        jax.jit(lambda a, b: metric.compute_from_images(a, b, normalize=False))(img_a, img_b)
+
+    with pytest.raises(RuntimeError) as exc_nnx_jit:
+        nnx.jit(lambda m, a, b: m.compute_from_images(a, b, normalize=False))(metric, img_a, img_b)
+
+    msg_eager = str(exc_eager.value)
+    assert msg_eager == str(exc_jit.value)
+    assert msg_eager == str(exc_nnx_jit.value)
+    assert "load_backbone=True" in msg_eager
+    assert "feature_extractor=" in msg_eager
+    assert nnx.graphdef(metric) == graphdef_before
 
 
 def test_lpips_squeezenet_even_spatial_ceil_mode_matches_float64() -> None:

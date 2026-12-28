@@ -15,8 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
-from jax.core import Tracer
-from jax.typing import ArrayLike, DTypeLike
+from jax.typing import ArrayLike
 from substrax.math import safe_norm, working_float_dtype
 
 from calibrax.metrics._utils import _FEATURE_MATRIX_NDIM
@@ -453,9 +452,12 @@ class LPIPSMetric(LearnedMetric):
             feature_extractor: Optional Flax NNX feature extractor module for
                 end-to-end raw image evaluation via :meth:`compute_from_images`.
             load_backbone: If ``True`` and ``feature_extractor`` is ``None``,
-                eagerly load the pretrained torchvision backbone for ``backbone``
-                so ``nnx.jit`` and ``jax.jit`` can trace directly from the first call.
-            weights_path: Optional local backbone checkpoint path for offline use.
+                load the pretrained torchvision backbone for ``backbone`` at
+                construction so raw-image calls (``compute_from_images`` or
+                ``update(images_a=..., images_b=...)``) work eagerly and under
+                ``jax.jit`` and ``nnx.jit`` with a fixed NNX module structure.
+            weights_path: Optional local backbone checkpoint path for offline use
+                when ``load_backbone=True``.
 
         Raises:
             ValueError: If backbone/channel arguments are invalid, ``eps <= 0``,
@@ -469,21 +471,22 @@ class LPIPSMetric(LearnedMetric):
         self._backbone: LPIPSBackbone | None = backbone
         self._feature_channels: tuple[int, ...] = channels
         self._eps: float = float(eps)
-        self._weights_path: str | Path | None = weights_path
         self.deterministic: bool = True
         self._calibrated: bool = False
         if feature_extractor is not None:
-            self._feature_extractor: nnx.Module | None = feature_extractor
+            self._feature_extractor: nnx.Module | None = nnx.data(feature_extractor)
         elif load_backbone:
             if backbone is None:
                 raise ValueError("load_backbone=True requires a named backbone.")
-            self._feature_extractor = load_lpips_backbone(
-                backbone,
-                pretrained=True,
-                weights_path=weights_path,
+            self._feature_extractor = nnx.data(
+                load_lpips_backbone(
+                    backbone,
+                    pretrained=True,
+                    weights_path=weights_path,
+                )
             )
         else:
-            self._feature_extractor = None
+            self._feature_extractor = nnx.data(None)
         if pretrained and backbone is not None:
             self._layer_weights = nnx.List(
                 [nnx.Param(jnp.zeros((ch, 1), dtype=jnp.float32)) for ch in channels]
@@ -632,31 +635,6 @@ class LPIPSMetric(LearnedMetric):
             raise ValueError("LPIPSMetric requires at least one feature layer.")
         return total.astype(out_dtype)
 
-    def load_backbone(
-        self, *, weights_path: str | Path | None = None, dtype: DTypeLike | None = None
-    ) -> nnx.Module:
-        """Load and attach the pretrained feature extractor for ``self.backbone``.
-
-        Args:
-            weights_path: Optional local checkpoint path for offline use.
-            dtype: Optional compute dtype override.
-
-        Returns:
-            The attached feature extractor module.
-
-        Raises:
-            ValueError: If ``self.backbone`` is ``None``.
-        """
-        if self._backbone is None:
-            raise ValueError("Cannot load a pretrained backbone when backbone=None.")
-        self._feature_extractor = load_lpips_backbone(
-            self._backbone,
-            pretrained=True,
-            weights_path=self._weights_path if weights_path is None else weights_path,
-            dtype=dtype,
-        )
-        return self._feature_extractor
-
     def compute_from_images(
         self,
         images_a: ArrayLike,
@@ -666,8 +644,9 @@ class LPIPSMetric(LearnedMetric):
     ) -> jax.Array:
         """Compute end-to-end per-sample LPIPS distances directly from RGB images.
 
-        Applies :func:`scale_lpips_images`, extracts backbone feature maps, and
-        evaluates :meth:`compute_per_sample`.
+        Applies :func:`scale_lpips_images`, extracts backbone feature maps using
+        the extractor configured at construction, and evaluates
+        :meth:`compute_per_sample`.
 
         Args:
             images_a: Channels-last RGB images of shape ``(B, H, W, 3)`` or
@@ -679,18 +658,16 @@ class LPIPSMetric(LearnedMetric):
             Per-sample LPIPS distances of shape ``(B,)`` or scalar ``()``.
 
         Raises:
-            RuntimeError: If no feature extractor is attached when called inside
-                a JAX trace (pass ``load_backbone=True`` or call :meth:`load_backbone`
-                before tracing).
+            RuntimeError: If no feature extractor was attached at construction
+                (pass ``load_backbone=True`` or ``feature_extractor=...`` to
+                ``LPIPSMetric(...)``).
         """
         extractor = self._feature_extractor
         if extractor is None:
-            if isinstance(images_a, Tracer) or isinstance(images_b, Tracer):
-                raise RuntimeError(
-                    "LPIPSMetric backbone is not loaded; pass load_backbone=True, "
-                    "supply feature_extractor=..., or call load_backbone() before tracing."
-                )
-            extractor = self.load_backbone()
+            raise RuntimeError(
+                "LPIPSMetric requires a feature extractor for raw images; pass "
+                "load_backbone=True or feature_extractor=... at construction."
+            )
         scaled_a = scale_lpips_images(images_a, normalize=normalize)
         scaled_b = scale_lpips_images(images_b, normalize=normalize)
         features_a = extractor(scaled_a)
