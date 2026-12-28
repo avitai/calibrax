@@ -106,10 +106,8 @@ def test_a_masked_relative_l2_error_selects_each_input_once() -> None:
 
     def minimal(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:
         field = keep[:, None]
-        return reduce_values(
-            per_sample_relative_l2(jnp.where(field, p, 0.0), jnp.where(field, t, 0.0)),
-            mask=keep,
-        )
+        per_sample = per_sample_relative_l2(jnp.where(field, p, 0.0), jnp.where(field, t, 0.0))
+        return reduce_values(jnp.where(keep, per_sample, 0.0), mask=keep)
 
     def metric(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:
         return relative_l2_error(p, t, mask=keep)
