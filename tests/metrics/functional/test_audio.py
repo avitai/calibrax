@@ -8,7 +8,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from scipy.signal import stft as scipy_stft
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics import MetricRegistry
@@ -19,6 +18,24 @@ from calibrax.metrics.functional.audio import (
 )
 
 
+def _numpy_reflect_stft_mag(
+    signal: np.ndarray, *, n_fft: int = 1024, hop_length: int = 256
+) -> np.ndarray:
+    """Float64 NumPy reference matching torch.stft(center=True, pad_mode='reflect') framing."""
+    x = np.asarray(signal, dtype=np.float64)
+    pad = n_fft // 2
+    pad_width = [(0, 0)] * (x.ndim - 1) + [(pad, pad)]
+    padded = np.pad(x, pad_width, mode="reflect")
+    # Periodic Hann window matching torch.hann_window(n_fft, periodic=True) and scipy get_window.
+    window = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / n_fft)
+    n_frames = 1 + (padded.shape[-1] - n_fft) // hop_length
+    frames = np.stack(
+        [padded[..., i * hop_length : i * hop_length + n_fft] * window for i in range(n_frames)],
+        axis=-2,
+    )
+    return np.abs(np.fft.rfft(frames, axis=-1))
+
+
 def _stft_sc_float64(
     predictions: jax.Array,
     targets: jax.Array,
@@ -26,12 +43,22 @@ def _stft_sc_float64(
     n_fft: int,
     hop_length: int,
 ) -> jax.Array:
-    """Float64 JAX STFT magnitude-spectrogram spectral convergence (Arik et al. 2018 Eq. 1)."""
+    """Float64 JAX STFT magnitude-spectrogram spectral convergence (torch framing)."""
     _, _, pred_z = jax.scipy.signal.stft(
-        predictions, window="hann", nperseg=n_fft, noverlap=n_fft - hop_length
+        predictions,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop_length,
+        boundary="even",
+        padded=False,
     )
     _, _, tgt_z = jax.scipy.signal.stft(
-        targets, window="hann", nperseg=n_fft, noverlap=n_fft - hop_length
+        targets,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop_length,
+        boundary="even",
+        padded=False,
     )
     pred_mag = jnp.abs(pred_z)
     tgt_mag = jnp.abs(tgt_z)
@@ -50,50 +77,82 @@ class TestSpectralConvergence:
         assert result.shape == ()
         assert float(result) == 0.0
 
-    def test_matches_scipy_stft_float64_reference_1d_and_batched(self) -> None:
+    def test_matches_numpy_reflect_pad_torch_framing_reference(self) -> None:
         rng = np.random.default_rng(154)
-        n_fft, hop_length = 512, 128
-        ramp = np.where(np.arange(4096) < 2048, 1.0, 3.0).astype(np.float32)
-        targets_np = rng.standard_normal((2, 4096)).astype(np.float32)
-        preds_np = (ramp * rng.standard_normal((2, 4096))).astype(np.float32)
+        n_samples = 16000
+        t = np.arange(n_samples, dtype=np.float64) / 16000.0
+        tone_tgt = np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+        tone_pred = (tone_tgt + 0.1 * rng.standard_normal(n_samples)).astype(np.float32)
 
-        # Independent float64 SciPy reference (Arik et al. 2018 Eq. 1).
-        _, _, tgt_stft = scipy_stft(
-            targets_np.astype(np.float64), window="hann", nperseg=n_fft, noverlap=n_fft - hop_length
-        )
-        _, _, pred_stft = scipy_stft(
-            preds_np.astype(np.float64), window="hann", nperseg=n_fft, noverlap=n_fft - hop_length
-        )
-        tgt_mag, pred_mag = np.abs(tgt_stft), np.abs(pred_stft)
-        per_sample_ref = np.linalg.norm(tgt_mag - pred_mag, axis=(-2, -1)) / np.linalg.norm(
-            tgt_mag, axis=(-2, -1)
-        )
-        expected_1d = float(per_sample_ref[0])
-        expected_batch = float(np.mean(per_sample_ref))
+        # Linear chirp vs 37-sample delayed chirp: sensitive to reflect vs zero-padded framing.
+        chirp_tgt = np.sin(2.0 * np.pi * (200.0 * t + 600.0 * t**2)).astype(np.float32)
+        chirp_pred = np.roll(chirp_tgt, 37)
 
-        with jax.enable_x64(True):
-            p64 = jnp.asarray(preds_np, dtype=jnp.float64)
-            t64 = jnp.asarray(targets_np, dtype=jnp.float64)
-            sc64 = functools.partial(_stft_sc_float64, n_fft=n_fft, hop_length=hop_length)
-            cond_1d = float(mixed_condition_number(sc64, p64[0], t64[0]))
-            cond_batch = float(mixed_condition_number(sc64, p64, t64))
+        noise_tgt = rng.standard_normal((2, n_samples)).astype(np.float32)
+        noise_pred = rng.standard_normal((2, n_samples)).astype(np.float32)
 
-        preds, targets = jnp.asarray(preds_np), jnp.asarray(targets_np)
-        got_1d = spectral_convergence(preds[0], targets[0], n_fft=n_fft, hop_length=hop_length)
-        got_batch = spectral_convergence(preds, targets, n_fft=n_fft, hop_length=hop_length)
+        for label, pred_np, tgt_np in (
+            ("tone vs noisy tone", tone_pred, tone_tgt),
+            ("chirp vs 37-sample delayed chirp", chirp_pred, chirp_tgt),
+            ("batched noise vs noise", noise_pred, noise_tgt),
+        ):
+            tgt_mag = _numpy_reflect_stft_mag(tgt_np, n_fft=1024, hop_length=256)
+            pred_mag = _numpy_reflect_stft_mag(pred_np, n_fft=1024, hop_length=256)
+            per_sample_ref = np.linalg.norm(tgt_mag - pred_mag, axis=(-2, -1)) / np.linalg.norm(
+                tgt_mag, axis=(-2, -1)
+            )
+            expected = float(np.mean(per_sample_ref))
 
-        assert_forward_error(
-            got_1d,
-            np.asarray(expected_1d, dtype=np.float64),
-            condition=cond_1d,
-            what="1D STFT spectral_convergence",
-        )
-        assert_forward_error(
-            got_batch,
-            np.asarray(expected_batch, dtype=np.float64),
-            condition=cond_batch,
-            what="batched STFT spectral_convergence",
-        )
+            with jax.enable_x64(True):
+                p64 = jnp.asarray(pred_np, dtype=jnp.float64)
+                t64 = jnp.asarray(tgt_np, dtype=jnp.float64)
+                sc64 = functools.partial(_stft_sc_float64, n_fft=1024, hop_length=256)
+                cond = float(mixed_condition_number(sc64, p64, t64))
+                got64 = spectral_convergence(p64, t64)
+                assert_forward_error(
+                    got64,
+                    np.asarray(expected, dtype=np.float64),
+                    condition=cond,
+                    what=f"float64 STFT spectral_convergence ({label})",
+                )
+
+            got32 = spectral_convergence(jnp.asarray(pred_np), jnp.asarray(tgt_np))
+            assert_forward_error(
+                got32,
+                np.asarray(expected, dtype=np.float64),
+                condition=cond,
+                what=f"float32 STFT spectral_convergence ({label})",
+            )
+
+    @pytest.mark.parametrize("scale", [0.0, 0.25, 2.5, -1.0])
+    def test_analytic_amplitude_scaling_identity(self, scale: float) -> None:
+        """|STFT(a * x)| = |a| * |STFT(x)| implies spectral_convergence(a * x, x) == |1 - |a||."""
+        rng = np.random.default_rng(155)
+        sig_np = rng.standard_normal(4096).astype(np.float32)
+        sig = jnp.asarray(sig_np, dtype=jnp.float32)
+        pred = jnp.asarray(scale, dtype=jnp.float32) * sig
+        expected = abs(1.0 - abs(scale))
+
+        got = spectral_convergence(pred, sig)
+        if expected == 0.0:
+            assert float(got) == 0.0
+        else:
+            with jax.enable_x64(True):
+                sc64 = functools.partial(_stft_sc_float64, n_fft=1024, hop_length=256)
+                cond = float(
+                    mixed_condition_number(
+                        sc64,
+                        jnp.asarray(scale, dtype=jnp.float64)
+                        * jnp.asarray(sig_np, dtype=jnp.float64),
+                        jnp.asarray(sig_np, dtype=jnp.float64),
+                    )
+                )
+            assert_forward_error(
+                got,
+                np.asarray(expected, dtype=np.float64),
+                condition=cond,
+                what=f"spectral_convergence({scale} * x, x) == |1 - |{scale}||",
+            )
 
     def test_silent_reference_returns_nan_and_quiet_reference_returns_exact_one(self) -> None:
         t = jnp.arange(2048, dtype=jnp.float32) / 16000.0
@@ -124,17 +183,35 @@ class TestSpectralConvergence:
         assert float(per_sample[0]) == 1.0
         assert bool(jnp.isnan(per_sample[1]))
 
-    def test_jit_vmap_grad_strict_promotion_and_float64(self) -> None:
+    def test_jit_vmap_scan_grad_strict_promotion_and_float64(self) -> None:
         rng = np.random.default_rng(7)
-        preds = jnp.asarray(rng.standard_normal(1024), dtype=jnp.float32)
-        targets = jnp.asarray(rng.standard_normal(1024), dtype=jnp.float32)
+        preds_np = rng.standard_normal(1024).astype(np.float32)
+        targets_np = rng.standard_normal(1024).astype(np.float32)
+        preds = jnp.asarray(preds_np, dtype=jnp.float32)
+        targets = jnp.asarray(targets_np, dtype=jnp.float32)
+
+        with jax.enable_x64(True):
+            p64 = jnp.asarray(preds_np, dtype=jnp.float64)
+            t64 = jnp.asarray(targets_np, dtype=jnp.float64)
+            pred_mag = _numpy_reflect_stft_mag(preds_np.astype(np.float64))
+            tgt_mag = _numpy_reflect_stft_mag(targets_np.astype(np.float64))
+            ref64 = np.float64(np.linalg.norm(tgt_mag - pred_mag) / np.linalg.norm(tgt_mag))
+            cond = float(
+                mixed_condition_number(
+                    functools.partial(_stft_sc_float64, n_fft=1024, hop_length=256),
+                    p64,
+                    t64,
+                )
+            )
+            out64 = spectral_convergence(p64, t64)
+            assert out64.dtype == jnp.float64
+            assert_forward_error(out64, ref64, condition=cond, what="float64 vs numpy reference")
 
         with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
             eager = spectral_convergence(preds, targets)
             jitted = jax.jit(spectral_convergence)(preds, targets)
-            assert_forward_error(
-                jitted, np.asarray(eager, dtype=np.float64), condition=1.0, what="jit parity"
-            )
+            assert_forward_error(eager, ref64, condition=cond, what="eager vs float64 reference")
+            assert_forward_error(jitted, ref64, condition=cond, what="jit vs float64 reference")
 
             grad_diff = jax.grad(spectral_convergence)(preds, targets)
             assert bool(jnp.all(jnp.isfinite(grad_diff)))
@@ -145,11 +222,27 @@ class TestSpectralConvergence:
             assert bool(jnp.all(jnp.isfinite(grad_same)))
             assert float(jnp.max(jnp.abs(grad_same))) == 0.0
 
-        with jax.enable_x64(True):
-            p64 = jnp.asarray(np.asarray(preds), dtype=jnp.float64)
-            t64 = jnp.asarray(np.asarray(targets), dtype=jnp.float64)
-            out64 = spectral_convergence(p64, t64)
-            assert out64.dtype == jnp.float64
+            # Scan accumulation over 3 scaled rows (0.5 each -> 1.5 total).
+            three_targets = jnp.stack([targets, targets, targets], axis=0)
+            three_preds = jnp.float32(0.5) * three_targets
+
+            def _scan_body(
+                acc: jax.Array, pair: tuple[jax.Array, jax.Array]
+            ) -> tuple[jax.Array, jax.Array]:
+                val = spectral_convergence(pair[0], pair[1])
+                return acc + val, val
+
+            scan_total, scan_rows = jax.lax.scan(
+                _scan_body, jnp.float32(0.0), (three_preds, three_targets)
+            )
+            assert scan_rows.shape == (3,)
+            assert float(scan_total) == 1.5
+
+        # Silent reference row: primal is NaN, gradient is finite and exactly 0.
+        silence = jnp.zeros_like(targets)
+        grad_silent = jax.grad(spectral_convergence)(preds, silence)
+        assert bool(jnp.all(jnp.isfinite(grad_silent)))
+        assert float(jnp.max(jnp.abs(grad_silent))) == 0.0
 
     def test_invalid_stft_parameters_and_short_signals_raise(self) -> None:
         sig = jnp.ones(16, dtype=jnp.float32)

@@ -602,9 +602,13 @@ def dcr_share(  # noqa: DOC502, DOC503  # TypeError raised by check_batch_size
         )
         raise ValueError(msg)
     if train_arr.shape[0] != holdout_arr.shape[0]:
+        n_train, n_holdout = train_arr.shape[0], holdout_arr.shape[0]
         msg = (
             "dcr_share requires equal training and holdout sample counts for a calibrated "
-            f"0.5 baseline, got train={train_arr.shape[0]} and holdout={holdout_arr.shape[0]}"
+            f"0.5 baseline (unequal splits shift the un-overfit expectation to "
+            f"n_train / (n_train + n_holdout) = {n_train / (n_train + n_holdout):.3f}); "
+            f"got train={n_train} and holdout={n_holdout}. Draw equal-size samples with "
+            "a PRNG key before calling dcr_share."
         )
         raise ValueError(msg)
     cat_mask = _validate_categorical_mask(categorical, n_features)
