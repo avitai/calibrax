@@ -30,19 +30,18 @@ from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
     _EPSILON,
-    _per_sample_pow2_divisor,
     _prepare_arrays,
     _prepare_ensemble_arrays,
     _promote_working_float,
     coefficient_of_determination,
     excluded_difference,
     reduce_values,
+    relative_l2_norm_ratio,
     safe_divide,
-    safe_norm,
     safe_root,
     sample_keep_mask,
     sample_weights,
-    sanitize_sample_inputs,
+    substitute_excluded,
 )
 from calibrax.metrics.functional._crps import per_sample_crps
 
@@ -443,7 +442,10 @@ def mape(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC5
 def relative_error(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
     """Mean relative error (L2 norm ratio).
 
-    Computes ``||predictions - targets||_2 / ||targets||_2``.
+    Computes ``||predictions - targets||_2 / ||targets||_2`` via
+    :func:`calibrax.metrics._utils.relative_l2_norm_ratio` (independent
+    :func:`substrax.math.scaled_norm` scaling on numerator and denominator),
+    returning ``NaN`` with finite zero gradient when ``||targets||_2 == 0``.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -456,13 +458,13 @@ def relative_error(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # 
         targets: Ground truth values.
 
     Returns:
-        Relative error as a scalar value.
+        Relative error as a scalar value, or ``NaN`` if ``targets`` has zero norm.
 
     Raises:
         ValueError: If shapes do not match.
     """
-    p, t = _prepare_arrays(predictions, targets)
-    return safe_norm(p - t) / (safe_norm(t) + _EPSILON)
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
+    return relative_l2_norm_ratio(p, t)
 
 
 def explained_variance(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
@@ -745,8 +747,10 @@ def per_sample_relative_l2(predictions: ArrayLike, targets: ArrayLike) -> jax.Ar
     """Relative L2 error of each sample, ``||pred_i - target_i|| / ||target_i||``.
 
     Each leading-axis sample is flattened before the norms are taken (the PDEBench
-    convention for operator learning); a zero-norm target returns ``0.0`` via
-    :func:`substrax.math.safe_divide`.
+    convention for operator learning). Delegates to
+    :func:`calibrax.metrics._utils.relative_l2_norm_ratio`, scaling numerator and
+    denominator norms independently via :func:`substrax.math.scaled_norm` and
+    returning ``NaN`` with finite zero gradient for any zero-norm target.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -773,10 +777,9 @@ def _relative_l2_of_arrays(pred: jax.Array, target: jax.Array) -> jax.Array:
     """:func:`per_sample_relative_l2` of floating-point arrays already converted and checked.
 
     For :func:`relative_l2_error`, which converts its inputs once to substitute the excluded
-    samples; converting them again costs eager dispatch for nothing. Divides per sample by the
-    exact normal power of two :func:`substrax.math.pow2_divisor` so magnitudes across the entire
-    finite range neither overflow nor underflow, and ``@jax.jit(inline=True)`` fuses eager calls
-    into a single compiled kernel.
+    samples; converting them again costs eager dispatch for nothing. Scales numerator and
+    denominator norms independently via :func:`calibrax.metrics._utils.relative_l2_norm_ratio`
+    so neither overflows nor underflows across the finite floating-point range.
 
     Args:
         pred: Predicted fields, ``(n_samples, *field_dims)`` in working floating dtype.
@@ -786,15 +789,10 @@ def _relative_l2_of_arrays(pred: jax.Array, target: jax.Array) -> jax.Array:
         Per-sample relative L2 errors, ``(n_samples,)``.
     """
     batch = pred.shape[0]
-    divisor = _per_sample_pow2_divisor(pred, target)[:, None]
-    pred_s = pred.reshape(batch, -1) / divisor
-    target_s = target.reshape(batch, -1) / divisor
-    numerator = safe_norm(pred_s - target_s, axis=1)
-    denominator = safe_norm(target_s, axis=1)
-    return safe_divide(numerator, denominator)
+    return relative_l2_norm_ratio(pred.reshape(batch, -1), target.reshape(batch, -1), axis=1)
 
 
-def relative_l2_error(  # noqa: DOC502  # raised by _prepare_arrays, sanitize_sample_inputs, reduce_values
+def relative_l2_error(  # noqa: DOC502  # raised by _prepare_arrays, sample_keep_mask, reduce_values
     predictions: ArrayLike,
     targets: ArrayLike,
     *,
@@ -807,6 +805,9 @@ def relative_l2_error(  # noqa: DOC502  # raised by _prepare_arrays, sanitize_sa
 
     Differs from ``relative_error``, which takes one global norm ratio over the
     whole array: this is the batch mean of ``||pred_i - target_i|| / ||target_i||``.
+    Active samples with a zero-norm target return ``NaN`` (which propagates through
+    the reduction); masked-out samples and zero-weighted ``NaN`` samples are excluded
+    with zero value and zero gradient.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -832,9 +833,21 @@ def relative_l2_error(  # noqa: DOC502  # raised by _prepare_arrays, sanitize_sa
             per_sample_relative_l2(predictions, targets), reduction=reduction, axis=axis
         )
     p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
-    p, t = sanitize_sample_inputs(p, t, mask=mask, weights=weights)
+    keep_samples = sample_keep_mask(p, t, mask=mask, weights=weights)
+    if keep_samples is not None:
+        sample_ndim = len(keep_samples.shape)
+        field_keep = keep_samples.reshape(keep_samples.shape + (1,) * (p.ndim - sample_ndim))
+        p = substitute_excluded(p, field_keep)
+        t = substitute_excluded(t, field_keep)
+    per_sample = _relative_l2_of_arrays(p, t)
+    if keep_samples is not None:
+        if weights is None:
+            per_sample = jnp.where(keep_samples, per_sample, jnp.zeros_like(per_sample))
+        else:
+            w_arr = jnp.broadcast_to(jnp.asarray(weights), per_sample.shape)
+            per_sample = substitute_excluded(per_sample, keep_samples, w_arr)
     return reduce_values(
-        _relative_l2_of_arrays(p, t),
+        per_sample,
         mask=mask,
         weights=weights,
         reduction=reduction,

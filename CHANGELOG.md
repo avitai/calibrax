@@ -9,6 +9,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics.functional.regression.{relative_error,per_sample_relative_l2,relative_l2_error}`:
+  unified with `spectral_convergence` on the private `relative_l2_norm_ratio` helper (scaling
+  numerator and denominator norms independently via `substrax.math.scaled_norm` and dividing via
+  `substrax.math.safe_divide(..., fill_value=jnp.nan)`), so tiny targets (e.g., `1e-20`, `1e-25`)
+  no longer underflow to `0.0` or saturate on `_EPSILON`, zero targets return `NaN` with finite
+  zero gradient, and masked-out / zero-weighted `NaN` samples in `relative_l2_error` are excluded
+  while active zero-target samples propagate `NaN` (#157).
 - `calibrax.metrics.functional.audio.spectral_convergence`: replaced the whole-signal complex
   `rfft` + `_EPSILON` formula with the published STFT magnitude-spectrogram Frobenius-norm ratio
   `|| |STFT(targets)| - |STFT(predictions)| ||_F / || |STFT(targets)| ||_F` (Arik et al. 2018,

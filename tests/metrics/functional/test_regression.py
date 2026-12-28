@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from substrax.testing import TraceCounter
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics.functional.regression import (
     charbonnier_loss,
@@ -497,14 +498,112 @@ class TestRelativeL2Error:
         target = jnp.ones((4, 8, 8, 1))
         assert relative_l2_error(target * 1.1, target) == pytest.approx(0.1, rel=1e-3)
 
-    def test_zero_target_is_guarded(self) -> None:
-        assert bool(jnp.isfinite(relative_l2_error(jnp.ones((1, 4)), jnp.zeros((1, 4)))))
+    def test_tiny_target_and_zero_target_across_all_three_relative_l2_functions(self) -> None:
+        """Tiny float32 targets give exact ratios without underflow; zero targets return NaN."""
+        pred = jnp.ones((1, 64), dtype=jnp.float32)
 
-    def test_jit_grad_vmap(self) -> None:
-        pred, target = jnp.full((6, 5), 0.5), jnp.ones((6, 5))
+        for scale in (1e-3, 1e-20, 1e-25):
+            target = jnp.full((1, 64), scale, dtype=jnp.float32)
+            with jax.enable_x64(True):
+                p64 = jnp.asarray(np.asarray(pred), dtype=jnp.float64)
+                t64 = jnp.asarray(np.asarray(target), dtype=jnp.float64)
+
+                def ref64(p: jax.Array, t: jax.Array) -> jax.Array:
+                    return jnp.linalg.norm(p - t) / jnp.linalg.norm(t)
+
+                expected = np.asarray(ref64(p64, t64), dtype=np.float64)
+                cond = float(mixed_condition_number(ref64, p64, t64))
+
+            assert_forward_error(
+                per_sample_relative_l2(pred, target)[0],
+                expected,
+                condition=cond,
+                what=f"per_sample_relative_l2 at target={scale}",
+            )
+            assert_forward_error(
+                relative_l2_error(pred, target),
+                expected,
+                condition=cond,
+                what=f"relative_l2_error at target={scale}",
+            )
+            assert_forward_error(
+                relative_error(pred, target),
+                expected,
+                condition=cond,
+                what=f"relative_error at target={scale}",
+            )
+
+        zero_target = jnp.zeros((1, 64), dtype=jnp.float32)
+        assert bool(jnp.isnan(per_sample_relative_l2(pred, zero_target)[0]))
+        assert bool(jnp.isnan(relative_l2_error(pred, zero_target)))
+        assert bool(jnp.isnan(relative_error(pred, zero_target)))
+
+    def test_power_of_two_scale_invariance_from_2_neg100_to_2_pos100(self) -> None:
+        """Scaling both inputs by any power of two in [2^-100, 2^100] leaves the ratio unchanged."""
+        rng = np.random.default_rng(157)
+        base_pred = jnp.asarray(rng.standard_normal((4, 16)), dtype=jnp.float32)
+        base_target = jnp.asarray(rng.standard_normal((4, 16)), dtype=jnp.float32)
+
+        ref_ps = np.asarray(per_sample_relative_l2(base_pred, base_target))
+        ref_l2 = np.asarray(relative_l2_error(base_pred, base_target))
+        ref_err = np.asarray(relative_error(base_pred, base_target))
+
+        for exp in (-100, -50, 50, 100):
+            factor = jnp.asarray(2.0**exp, dtype=jnp.float32)
+            p_s = base_pred * factor
+            t_s = base_target * factor
+            np.testing.assert_array_equal(np.asarray(per_sample_relative_l2(p_s, t_s)), ref_ps)
+            np.testing.assert_array_equal(np.asarray(relative_l2_error(p_s, t_s)), ref_l2)
+            np.testing.assert_array_equal(np.asarray(relative_error(p_s, t_s)), ref_err)
+
+    def test_jit_grad_vmap_and_finite_zero_target_gradient(self) -> None:
+        pred, target = jnp.full((6, 5), 0.5, dtype=jnp.float32), jnp.ones((6, 5), dtype=jnp.float32)
         assert bool(jnp.isfinite(jax.jit(relative_l2_error)(pred, target)))
         assert bool(jnp.all(jnp.isfinite(jax.grad(relative_l2_error)(pred, target))))
+        assert bool(jnp.isfinite(jax.jit(relative_error)(pred, target)))
+        assert bool(jnp.all(jnp.isfinite(jax.grad(relative_error)(pred, target))))
         assert jax.vmap(per_sample_relative_l2)(pred[None], target[None]).shape == (1, 6)
+
+        def _scan_step(
+            acc: jax.Array, pair: tuple[jax.Array, jax.Array]
+        ) -> tuple[jax.Array, jax.Array]:
+            val = relative_l2_error(pair[0], pair[1])
+            return acc + val, val
+
+        scan_total, scan_vals = jax.lax.scan(
+            _scan_step,
+            jnp.float32(0.0),
+            (jnp.stack([pred, pred, pred]), jnp.stack([target, target, target])),
+        )
+        assert scan_vals.shape == (3,)
+        assert float(scan_total) == 1.5
+
+        # Zero-target case: primal is NaN, gradients with respect to both arguments are finite (0).
+        zero_target = jnp.zeros((2, 4), dtype=jnp.float32)
+        ones_pred = jnp.ones((2, 4), dtype=jnp.float32)
+        for fn in (relative_l2_error, relative_error):
+            grad_p, grad_t = jax.grad(fn, argnums=(0, 1))(ones_pred, zero_target)
+            assert bool(jnp.all(jnp.isfinite(grad_p)))
+            assert bool(jnp.all(jnp.isfinite(grad_t)))
+            assert float(jnp.max(jnp.abs(grad_p))) == 0.0
+            assert float(jnp.max(jnp.abs(grad_t))) == 0.0
+
+    def test_masked_zero_target_is_excluded_while_active_zero_target_is_nan(self) -> None:
+        pred = jnp.array([[2.0, 2.0], [3.0, 4.0], [1.0, 1.0]], dtype=jnp.float32)
+        target = jnp.array([[1.0, 1.0], [0.0, 0.0], [2.0, 2.0]], dtype=jnp.float32)
+        keep_excluding_zero = jnp.array([True, False, True])
+        keep_including_zero = jnp.array([True, True, False])
+
+        masked_val = relative_l2_error(pred, target, mask=keep_excluding_zero)
+        subset_val = relative_l2_error(pred[keep_excluding_zero], target[keep_excluding_zero])
+        assert float(masked_val) == pytest.approx(float(subset_val), rel=1e-6)
+        grad_masked = jax.grad(lambda p: relative_l2_error(p, target, mask=keep_excluding_zero))(
+            pred
+        )
+        assert bool(jnp.all(jnp.isfinite(grad_masked)))
+        assert float(jnp.max(jnp.abs(grad_masked[1]))) == 0.0
+
+        assert bool(jnp.isnan(relative_l2_error(pred, target, mask=keep_including_zero)))
 
 
 class TestMaskedWeightedReduction:
