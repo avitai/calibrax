@@ -11,42 +11,105 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from jax.scipy.signal import stft as jax_stft
 from jax.typing import ArrayLike
+from substrax.math import safe_hypot, scaled_norm
+from substrax.solver import nan_when_false
+from substrax.validation import validate_positive_int
 
-from calibrax.metrics._utils import _EPSILON, _prepare_arrays
+from calibrax.metrics._utils import _EPSILON, _prepare_arrays, _promote_working_float
 
 
-def spectral_convergence(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
-    """Spectral convergence between predicted and target signals.
+_DEFAULT_STFT_N_FFT = 1024
+_MIN_STFT_N_FFT = 2
 
-    Computes ||STFT(targets) - STFT(predictions)||_F / ||STFT(targets)||_F.
+
+def spectral_convergence(  # noqa: DOC502, DOC503  # raised by _prepare_arrays / validate_positive_int
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    *,
+    n_fft: int = _DEFAULT_STFT_N_FFT,
+    hop_length: int | None = None,
+    window: str = "hann",
+) -> jax.Array:
+    """STFT-magnitude spectral convergence between predicted and target waveforms.
+
+    Computes the Frobenius-norm ratio over short-time Fourier transform (STFT)
+    magnitude spectrograms (Arik et al. 2018, *Fast Spectrogram Inversion using
+    Multi-head Convolutional Neural Networks*, arXiv:1808.06719, Eq. 1;
+    ``auraloss`` ``SpectralConvergenceLoss``; ``ParallelWaveGAN``
+    ``SpectralConvergenceLoss``):
+
+    ``|| |STFT(targets)| - |STFT(predictions)| ||_F / || |STFT(targets)| ||_F``.
+
+    Both spectrogram magnitudes (via :func:`substrax.math.safe_hypot`) and
+    Frobenius norms (via :func:`substrax.math.scaled_norm`) are evaluated without
+    additive epsilon bias or intermediate square overflow/underflow. Returns
+    ``NaN`` when the reference spectrogram norm is zero. For batched inputs of
+    shape ``(..., length)``, per-signal ratios are averaged with
+    :func:`jax.numpy.mean` so any silent reference propagates ``NaN``; use
+    :func:`jax.vmap` for per-signal values.
 
     Args:
-        predictions: Predicted signal array, shape (n,).
-        targets: Target signal array, shape (n,).
+        predictions: Predicted real waveform array of shape ``(..., length)``
+            with ``length >= n_fft``.
+        targets: Target real waveform array matching ``predictions.shape``.
+        n_fft: FFT frame size for ``jax.scipy.signal.stft`` (at least ``2``).
+        hop_length: Hop size between adjacent STFT frames in ``[1, n_fft]``.
+            Defaults to ``max(1, n_fft // 4)``.
+        window: Window name accepted by ``jax.scipy.signal.stft``.
 
     Returns:
-        Spectral convergence ratio. Lower is better. 0.0 = identical spectra.
+        Scalar spectral convergence ratio as a JAX array. Lower is better;
+        ``0.0`` indicates identical magnitude spectrograms, ``NaN`` indicates a
+        zero-energy reference spectrogram.
 
     Examples:
         >>> import jax.numpy as jnp
-        >>> sig = jnp.sin(jnp.linspace(0, 10, 256))
+        >>> sig = jnp.sin(jnp.linspace(0, 20, 1024))
         >>> spectral_convergence(sig, sig)
-        0.0
+        Array(0., dtype=float32)
 
     Raises:
-        ValueError: If ``predictions`` and ``targets`` do not have the same shape.
+        TypeError: If ``n_fft`` or ``hop_length`` is not a plain integer.
+        ValueError: If ``predictions`` and ``targets`` differ in shape, are
+            0-dimensional, have ``length < n_fft``, or STFT parameters are invalid.
     """
-    # Two signals over the same frames, so the shapes must agree.
-    predictions, targets = _prepare_arrays(predictions, targets, dtype=jnp.float32)
+    pred_raw, tgt_raw = _prepare_arrays(predictions, targets)
+    n_fft_int = validate_positive_int(n_fft, "n_fft")
+    if n_fft_int < _MIN_STFT_N_FFT:
+        msg = f"n_fft must be at least {_MIN_STFT_N_FFT}, got {n_fft_int}"
+        raise ValueError(msg)
+    hop_int = (
+        max(1, n_fft_int // 4)
+        if hop_length is None
+        else validate_positive_int(hop_length, "hop_length")
+    )
+    if hop_int > n_fft_int:
+        msg = f"hop_length ({hop_int}) must be <= n_fft ({n_fft_int})"
+        raise ValueError(msg)
+    if pred_raw.ndim == 0:
+        msg = "spectral_convergence requires at least 1D signal arrays, got 0D"
+        raise ValueError(msg)
+    if pred_raw.shape[-1] < n_fft_int:
+        msg = f"signal length ({pred_raw.shape[-1]}) must be at least n_fft ({n_fft_int})"
+        raise ValueError(msg)
 
-    spec_pred = jnp.fft.rfft(predictions)
-    spec_tgt = jnp.fft.rfft(targets)
+    pred, target = _promote_working_float(pred_raw, tgt_raw)
+    noverlap = n_fft_int - hop_int
+    _, _, pred_stft = jax_stft(pred, window=window, nperseg=n_fft_int, noverlap=noverlap)
+    _, _, tgt_stft = jax_stft(target, window=window, nperseg=n_fft_int, noverlap=noverlap)
 
-    diff_norm = jnp.sqrt(jnp.sum(jnp.abs(spec_tgt - spec_pred) ** 2))
-    tgt_norm = jnp.sqrt(jnp.sum(jnp.abs(spec_tgt) ** 2))
+    pred_mag = safe_hypot(jnp.real(pred_stft), jnp.imag(pred_stft))
+    tgt_mag = safe_hypot(jnp.real(tgt_stft), jnp.imag(tgt_stft))
 
-    return diff_norm / (tgt_norm + _EPSILON)
+    diff_norm = scaled_norm(tgt_mag - pred_mag, axis=(-2, -1))
+    tgt_norm = scaled_norm(tgt_mag, axis=(-2, -1))
+
+    is_zero = tgt_norm == jnp.zeros((), dtype=tgt_norm.dtype)
+    safe_denom = jnp.where(is_zero, jnp.ones_like(tgt_norm), tgt_norm)
+    per_signal = nan_when_false(~is_zero, diff_norm / safe_denom)
+    return per_signal if pred.ndim == 1 else jnp.mean(per_signal)
 
 
 def mel_cepstral_distortion(  # noqa: DOC502  # raised by _prepare_arrays

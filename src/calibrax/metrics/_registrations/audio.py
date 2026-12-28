@@ -21,27 +21,30 @@ from calibrax.metrics.functional.audio import (
 def register() -> None:
     """Register 3 audio metrics at import time."""
     registry = MetricRegistry()
-    builtins: list[tuple[str, MetricFn, str, MetricDirection]] = [
+    builtins: list[tuple[str, MetricFn, str, MetricDirection, bool]] = [
         (
             "spectral_convergence",
             spectral_convergence,
-            "Spectral convergence ratio",
+            "STFT-magnitude spectral convergence ratio",
             MetricDirection.LOWER,
+            False,
         ),
         (
             "mel_cepstral_distortion",
             mel_cepstral_distortion,
             "Mel cepstral distortion (dB)",
             MetricDirection.LOWER,
+            True,
         ),
         (
             "signal_to_noise_ratio",
             signal_to_noise_ratio,
             "Signal-to-noise ratio (dB)",
             MetricDirection.HIGHER,
+            True,
         ),
     ]
-    for name, fn, desc, direction in builtins:
+    for name, fn, desc, direction, is_symmetric in builtins:
         entry = MetricEntry(
             name=name,
             fn=fn,
@@ -50,6 +53,6 @@ def register() -> None:
             direction=direction,
             description=desc,
             signature=MetricSignature.PREDICTIONS_TARGETS,
-            properties=MetricProperties(is_symmetric=True),
+            properties=MetricProperties(is_symmetric=is_symmetric),
         )
         registry.register(name, entry)

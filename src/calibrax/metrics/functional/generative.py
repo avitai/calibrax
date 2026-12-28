@@ -567,8 +567,9 @@ def dcr_share(  # noqa: DOC502, DOC503  # TypeError raised by check_batch_size
 
     Raises:
         TypeError: If ``chunk_size`` is not ``None`` and not a plain integer.
-        ValueError: If inputs are not non-empty 2D matrices sharing ``n_features``, or
-            if ``categorical`` or ``chunk_size`` is invalid.
+        ValueError: If inputs are not non-empty 2D matrices sharing ``n_features``,
+            if ``train`` and ``holdout`` have unequal sample counts, or if
+            ``categorical`` or ``chunk_size`` is invalid.
     """
     valid_chunk = check_batch_size(chunk_size)
     train_arr, holdout_arr, gen_arr = _promote_working_float(
@@ -598,6 +599,12 @@ def dcr_share(  # noqa: DOC502, DOC503  # TypeError raised by check_batch_size
         msg = (
             "train, holdout and generated must each contain at least one sample, got "
             f"{train_arr.shape[0]}, {holdout_arr.shape[0]} and {gen_arr.shape[0]}"
+        )
+        raise ValueError(msg)
+    if train_arr.shape[0] != holdout_arr.shape[0]:
+        msg = (
+            "dcr_share requires equal training and holdout sample counts for a calibrated "
+            f"0.5 baseline, got train={train_arr.shape[0]} and holdout={holdout_arr.shape[0]}"
         )
         raise ValueError(msg)
     cat_mask = _validate_categorical_mask(categorical, n_features)

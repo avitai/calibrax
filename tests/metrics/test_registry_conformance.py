@@ -359,6 +359,10 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         ),
         {},
     ),
+    "spectral_convergence": lambda: (
+        (_f32(_Stream.rng.normal(size=1024)), _f32(_Stream.rng.normal(size=1024))),
+        {},
+    ),
 }
 
 

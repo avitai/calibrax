@@ -127,6 +127,7 @@ _SAME_SHAPE_BY_DOCUMENTATION: tuple[ShapeCase, ...] = (
         metric=functional.spectral_convergence,
         first=_SIGNAL,
         second=_SIGNAL_OTHER,
+        extra={"n_fft": 8, "hop_length": 4},
     ),
     ShapeCase(
         name="mel_cepstral_distortion",

@@ -221,6 +221,24 @@ class TestPrivacy:
         gen_near_holdout = jnp.array([[3.0, 3.0]])
         assert dcr_share(train, holdout, gen_near_holdout) == pytest.approx(0.0, abs=1e-6)
 
+    def test_dcr_share_refuses_unequal_train_and_holdout_sizes(self) -> None:
+        """Unequal train/holdout splits bias nearest-neighbor share toward n_train/(n_train+n_holdout)."""
+        rng = np.random.default_rng(154)
+        train_400 = jnp.asarray(rng.standard_normal((400, 3)), dtype=jnp.float32)
+        holdout_100 = jnp.asarray(rng.standard_normal((100, 3)), dtype=jnp.float32)
+        holdout_400 = jnp.asarray(rng.standard_normal((400, 3)), dtype=jnp.float32)
+        gen_400 = jnp.asarray(rng.standard_normal((400, 3)), dtype=jnp.float32)
+
+        # Unequal 400:100 split previously scored ~0.80 on an i.i.d. un-overfit generator.
+        with pytest.raises(ValueError, match=r"400.*100"):
+            dcr_share(train_400, holdout_100, gen_400)
+        with pytest.raises(ValueError, match=r"100.*400"):
+            dcr_share(holdout_100, train_400, gen_400)
+
+        # Equal 400:400 split stays calibrated around 0.5 (SE <= 0.5 / sqrt(400) = 0.025).
+        equal_share = float(dcr_share(train_400, holdout_400, gen_400))
+        assert abs(equal_share - 0.5) < 4.0 * (0.5 / np.sqrt(400.0))
+
     def test_chunked_and_jit_match_eager_and_preserve_float64(self) -> None:
         eager_d = closest_record_distances(
             self.MIXED_REAL, self.MIXED_GEN, categorical=self.MIXED_CAT, chunk_size=None
