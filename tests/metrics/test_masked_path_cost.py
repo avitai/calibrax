@@ -22,8 +22,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
-from calibrax.metrics._utils import _EPSILON, reduce_values, weighted_mean
+from calibrax.metrics._utils import _normalize_weights, _scaled_centered, reduce_values
 from calibrax.metrics.functional.regression import (
     _huber_elementwise,
     CHARBONNIER_ALPHA,
@@ -124,11 +125,35 @@ def test_a_masked_statistic_selects_each_input_once() -> None:
         w = jnp.where(keep, 1.0, 0.0)
         p = jnp.where(keep, p, 0.0)
         t = jnp.where(keep, t, 0.0)
-        ss_res = jnp.sum(w * (p - t) ** 2)
-        ss_tot = jnp.sum(w * (t - weighted_mean(t, w)) ** 2)
-        return jnp.where(jnp.sum(w) > 0.0, 1.0 - ss_res / (ss_tot + _EPSILON), jnp.nan)
+        w_s, w_sum, has_weight = _normalize_weights(w)
+        t_centered, _, t_divisor, t_const = _scaled_centered(
+            t, weights=w_s, weight_sum=w_sum, has_weight=has_weight
+        )
+        inv_divisor = t.dtype.type(1.0) / t_divisor
+        diff_scaled = p * inv_divisor - t * inv_divisor
+        ss_res = jnp.sum(w_s * jnp.square(diff_scaled))
+        ss_tot = jnp.sum(w_s * jnp.square(t_centered))
+        valid = has_weight & (~t_const.reshape(())) & (ss_tot > t.dtype.type(0.0))
+        safe_tot = jnp.where(valid, ss_tot, t.dtype.type(1.0))
+        return jnp.where(valid, t.dtype.type(1.0) - ss_res / safe_tot, jnp.nan)
 
     def metric(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:
         return r_squared(p, t, mask=keep)
 
     assert fusion_count(metric, _P, _T, _KEEP) == fusion_count(minimal, _P, _T, _KEEP)
+    keep_np = np.asarray(_KEEP, dtype=bool)
+    with jax.enable_x64(True):
+        p64 = jnp.asarray(np.asarray(_P)[keep_np], dtype=jnp.float64)
+        t64 = jnp.asarray(np.asarray(_T)[keep_np], dtype=jnp.float64)
+
+        def _f64_r2(a: jax.Array, b: jax.Array) -> jax.Array:
+            return 1.0 - jnp.sum((a - b) ** 2) / jnp.sum((b - jnp.mean(b)) ** 2)
+
+        ref = float(_f64_r2(p64, t64))
+        cond = float(mixed_condition_number(_f64_r2, p64, t64))
+    assert_forward_error(
+        metric(_P, _T, _KEEP),
+        np.float64(ref),
+        condition=max(cond, 1.0),
+        what="masked r_squared exact value",
+    )

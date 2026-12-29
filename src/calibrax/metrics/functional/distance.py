@@ -18,12 +18,14 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
-    _EPSILON,
     _MIN_NORM,
     _prepare_arrays,
+    _promote_working_float,
     floor_at,
+    pow2_divisor,
     safe_asinh,
     safe_divide,
     safe_norm,
@@ -77,6 +79,8 @@ def cosine_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:  # noqa: DOC502  #
     Note:
         Direction: LOWER (0.0 = identical direction).
         Range: [0, 2]. 0 = same direction, 1 = orthogonal, 2 = opposite.
+        Returns ``NaN`` with exact zero gradient when either vector has zero
+        norm (previously ``1.0``).
         Not a true metric (violates triangle inequality), but
         ``arccos(1 - d)`` is a true metric on the sphere.
         Invariant under scaling.
@@ -98,8 +102,23 @@ def cosine_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:  # noqa: DOC502  #
     """
 
     def _single(x: jax.Array, y: jax.Array) -> jax.Array:
-        similarity = jnp.dot(x, y) / (jnp.linalg.norm(x) * jnp.linalg.norm(y) + _EPSILON)
-        return 1.0 - similarity
+        xf, yf = _promote_working_float(x, y)
+        dtype = xf.dtype
+        zero = dtype.type(0.0)
+        one = dtype.type(1.0)
+        half = dtype.type(0.5)
+        dx = pow2_divisor(jnp.max(jnp.abs(xf)))
+        dy = pow2_divisor(jnp.max(jnp.abs(yf)))
+        xs = xf * (one / dx)
+        ys = yf * (one / dy)
+        nx = safe_norm(xs)
+        ny = safe_norm(ys)
+        valid = (nx != zero) & (ny != zero)
+        x_hat = xs / jnp.where(valid, nx, one)
+        y_hat = ys / jnp.where(valid, ny, one)
+        # 1 - cos(theta) = 0.5 * ||x_hat - y_hat||_2^2 avoids catastrophic
+        # cancellation near theta = 0 while remaining exact over [0, pi].
+        return nan_when_false(valid, half * jnp.sum(jnp.square(x_hat - y_hat)))
 
     return _batch_or_single(a, b, _single)
 

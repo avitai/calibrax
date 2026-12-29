@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.control_flow import check_batch_size
-from substrax.math import as_bool_mask, matrix_sqrtm
+from substrax.math import as_bool_mask, matrix_sqrtm, pow2_divisor
 from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import _EPSILON, _FEATURE_MATRIX_NDIM, _promote_working_float
@@ -179,14 +179,34 @@ def _density_weighted_coverage(queries: jax.Array, manifold: jax.Array, *, k: in
     """Coverage of ``queries`` by the ``manifold`` balls, weighted by local density.
 
     Each query counts with the density ``1 / r_k`` of its nearest manifold point,
-    normalised over the queries, so dense regions of the manifold dominate.
+    normalised over the queries, so dense regions of the manifold dominate. Both point
+    clouds are scaled by a shared power of two before distance computation and radii are
+    scaled by their own power of two before inversion so the coverage is invariant under
+    arbitrary rescaling of the feature space.
     """
-    radii = manifold_radii(manifold, k=k)
-    densities = 1.0 / (radii + _EPSILON)
-    distances, indices = _nearest_neighbors(queries, manifold, 1)
+    dtype = manifold.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    coord_scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(queries)), jnp.max(jnp.abs(manifold))))
+    q_s = queries / coord_scale
+    m_s = manifold / coord_scale
+    radii = manifold_radii(m_s, k=k)
+    distances, indices = _nearest_neighbors(q_s, m_s, 1)
     nearest = indices[:, 0]
-    weights = densities[nearest] / jnp.sum(densities[nearest])
-    inside = (distances[:, 0] <= radii[nearest]).astype(jnp.float32)
+    nearest_radii = radii[nearest]
+    r_scale = pow2_divisor(jnp.max(nearest_radii))
+    r_scaled = nearest_radii / r_scale
+    is_zero = r_scaled == zero
+    has_zero = jnp.any(is_zero)
+    inv_r = jnp.where(is_zero, zero, one / jnp.where(is_zero, one, r_scaled))
+    inv_sum = jnp.sum(inv_r)
+    zero_count = jnp.sum(is_zero.astype(dtype))
+    weights = jnp.where(
+        has_zero,
+        is_zero.astype(dtype) / jnp.where(has_zero, zero_count, one),
+        inv_r / jnp.where(inv_sum > zero, inv_sum, one),
+    )
+    inside = (distances[:, 0] <= nearest_radii).astype(dtype)
     return jnp.sum(inside * weights)
 
 

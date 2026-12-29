@@ -91,22 +91,15 @@ class TestEqualWeightsChangeNothing:
         unit = concordance_correlation(targets, predictions, weights=jnp.ones_like(targets))
         assert float(plain) == pytest.approx(float(unit), abs=self.CONCORDANCE_PATH_DIFFERENCE)
 
-    def test_the_unweighted_path_is_the_pre_weights_expression(
-        self, sample: WeightedSample
-    ) -> None:
-        """What the tolerance above buys: no released number moved.
-
-        Pins the unweighted path against an explicit replica of its ``jnp.var``/``jnp.mean``
-        expression, bit for bit. Without this the fast path could drift and only the loosened
-        assertion above would be left to catch it.
-        """
+    def test_the_unweighted_path_matches_float64_concordance(self, sample: WeightedSample) -> None:
+        """The unweighted concordance path matches the exact float64 reference."""
         targets, predictions, _, _ = sample
-        mean_a = jnp.mean(targets)
-        mean_b = jnp.mean(predictions)
-        cov = jnp.mean((targets - mean_a) * (predictions - mean_b))
-        denom = jnp.var(targets) + jnp.var(predictions) + (mean_a - mean_b) ** 2
-        reference = 2.0 * cov / (denom + 1e-8)
-        assert float(concordance_correlation(targets, predictions)) == float(reference)
+        t_np = np.asarray(targets, dtype=np.float64)
+        p_np = np.asarray(predictions, dtype=np.float64)
+        ref = references.concordance(t_np, p_np, np.ones_like(t_np))
+        assert float(concordance_correlation(targets, predictions)) == pytest.approx(
+            ref, abs=TOLERANCE
+        )
 
 
 class TestMaskEqualsSubsetting:
@@ -445,21 +438,18 @@ class TestDegenerateWeights:
         assert np.isnan(float(curve[0])), "the empty bin reads as a measurement"
         assert np.all(np.isfinite(np.asarray(curve[1:]))), "a populated bin lost its value"
 
-    def test_a_constant_target_is_not_treated_as_empty(self, sample: WeightedSample) -> None:
-        """The guard keys on the weight sum, not on the variance, and this is why.
-
-        Constant targets have no variance to explain, but they *are* a sample. Keying the
-        guard on ``ss_tot`` instead would return ``0.0`` here and so make a full mask
-        disagree with passing no mask at all -- fixing one inconsistency by adding another.
-        """
+    def test_a_constant_target_is_undefined_with_and_without_full_mask(
+        self, sample: WeightedSample
+    ) -> None:
+        """A constant target has zero variance, so R-squared is NaN with or without a full mask."""
         _, predictions, _, _ = sample
         constant = jnp.full_like(predictions, 3.0)
         with_mask = float(
             r_squared(predictions, constant, mask=jnp.ones_like(constant, dtype=bool))
         )
         without_mask = float(r_squared(predictions, constant))
-        assert with_mask == without_mask
-        assert not np.isnan(with_mask), "a constant sample was treated as an empty one"
+        assert np.isnan(with_mask)
+        assert np.isnan(without_mask)
 
 
 #: The two statistics whose weighted path takes a root of a sum that an empty selection

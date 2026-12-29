@@ -37,7 +37,6 @@ from calibrax.metrics.functional.seismic import (
 
 
 EPS = float(np.finfo(np.float32).eps)
-GUARD = 1e-8  # calibrax's guarded-division epsilon, which every relative metric adds
 TRACE_METRICS = [
     "seismic_l2_misfit",
     "seismic_l2_misfit_normalized",
@@ -100,17 +99,17 @@ def _l2(p: np.ndarray, t: np.ndarray) -> tuple[float, float]:
 
 
 def _l2_normalized(p: np.ndarray, t: np.ndarray) -> tuple[float, float]:
-    """A ratio of two such sums (each ``n + 3`` roundings), plus the guard's bias."""
+    """A ratio of two such sums (each ``n + 3`` roundings)."""
     num, den = float(np.mean((p - t) ** 2)), float(np.mean(t**2))
     value = num / den
-    return value, (2 * (p.size + 3) * EPS + GUARD / den) * value
+    return value, 2 * (p.size + 3) * EPS * value
 
 
 def _relative(p: np.ndarray, t: np.ndarray) -> tuple[float, float]:
-    """``||p - t|| / ||t||``: two norms of ``n``-term sums and a division, plus the guard."""
+    """``||p - t|| / ||t||``: two norms of ``n``-term sums and a division."""
     num, den = float(np.linalg.norm(p - t)), float(np.linalg.norm(t))
     value = num / den
-    return value, (2 * (p.size + 3) * EPS + GUARD / den) * value
+    return value, 2 * (p.size + 3) * EPS * value
 
 
 def _cc_trace(p: np.ndarray, t: np.ndarray) -> float:

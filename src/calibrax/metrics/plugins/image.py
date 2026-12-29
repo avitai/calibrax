@@ -16,7 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 from jax.typing import ArrayLike
-from substrax.math import safe_norm, working_float_dtype
+from substrax.math import pow2_divisor, safe_norm, working_float_dtype
 
 from calibrax.metrics._utils import _FEATURE_MATRIX_NDIM
 from calibrax.metrics.functional.generative import frechet_feature_distance, inception_score
@@ -683,8 +683,12 @@ class LPIPSMetric(LearnedMetric):
             fa_w = fa.astype(work_dtype)
             fb_w = fb.astype(work_dtype)
             eps = jnp.asarray(self._eps, dtype=work_dtype)
-            ya = fa_w / (safe_norm(fa_w, axis=-1, keepdims=True) + eps)
-            yb = fb_w / (safe_norm(fb_w, axis=-1, keepdims=True) + eps)
+            da = pow2_divisor(jnp.max(jnp.abs(fa_w), axis=-1, keepdims=True))
+            db = pow2_divisor(jnp.max(jnp.abs(fb_w), axis=-1, keepdims=True))
+            fa_s = fa_w / da
+            fb_s = fb_w / db
+            ya = fa_s / (safe_norm(fa_s, axis=-1, keepdims=True) + eps / da)
+            yb = fb_s / (safe_norm(fb_s, axis=-1, keepdims=True) + eps / db)
             diff_sq = jnp.square(ya - yb)
             kernel = param[...].astype(work_dtype)
             weighted = jnp.matmul(diff_sq, kernel)[..., 0]

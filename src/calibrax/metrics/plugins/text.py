@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
-from calibrax.metrics._utils import _EPSILON
+from calibrax.metrics._utils import _EPSILON, normalize_l2
 from calibrax.metrics.stateful._base import FrozenBackboneMetric
 
 
@@ -74,8 +74,8 @@ class BERTScoreMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         ref = features["reference"]  # (seq_r, dim)
 
         # Cosine similarity matrix (seq_c, seq_r)
-        cand_norm = cand / (jnp.linalg.norm(cand, axis=-1, keepdims=True) + _EPSILON)
-        ref_norm = ref / (jnp.linalg.norm(ref, axis=-1, keepdims=True) + _EPSILON)
+        cand_norm = normalize_l2(cand, axis=-1)
+        ref_norm = normalize_l2(ref, axis=-1)
         sim_matrix = cand_norm @ ref_norm.T
 
         # Precision: max similarity for each candidate token

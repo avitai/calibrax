@@ -22,6 +22,30 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics`: made scale- and offset-invariant statistics independent of data units
+  across `1e-30..1e30`, overflowing means, large offsets (`1e2..1e6`), outliers, and tiny
+  weights (`1e-9`) via a shared single-min/max-pass power-of-two scaling and corrected
+  two-pass centering helper (Chan, Golub & LeVeque 1983) in `metrics/_utils.py` (`weighted_mean`,
+  `coefficient_of_determination`, `r_squared`, `r_squared_adjusted`, `explained_variance`,
+  `pearson_correlation`, `_weighted_pearson`, `_pearson_correlation_matrix`,
+  `concordance_correlation`, `kendall_tau`, weighted `spearman_rank_correlation`,
+  `autocorrelation`, `cosine_distance` via cancellation-free `0.5 * ||x_hat - y_hat||_2^2`,
+  `signal_to_noise_ratio`, `seismic_cross_correlation_misfit`, `seismic_velocity_ssim_misfit`,
+  `_density_weighted_coverage`, `vendi_score`, `_registrations/calculate.py` delegating
+  `relative_error` and `explained_variance`, and shared `normalize_l2` across
+  `learning/{angular,contrastive,proxy}.py` and `plugins/{text,image}.py`). Constant inputs
+  now return `NaN` with exact zero gradient for correlation, `r_squared`, `r_squared_adjusted`,
+  and `explained_variance` (including through `calculate_all`), differing deliberately from
+  `scikit-learn`'s `0`/`1` defaults; `concordance_correlation` returns `0.0` when one input is
+  constant or both are different constants and `NaN` when both are the same constant;
+  `cosine_distance` returns `NaN` with exact zero gradient for a zero vector (previously `1.0`);
+  `signal_to_noise_ratio` returns `+inf` for zero noise, `-inf` for zero signal, and `NaN` for
+  both or non-finite inputs; `seismic_velocity_ssim_misfit` against a constant target falls back
+  to the scaled unit range instead of `_EPSILON` (changing non-identical constant-target misfit
+  from `1.0` to `0.41`); `NaN` inputs propagate everywhere, and infinities give `NaN` except in
+  rank statistics (`kendall_tau`, `spearman_rank_correlation`), where infinities are ordered, and
+  `r_squared` with an infinite prediction (which returns `-inf` because the residual is infinite)
+  (#159).
 - `calibrax.metrics.functional.regression.{relative_error,per_sample_relative_l2,relative_l2_error}`:
   unified with `spectral_convergence` on the shared `relative_l2_norm_ratio` helper built on
   `substrax.math.scaled_norm_ratio` over halved differences, so near-`finfo.max` inputs and wide
