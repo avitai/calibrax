@@ -10,23 +10,24 @@ and uses semantic versioning while the public API stabilizes.
 ### Breaking
 
 - `calibrax.metrics.functional.regression.{relative_error,per_sample_relative_l2,relative_l2_error}`:
-  unified with `spectral_convergence` on the private `relative_l2_norm_ratio` helper (scaling
-  numerator and denominator norms independently via `substrax.math.scaled_norm` and dividing via
-  `substrax.math.safe_divide(..., fill_value=jnp.nan)`), so tiny targets (e.g., `1e-20`, `1e-25`)
-  no longer underflow to `0.0` or saturate on `_EPSILON`, zero targets return `NaN` with finite
-  zero gradient, and masked-out / zero-weighted `NaN` samples in `relative_l2_error` are excluded
-  while active zero-target samples propagate `NaN` (#157).
+  unified with `spectral_convergence` on the shared `relative_l2_norm_ratio` helper built on
+  `substrax.math.scaled_norm_ratio` over halved differences, so near-`finfo.max` inputs and wide
+  scale separations (`2^121`, `2^-120`) stay finite and match float64 references, tiny targets
+  (e.g., `1e-20`, `1e-25`) no longer underflow to `0.0` or saturate on `_EPSILON`, `relative_error`
+  now returns `float32` for `bfloat16` inputs (matching `per_sample_relative_l2` and
+  `relative_l2_error`), zero targets return `NaN` with finite zero gradient, and masked-out /
+  zero-weighted `NaN` samples in `relative_l2_error` are excluded while active zero-target samples
+  propagate `NaN` (#157).
 - `calibrax.metrics.functional.audio.spectral_convergence`: replaced the whole-signal complex
   `rfft` + `_EPSILON` formula with the published STFT magnitude-spectrogram Frobenius-norm ratio
   `|| |STFT(targets)| - |STFT(predictions)| ||_F / || |STFT(targets)| ||_F` (Arik et al. 2018,
   arXiv:1808.06719, Eq. 1) via `jax.scipy.signal.stft(..., boundary="even", padded=False)`
   matching `auraloss` (`n_fft=1024`, `hop_length=256`, `window="hann"`) and `ParallelWaveGAN`
-  reflect-padded `torch.stft` framing, sharing the private `relative_l2_norm_ratio` helper
-  (`substrax.math.scaled_norm` + `substrax.math.safe_divide(..., fill_value=jnp.nan)`), returning
-  `NaN` on silent references (deliberately differing from `auraloss`/`ParallelWaveGAN` clamping),
-  propagating `NaN` across batched `jnp.mean` (use `jax.vmap` for per-signal values), raising
-  `ValueError` for `length < n_fft` or invalid STFT parameters, and updating the registry entry
-  to `is_symmetric=False` (#154).
+  reflect-padded `torch.stft` framing, sharing the `substrax.math.scaled_norm_ratio` helper,
+  returning `NaN` on silent references (deliberately differing from `auraloss`/`ParallelWaveGAN`
+  clamping), propagating `NaN` across batched `jnp.mean` (use `jax.vmap` for per-signal values),
+  raising `ValueError` for `length < n_fft` or invalid STFT parameters, and updating the registry
+  entry to `is_symmetric=False` (#154).
 - `calibrax.metrics.functional.generative.dcr_share`: now raises `ValueError` naming both sample
   counts when `train.shape[0] != holdout.shape[0]`, enforcing the equal-size split precondition
   required for the calibrated `0.5` baseline (#154).
@@ -40,6 +41,12 @@ and uses semantic versioning while the public API stabilizes.
   implicit backbone loading in `compute_from_images`, the `Tracer`-only refusal branch, and the
   post-construction `load_backbone()` method; calling `compute_from_images` without an extractor
   now raises the same `RuntimeError` in eager and traced execution (#156).
+
+### Changed
+
+- Dependencies: raised `substrax` floor from `>=0.1.55,<0.1.56` to `>=0.1.56,<0.1.57` (including
+  `substrax[modal]` and `substrax[notebooks,testing]` extras) and relocked `uv.lock` to adopt
+  `substrax.math.scaled_norm_ratio`.
 
 ## [0.1.42] - 2026-12-27
 

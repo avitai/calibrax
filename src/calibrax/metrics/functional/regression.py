@@ -442,10 +442,11 @@ def mape(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC5
 def relative_error(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
     """Mean relative error (L2 norm ratio).
 
-    Computes ``||predictions - targets||_2 / ||targets||_2`` via
-    :func:`calibrax.metrics._utils.relative_l2_norm_ratio` (independent
-    :func:`substrax.math.scaled_norm` scaling on numerator and denominator),
-    returning ``NaN`` with finite zero gradient when ``||targets||_2 == 0``.
+    Computes ``||predictions - targets||_2 / ||targets||_2`` by halving both
+    inputs before differencing (avoiding overflow near ``finfo.max``) and
+    evaluating the ratio via :func:`substrax.math.scaled_norm_ratio`, returning
+    ``NaN`` with finite zero gradient when ``||targets||_2 == 0``. Narrow
+    floating-point inputs (``float16``, ``bfloat16``) are promoted to ``float32``.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -747,10 +748,10 @@ def per_sample_relative_l2(predictions: ArrayLike, targets: ArrayLike) -> jax.Ar
     """Relative L2 error of each sample, ``||pred_i - target_i|| / ||target_i||``.
 
     Each leading-axis sample is flattened before the norms are taken (the PDEBench
-    convention for operator learning). Delegates to
-    :func:`calibrax.metrics._utils.relative_l2_norm_ratio`, scaling numerator and
-    denominator norms independently via :func:`substrax.math.scaled_norm` and
-    returning ``NaN`` with finite zero gradient for any zero-norm target.
+    convention for operator learning). Halves both inputs before differencing
+    (avoiding overflow near ``finfo.max``) and evaluates the ratio via
+    :func:`substrax.math.scaled_norm_ratio`, returning ``NaN`` with finite zero
+    gradient for any zero-norm target.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -777,9 +778,9 @@ def _relative_l2_of_arrays(pred: jax.Array, target: jax.Array) -> jax.Array:
     """:func:`per_sample_relative_l2` of floating-point arrays already converted and checked.
 
     For :func:`relative_l2_error`, which converts its inputs once to substitute the excluded
-    samples; converting them again costs eager dispatch for nothing. Scales numerator and
-    denominator norms independently via :func:`calibrax.metrics._utils.relative_l2_norm_ratio`
-    so neither overflows nor underflows across the finite floating-point range.
+    samples; converting them again costs eager dispatch for nothing. Halves both inputs
+    before differencing and evaluates the norm ratio via
+    :func:`substrax.math.scaled_norm_ratio`.
 
     Args:
         pred: Predicted fields, ``(n_samples, *field_dims)`` in working floating dtype.
