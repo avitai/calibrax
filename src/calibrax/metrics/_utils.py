@@ -23,6 +23,7 @@ from substrax.math import (
     safe_norm,
     safe_root,
     scaled_norm,
+    scaled_norm_ratio,
     working_float_dtype,
 )
 from substrax.solver import nan_when_false
@@ -56,11 +57,13 @@ def relative_l2_norm_ratio(
 ) -> jax.Array:
     """Scale-independent ``||predictions - targets||_2 / ||targets||_2`` with ``NaN`` at zero.
 
-    Scales the numerator and denominator norms independently via
-    :func:`substrax.math.scaled_norm` so neither overflows nor underflows even when
-    ``predictions`` and ``targets`` differ by many orders of magnitude, and divides via
-    :func:`substrax.math.safe_divide` with ``fill_value=jnp.nan`` so a zero-norm target
-    returns ``NaN`` with finite zero gradient.
+    Forms the halved difference ``predictions * 0.5 - targets * 0.5`` (exact for normal
+    numbers above ``2 * finfo.tiny`` and finite even when inputs approach ``finfo.max``)
+    and delegates to :func:`substrax.math.scaled_norm_ratio` (LAPACK ``xLASSQ`` pair
+    representation with exponent-space ratio and analytic ``custom_jvp``), then multiplies
+    by ``2.0``. Returns ``NaN`` with exact zero gradient when ``||targets||_2 == 0``. As
+    documented on :func:`substrax.math.scaled_norm_ratio`, ratios strictly below
+    ``finfo(work_dtype).tiny`` flush to ``0.0`` under JAX's ``jnp.ldexp``.
 
     Args:
         predictions: Floating-point prediction array.
@@ -70,9 +73,10 @@ def relative_l2_norm_ratio(
     Returns:
         Relative L2 norm ratio array, with ``NaN`` where ``||targets||_2 == 0``.
     """
-    diff_norm = scaled_norm(predictions - targets, axis=axis)
-    target_norm = scaled_norm(targets, axis=axis)
-    return safe_divide(diff_norm, target_norm, fill_value=jnp.nan)
+    half = targets.dtype.type(0.5)
+    return targets.dtype.type(2.0) * scaled_norm_ratio(
+        predictions * half - targets * half, targets, axis=axis
+    )
 
 
 def _shape_mismatch_message(predictions: jax.Array, targets: jax.Array) -> str:

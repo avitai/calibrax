@@ -605,6 +605,158 @@ class TestRelativeL2Error:
 
         assert bool(jnp.isnan(relative_l2_error(pred, target, mask=keep_including_zero)))
 
+    def test_overflow_regime_and_extreme_scale_gaps_match_float64(self) -> None:
+        """Near-max inputs and 2^121 / 2^-120 scale gaps stay finite and match float64."""
+        fmax = np.float32(np.finfo(np.float32).max)
+        cases = [
+            (
+                "0.9max_vs_0.45max",
+                jnp.full((1, 8), np.float32(0.9) * fmax, dtype=jnp.float32),
+                jnp.full((1, 8), np.float32(0.45) * fmax, dtype=jnp.float32),
+            ),
+            (
+                "0.9max_vs_-0.9max",
+                jnp.full((1, 8), np.float32(0.9) * fmax, dtype=jnp.float32),
+                jnp.full((1, 8), np.float32(-0.9) * fmax, dtype=jnp.float32),
+            ),
+            (
+                "gap_2_pos121",
+                jnp.full((1, 8), np.float32(2.0**61), dtype=jnp.float32),
+                jnp.full((1, 8), np.float32(2.0**-60), dtype=jnp.float32),
+            ),
+            (
+                "gap_2_neg120",
+                jnp.array([[np.float32(2.0**60), np.float32(0.0)]], dtype=jnp.float32),
+                jnp.array(
+                    [[np.float32(2.0**60), np.float32(2.0**-60)]],
+                    dtype=jnp.float32,
+                ),
+            ),
+        ]
+
+        for label, pred, target in cases:
+            with jax.enable_x64(True):
+                p64 = jnp.asarray(np.asarray(pred, dtype=np.float64), dtype=jnp.float64)
+                t64 = jnp.asarray(np.asarray(target, dtype=np.float64), dtype=jnp.float64)
+
+                def _ref64(p: jax.Array, t: jax.Array) -> jax.Array:
+                    return jnp.linalg.norm(p - t) / jnp.linalg.norm(t)
+
+                expected = _ref64(p64, t64)
+                cond = float(mixed_condition_number(_ref64, p64, t64))
+
+            assert_forward_error(
+                per_sample_relative_l2(pred, target)[0],
+                expected,
+                condition=cond,
+                what=f"per_sample_relative_l2 {label}",
+            )
+            assert_forward_error(
+                relative_l2_error(pred, target),
+                expected,
+                condition=cond,
+                what=f"relative_l2_error {label}",
+            )
+            assert_forward_error(
+                relative_error(pred, target),
+                expected,
+                condition=cond,
+                what=f"relative_error {label}",
+            )
+
+    def test_composed_ratio_gradients_match_float64_and_stay_finite_near_max(self) -> None:
+        """Composed ratio gradients match float64 under wide scale separation and stay finite near max."""
+        rng = np.random.default_rng(192)
+        base_p = rng.standard_normal((2, 8)).astype(np.float32) + np.float32(2.0)
+        base_t = rng.standard_normal((2, 8)).astype(np.float32) + np.float32(3.0)
+
+        grad_cases = [
+            (
+                "unit_scale",
+                jnp.asarray(base_p, dtype=jnp.float32),
+                jnp.asarray(base_t, dtype=jnp.float32),
+            ),
+            (
+                "both_huge_2_pos40",
+                jnp.asarray(base_p * np.float32(2.0**40), dtype=jnp.float32),
+                jnp.asarray(base_t * np.float32(2.0**40), dtype=jnp.float32),
+            ),
+            (
+                "both_tiny_2_neg40",
+                jnp.asarray(base_p * np.float32(2.0**-40), dtype=jnp.float32),
+                jnp.asarray(base_t * np.float32(2.0**-40), dtype=jnp.float32),
+            ),
+            (
+                "wide_large_over_small",
+                jnp.asarray(base_p * np.float32(2.0**20), dtype=jnp.float32),
+                jnp.asarray(base_t * np.float32(2.0**-20), dtype=jnp.float32),
+            ),
+            (
+                "coord_sep_small_over_large",
+                jnp.array([[2.0**20, 2.0**-20], [2.0**20, -(2.0**-19)]], dtype=jnp.float32),
+                jnp.array([[2.0**20, 0.0], [2.0**20, 0.0]], dtype=jnp.float32),
+            ),
+        ]
+        for label, pred, target in grad_cases:
+            with jax.enable_x64(True):
+                p64 = jnp.asarray(np.asarray(pred, dtype=np.float64), dtype=jnp.float64)
+                t64 = jnp.asarray(np.asarray(target, dtype=np.float64), dtype=jnp.float64)
+
+                def _ref_err_grad(p: jax.Array, t: jax.Array) -> tuple[jax.Array, jax.Array]:
+                    return jax.grad(
+                        lambda x, y: jnp.linalg.norm(x - y) / jnp.linalg.norm(y),
+                        argnums=(0, 1),
+                    )(p, t)
+
+                def _ref_l2_grad(p: jax.Array, t: jax.Array) -> tuple[jax.Array, jax.Array]:
+                    return jax.grad(
+                        lambda x, y: jnp.mean(
+                            jnp.linalg.norm(x - y, axis=1) / jnp.linalg.norm(y, axis=1)
+                        ),
+                        argnums=(0, 1),
+                    )(p, t)
+
+                exp_err_p, exp_err_t = _ref_err_grad(p64, t64)
+                cond_err_p, cond_err_t = mixed_condition_number(_ref_err_grad, p64, t64)
+                exp_l2_p, exp_l2_t = _ref_l2_grad(p64, t64)
+                cond_l2_p, cond_l2_t = mixed_condition_number(_ref_l2_grad, p64, t64)
+
+            got_err_p, got_err_t = jax.grad(relative_error, argnums=(0, 1))(pred, target)
+            got_l2_p, got_l2_t = jax.grad(relative_l2_error, argnums=(0, 1))(pred, target)
+            assert_forward_error(
+                got_err_p,
+                exp_err_p,
+                condition=float(cond_err_p),
+                what=f"grad_p(relative_error) {label}",
+            )
+            assert_forward_error(
+                got_err_t,
+                exp_err_t,
+                condition=float(cond_err_t),
+                what=f"grad_t(relative_error) {label}",
+            )
+            assert_forward_error(
+                got_l2_p,
+                exp_l2_p,
+                condition=float(cond_l2_p),
+                what=f"grad_p(relative_l2_error) {label}",
+            )
+            assert_forward_error(
+                got_l2_t,
+                exp_l2_t,
+                condition=float(cond_l2_t),
+                what=f"grad_t(relative_l2_error) {label}",
+            )
+
+        fmax = np.float32(np.finfo(np.float32).max)
+        for p_mul, t_mul in [(0.9, 0.45), (0.9, -0.9)]:
+            pred = jnp.full((1, 8), np.float32(p_mul) * fmax, dtype=jnp.float32)
+            target = jnp.full((1, 8), np.float32(t_mul) * fmax, dtype=jnp.float32)
+            for fn in (relative_error, relative_l2_error):
+                gp, gt = jax.grad(fn, argnums=(0, 1))(pred, target)
+                assert bool(jnp.all(jnp.isfinite(gp)))
+                assert bool(jnp.all(jnp.isfinite(gt)))
+
 
 class TestMaskedWeightedReduction:
     """The losses take a mask, weights, a reduction and an axis, and agree with hand computations."""

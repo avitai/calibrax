@@ -54,9 +54,10 @@ def spectral_convergence(  # noqa: DOC502, DOC503  # raised by _prepare_arrays /
     at ``1e-8`` / ``1e-7`` and therefore return a finite value on silent
     references, this metric read-out intentionally returns ``NaN`` when the
     reference spectrogram norm is zero (matching Calibrax's rule for undefined
-    statistics). Both Frobenius norms are scaled independently via
-    :func:`substrax.math.scaled_norm` and divided via
-    :func:`substrax.math.safe_divide` with ``fill_value=jnp.nan``. For batched
+    statistics). Both Frobenius norms are evaluated via
+    :func:`substrax.math.scaled_norm_ratio` on the halved magnitude difference
+    so large or tiny spectrograms stay finite and zero references return ``NaN``
+    with finite zero gradient. For batched
     inputs of shape ``(..., length)``, per-signal ratios are averaged with
     :func:`jax.numpy.mean` so any silent reference propagates ``NaN``; use
     :func:`jax.vmap` for per-signal values.
