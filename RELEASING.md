@@ -2,8 +2,11 @@
 
 Calibrax publishes through `.github/workflows/publish.yml`.
 No commit or tag push creates a release by itself. Release timing and versioning
-stay under operator control. The manual `target=github-release` workflow path
-creates a GitHub Release for an explicit existing tag with
+stay under operator control. Every publish builds and checks the distributions
+through the shared `substrax` build gate (including unlocked wheel fresh-install
+verification) and uploads that checked artifact (`python-package-distributions`);
+the workflow builds nothing itself. The manual `target=github-release` workflow
+path creates a GitHub Release for an explicit existing tag with
 `softprops/action-gh-release@v3` and `generate_release_notes: true`, then
 publishes to PyPI with trusted publishing. Publishing an existing GitHub Release
 also runs the PyPI upload path.
@@ -60,8 +63,11 @@ also runs the PyPI upload path.
    gh workflow run publish.yml --ref vX.Y.Z -f target=github-release -f version_tag=vX.Y.Z
    ```
 
-   The workflow verifies that the tag exists, creates the GitHub Release with
-   generated release notes, then publishes to PyPI.
+   The workflow builds and checks the distributions through the shared gate,
+   then verifies that the distribution version matches the tag (`refs/tags/v<version>`
+   and `version_tag` for `target=github-release`), creates the GitHub Release
+   with generated release notes, and publishes those same distributions to PyPI.
+   A published GitHub Release and a `target=pypi` run stop on the same check.
 
 ## Manual Release Recovery
 
