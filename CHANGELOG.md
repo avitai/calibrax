@@ -44,6 +44,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `.github/workflows/`: replaced the duplicated unlocked fresh-wheel jobs in `publish.yml` and
+  `upstream-compat.yml` with calls to
+  `avitai/substrax/.github/workflows/python-gates.yml@da9b24fcd5c1c1b2b703204eb8c161701b1af549`
+  (`only-build: true`, importing `calibrax`, `calibrax.core.adapters`, and `flax.nnx`), and pinned
+  `version: "0.13.4"` on every `astral-sh/setup-uv` workflow step (avoiding `uv 0.14.0` wheel
+  retention under `astral-sh/uv#24194`).
 - Dependencies: raised `substrax` floor from `>=0.1.55,<0.1.56` to `>=0.1.56,<0.1.57` (including
   `substrax[modal]` and `substrax[notebooks,testing]` extras) and relocked `uv.lock` to adopt
   `substrax.math.scaled_norm_ratio`.

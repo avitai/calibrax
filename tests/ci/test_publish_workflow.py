@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -62,20 +63,23 @@ def test_publish_pypi_waits_for_manual_release_creation() -> None:
 
 
 def test_publish_workflow_verifies_unlocked_fresh_wheel_install() -> None:
-    """Publish must test the built wheel in an isolated, lockfile-free environment before upload."""
+    """Publish must call substrax's shared python-gates build gate before upload."""
     workflow = _load_publish_workflow()
     jobs: dict[str, Any] = workflow["jobs"]  # type: ignore[assignment]
     verify = jobs["verify-fresh-install"]
 
-    needs_verify = verify["needs"]
-    assert ({needs_verify} if isinstance(needs_verify, str) else set(needs_verify)) == {"build"}
-    assert not any(
-        str(step.get("uses", "")).startswith("actions/checkout@") for step in verify["steps"]
-    )
-    run_scripts = "\n".join(str(step.get("run", "")) for step in verify["steps"])
-    assert "uv run --isolated --no-project --no-config" in run_scripts
-    assert "import calibrax" in run_scripts
-    assert "from flax import nnx" in run_scripts
+    uses = str(verify.get("uses", ""))
+    assert re.fullmatch(
+        r"avitai/substrax/\.github/workflows/python-gates\.yml@[0-9a-f]{40}",
+        uses,
+    ), f"verify-fresh-install must call python-gates.yml pinned by full commit SHA, got {uses!r}"
+    assert "steps" not in verify
+    params = verify.get("with") or {}
+    assert params.get("package") == "calibrax"
+    assert params.get("only-build") == "true"
+    modules = str(params.get("import-modules", "")).split()
+    assert "calibrax" in modules
+    assert "flax.nnx" in modules
 
     for downstream in ("create-github-release", "publish-testpypi", "publish-pypi"):
         raw_needs = jobs[downstream]["needs"]

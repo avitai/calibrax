@@ -9,6 +9,7 @@ weekly in ``upstream-compat.yml``.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -79,6 +80,20 @@ def test_upstream_compat_workflow_is_non_blocking_and_bypasses_cooldown() -> Non
 
     jobs = workflow["jobs"]
     assert {"fresh-pypi-install", "latest-jax-stack"} <= set(jobs)
-    for job_name in ("fresh-pypi-install", "latest-jax-stack"):
-        runs = "\n".join(step.get("run", "") for step in jobs[job_name]["steps"])
-        assert "--exclude-newer false" in runs
+
+    fresh = jobs["fresh-pypi-install"]
+    uses = str(fresh.get("uses", ""))
+    assert re.fullmatch(
+        r"avitai/substrax/\.github/workflows/python-gates\.yml@[0-9a-f]{40}",
+        uses,
+    ), f"fresh-pypi-install must call python-gates.yml pinned by full commit SHA, got {uses!r}"
+    assert "steps" not in fresh
+    params = fresh.get("with") or {}
+    assert params.get("package") == "calibrax"
+    assert params.get("only-build") == "true"
+    modules = str(params.get("import-modules", "")).split()
+    assert "calibrax" in modules
+    assert "flax.nnx" in modules
+
+    latest_runs = "\n".join(step.get("run", "") for step in jobs["latest-jax-stack"]["steps"])
+    assert "--exclude-newer false" in latest_runs
