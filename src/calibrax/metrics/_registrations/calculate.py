@@ -25,8 +25,10 @@ from calibrax.metrics.functional.regression import (
     _quantile_elementwise,
     CHARBONNIER_ALPHA,
     CHARBONNIER_EPSILON,
+    explained_variance,
     HUBER_DELTA,
     QUANTILE_LEVEL,
+    relative_error,
     relative_l2_error,
 )
 
@@ -101,8 +103,8 @@ def _calculate_regression_fused(
         # medians agree to within run-to-run noise, so the fusion count is the claim.
         "r_squared": coefficient_of_determination(p, t),
         "mape": jnp.mean(abs_diff / (jnp.abs(t) + _EPSILON)),
-        "relative_error": jnp.sqrt(jnp.sum(sq_diff)) / (jnp.sqrt(jnp.sum(t**2)) + _EPSILON),
-        "explained_variance": 1.0 - jnp.var(diff) / (jnp.var(t) + _EPSILON),
+        "relative_error": relative_error(p, t),
+        "explained_variance": explained_variance(p, t),
         "max_error": jnp.max(abs_diff),
         "huber_loss": jnp.mean(_huber_elementwise(sq_diff, abs_diff, HUBER_DELTA)),
         "quantile_loss": jnp.mean(_quantile_elementwise(diff, QUANTILE_LEVEL)),

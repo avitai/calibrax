@@ -18,10 +18,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 import calibrax.metrics._registrations.calculate as registrations
 from calibrax.metrics._registrations.calculate import _calculate_regression_fused
-from calibrax.metrics._utils import _EPSILON, coefficient_of_determination
+from calibrax.metrics._utils import _scaled_centered, coefficient_of_determination
 from calibrax.metrics.functional.regression import r_squared, r_squared_adjusted
 from tests.factories import fusion_count, WeightedSample
 
@@ -307,55 +308,39 @@ class TestTransformations:
         )
 
 
-class TestTheUnweightedPathIsUnchanged:
-    """Sharing the core must not move a single existing result, and does not.
-
-    The core takes a separate unweighted path when neither ``mask`` nor ``weights`` is
-    given, computing the identical expression the three former copies did -- centred on
-    :func:`jax.numpy.mean`, not on ``weighted_mean`` against a ones vector. The earlier
-    draft of this change did use a ones vector, and it shifted the answer by up to 2.5
-    float32 ULP on 7 of these 240 cases; these tests are what made that visible.
-    """
+class TestTheUnweightedPathMatchesExactDefinition:
+    """Sharing the core keeps the unweighted path accurate and lets fused suites reuse it."""
 
     @staticmethod
-    def _former_inline_formula(predictions: jnp.ndarray, targets: jnp.ndarray) -> jnp.ndarray:
-        """What all three call sites computed before they shared one core."""
-        ss_res = jnp.sum((targets - predictions) ** 2)
+    def _f64_r_squared(predictions: jax.Array, targets: jax.Array) -> jax.Array:
+        ss_res = jnp.sum((predictions - targets) ** 2)
         ss_tot = jnp.sum((targets - jnp.mean(targets)) ** 2)
-        return 1.0 - ss_res / (ss_tot + _EPSILON)
+        return 1.0 - ss_res / ss_tot
 
     @pytest.mark.parametrize("seed", [7, 34])
     @pytest.mark.parametrize("size", [8, 80, 4096])
     @pytest.mark.parametrize("offset", [1.0, 1e4])
-    def test_bit_identical_to_the_former_formula(self, seed: int, size: int, offset: float) -> None:
-        """Bit-identical, not approximately equal: ``abs=0.0`` is the point of the test.
-
-        Seed 34 at size 80 with the 1e4 offset is the case the ones-vector draft got
-        wrong, so it is named rather than left to a grid that might stop covering it.
-        """
+    def test_matches_float64_reference(self, seed: int, size: int, offset: float) -> None:
+        """The scaled two-pass core matches float64 R-squared across seeds, sizes, and offsets."""
         rng = np.random.default_rng(seed)
         targets = jnp.asarray(rng.normal(size=size) + offset, dtype=jnp.float32)
         predictions = jnp.asarray(
             np.asarray(targets) + rng.normal(scale=0.4, size=size), dtype=jnp.float32
         )
-        assert float(coefficient_of_determination(predictions, targets)) == float(
-            self._former_inline_formula(predictions, targets)
+        with jax.enable_x64(True):
+            p64 = jnp.asarray(np.asarray(predictions), dtype=jnp.float64)
+            t64 = jnp.asarray(np.asarray(targets), dtype=jnp.float64)
+            ref = float(self._f64_r_squared(p64, t64))
+            cond = float(mixed_condition_number(self._f64_r_squared, p64, t64))
+        assert_forward_error(
+            coefficient_of_determination(predictions, targets),
+            np.float64(ref),
+            condition=max(cond, 1.0),
+            what=f"r2 seed={seed} size={size} offset={offset:g}",
         )
 
-    def test_the_residual_spelling_lets_a_suite_reuse_its_own_binding(self) -> None:
-        """``p - t``, not ``t - p``, is what lets XLA reuse a caller's own residual.
-
-        The two are bit-equal once squared, so nothing numerical depends on the choice --
-        but a fused suite binds ``diff = p - t`` for its other metrics, and XLA reuses that
-        binding only for the spelling it already has. Written the other way round the real
-        regression suite grew from 118 fusions to 122.
-
-        The comparison must happen inside a function that *has* such a binding: measured on
-        the core alone the spelling makes no difference at all, so the same comparison run
-        standalone passes with the spelling reversed and proves nothing. Both sides are
-        compiled in this process, so a jax upgrade that shifts fusion counts globally does
-        not fail this.
-        """
+    def test_delegation_adds_no_fusions_over_inlining(self) -> None:
+        """Calling ``coefficient_of_determination`` compiles identically to inlining its body."""
         rng = np.random.default_rng(3)
         targets = jnp.asarray(rng.normal(size=4096), dtype=jnp.float32)
         predictions = jnp.asarray(
@@ -363,15 +348,20 @@ class TestTheUnweightedPathIsUnchanged:
         )
 
         def suite_delegating(p: jnp.ndarray, t: jnp.ndarray) -> jnp.ndarray:
-            """A caller shaped like the fused suite: it binds the residual, then delegates."""
             diff = p - t
             return jnp.mean(diff**2) + coefficient_of_determination(p, t)
 
         def suite_inline(p: jnp.ndarray, t: jnp.ndarray) -> jnp.ndarray:
-            """The same, with R-squared reusing the binding directly -- the best case."""
             diff = p - t
             sq_diff = diff**2
-            r2 = 1.0 - jnp.sum(sq_diff) / (jnp.sum((t - jnp.mean(t)) ** 2) + _EPSILON)
+            t_centered, _, t_divisor, t_const = _scaled_centered(t)
+            inv_divisor = t.dtype.type(1.0) / t_divisor
+            diff_scaled = p * inv_divisor - t * inv_divisor
+            ss_res = jnp.mean(jnp.square(diff_scaled))
+            ss_tot = jnp.mean(jnp.square(t_centered))
+            valid = (~t_const.reshape(())) & (ss_tot > t.dtype.type(0.0))
+            safe_tot = jnp.where(valid, ss_tot, t.dtype.type(1.0))
+            r2 = jnp.where(valid, t.dtype.type(1.0) - ss_res / safe_tot, jnp.nan)
             return jnp.mean(sq_diff) + r2
 
         assert fusion_count(suite_delegating, predictions, targets) == fusion_count(
@@ -379,7 +369,7 @@ class TestTheUnweightedPathIsUnchanged:
         )
 
     def test_the_real_fused_suite_is_no_larger_for_delegating(self) -> None:
-        """The same invariant on the shipped suite, which is what actually ships."""
+        """The shipped fused suite compiles to the same fusion count as an inline copy."""
         rng = np.random.default_rng(3)
         targets = jnp.asarray(rng.normal(size=4096), dtype=jnp.float32)
         predictions = jnp.asarray(
@@ -387,12 +377,21 @@ class TestTheUnweightedPathIsUnchanged:
         )
         shipped = fusion_count(_calculate_regression_fused, predictions, targets)
         source = inspect.getsource(_calculate_regression_fused)
+        inlined_r2 = (
+            "(lambda _c: (lambda _inv, _valid: nan_when_false(_valid, p.dtype.type(1.0) - "
+            "jnp.mean(jnp.square(p * _inv - t * _inv)) / "
+            "jnp.where(_valid, jnp.mean(jnp.square(_c[0])), p.dtype.type(1.0))))"
+            "(p.dtype.type(1.0) / _c[2], (~_c[3].reshape(())) & "
+            "(jnp.mean(jnp.square(_c[0])) > p.dtype.type(0.0))))"
+            "(_scaled_centered(t))"
+        )
         inlined = source.replace(
             '"r_squared": coefficient_of_determination(p, t),',
-            '"r_squared": 1.0 - jnp.sum(sq_diff) / (jnp.sum((t - jnp.mean(t)) ** 2) + _EPSILON),',
+            f'"r_squared": {inlined_r2},',
         ).replace("def _calculate_regression_fused", "def _reference_fused", 1)
         assert inlined != source, "the delegation line moved; this reference no longer applies"
         namespace = dict(vars(registrations))
+        namespace["_scaled_centered"] = _scaled_centered
         exec(compile(inlined, "<reference>", "exec"), namespace)  # noqa: S102
         reference = fusion_count(namespace["_reference_fused"], predictions, targets)
         assert shipped == reference

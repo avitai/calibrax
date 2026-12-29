@@ -373,6 +373,11 @@ def signal_to_noise_ratio(signal: ArrayLike, noise: ArrayLike) -> jax.Array:
 
     SNR = 10 * log10(|signal|^2 / |noise|^2).
 
+    Returns ``+inf`` when ``noise`` is identically zero and ``signal`` is finite
+    and non-zero, ``-inf`` when ``signal`` is identically zero and ``noise`` is
+    finite and non-zero, and ``NaN`` when both are zero or either input contains
+    ``NaN`` or ``Inf``.
+
     Args:
         signal: Clean signal array.
         noise: Noise signal array (same shape as signal).
@@ -387,10 +392,36 @@ def signal_to_noise_ratio(signal: ArrayLike, noise: ArrayLike) -> jax.Array:
         >>> signal_to_noise_ratio(signal, noise)  # ~40 dB
         ...
     """
-    signal = jnp.asarray(signal, dtype=jnp.float32)
-    noise = jnp.asarray(noise, dtype=jnp.float32)
-
-    signal_power = jnp.mean(signal**2)
-    noise_power = jnp.mean(noise**2)
-
-    return 10.0 * jnp.log10(signal_power / (noise_power + _EPSILON))
+    sig_raw, noise_raw = _prepare_arrays(signal, noise)
+    sig, n_arr = _promote_working_float(sig_raw, noise_raw)
+    dtype = sig.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    d_sig = pow2_divisor(jnp.max(jnp.abs(sig)))
+    d_noise = pow2_divisor(jnp.max(jnp.abs(n_arr)))
+    _, exp_sig = jnp.frexp(d_sig)
+    _, exp_noise = jnp.frexp(d_noise)
+    sig_power = jnp.mean(jnp.square(sig * (one / d_sig)))
+    noise_power = jnp.mean(jnp.square(n_arr * (one / d_noise)))
+    # (p - p) is 0 for finite p and NaN for NaN/Inf, propagating non-finite inputs cleanly
+    # without calling jnp.isfinite. Testing != 0 keeps NaN/Inf off the exact-zero branches.
+    sig_nan_guard = sig_power - sig_power
+    noise_nan_guard = noise_power - noise_power
+    sig_nonzero = sig_power != zero
+    noise_nonzero = noise_power != zero
+    safe_sig = jnp.where(sig_nonzero, sig_power, one)
+    safe_noise = jnp.where(noise_nonzero, noise_power, one)
+    log10_2 = jnp.log10(dtype.type(2.0))
+    finite_snr = (
+        dtype.type(10.0) * (jnp.log10(safe_sig) - jnp.log10(safe_noise))
+        + dtype.type(20.0) * log10_2 * (exp_sig - exp_noise).astype(dtype)
+        + sig_nan_guard
+        + noise_nan_guard
+    )
+    zero_noise = jnp.where(
+        sig_nonzero,
+        jnp.asarray(jnp.inf, dtype=dtype) + sig_nan_guard,
+        jnp.asarray(jnp.nan, dtype=dtype),
+    )
+    zero_sig = jnp.asarray(-jnp.inf, dtype=dtype) + noise_nan_guard
+    return jnp.where(noise_nonzero, jnp.where(sig_nonzero, finite_snr, zero_sig), zero_noise)

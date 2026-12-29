@@ -33,10 +33,6 @@ WEIGHT_GRADIENT_ULPS = 16
 #: an all-zero vector, so a +/-h step at ``w_i = 0`` stays in their domain.
 STEP = 1e-5
 
-#: The same guard as ``calibrax.metrics._utils._EPSILON``, so a reference and the implementation
-#: guard their ratios alike.
-EPSILON = 1e-8
-
 #: A reference statistic of two series and a weight vector.
 Reference = Callable[[np.ndarray, np.ndarray, np.ndarray], float]
 
@@ -79,17 +75,22 @@ def central_difference(
 
 
 def weighted_mean(x: np.ndarray, w: np.ndarray) -> float:
-    """``sum(w x) / (sum(w) + EPSILON)``, the implementation's guarded weighted mean."""
-    return float((w * x).sum() / (w.sum() + EPSILON))
+    """``sum(w x) / sum(w)``, exact float64 weighted mean."""
+    total = float(w.sum())
+    if total <= 0.0:
+        return float("nan")
+    return float((w * x).sum() / total)
 
 
 def r_squared(p: np.ndarray, t: np.ndarray, w: np.ndarray) -> float:
-    """Weighted R-squared, ``SS_tot`` centred on the weighted mean; NaN for no weight."""
+    """Weighted R-squared, ``SS_tot`` centred on the weighted mean; NaN for no weight or constant t."""
     if w.sum() <= 0:
         return float("nan")
     ss_res = float((w * (p - t) ** 2).sum())
     ss_tot = float((w * (t - weighted_mean(t, w)) ** 2).sum())
-    return 1.0 - ss_res / (ss_tot + EPSILON)
+    if ss_tot == 0.0:
+        return float("nan")
+    return 1.0 - ss_res / ss_tot
 
 
 def r_squared_adjusted(p: np.ndarray, t: np.ndarray, w: np.ndarray, k: int = 2) -> float:
@@ -99,25 +100,34 @@ def r_squared_adjusted(p: np.ndarray, t: np.ndarray, w: np.ndarray, k: int = 2) 
     dof = n - k - 1.0
     if dof <= 0:
         return float("nan")
-    return 1.0 - (1.0 - r_squared(p, t, w)) * (n - 1.0) / (dof + EPSILON)
+    return 1.0 - (1.0 - r_squared(p, t, w)) * (n - 1.0) / dof
 
 
 def pearson(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> float:
     """Weighted Pearson r: weighted means, covariance and standard deviations."""
+    if w.sum() <= 0:
+        return float("nan")
     ac = a - weighted_mean(a, w)
     bc = b - weighted_mean(b, w)
-    denominator = np.sqrt((w * ac**2).sum()) * np.sqrt((w * bc**2).sum()) + EPSILON
+    denominator = float(np.sqrt((w * ac**2).sum()) * np.sqrt((w * bc**2).sum()))
+    if denominator == 0.0:
+        return float("nan")
     return float((w * ac * bc).sum() / denominator)
 
 
 def concordance(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> float:
     """Weighted concordance correlation coefficient."""
-    total = w.sum() + EPSILON
+    total = float(w.sum())
+    if total <= 0.0:
+        return float("nan")
     mean_a, mean_b = weighted_mean(a, w), weighted_mean(b, w)
     var_a = (w * (a - mean_a) ** 2).sum() / total
     var_b = (w * (b - mean_b) ** 2).sum() / total
     cov = (w * (a - mean_a) * (b - mean_b)).sum() / total
-    return float(2.0 * cov / (var_a + var_b + (mean_a - mean_b) ** 2 + EPSILON))
+    denom = float(var_a + var_b + (mean_a - mean_b) ** 2)
+    if denom == 0.0:
+        return float("nan")
+    return float(2.0 * cov / denom)
 
 
 def kendall(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> float:
@@ -130,7 +140,10 @@ def kendall(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> float:
     total = pair.sum()
     tied_a = np.where(a_diff == 0, pair, 0.0).sum()
     tied_b = np.where(b_diff == 0, pair, 0.0).sum()
-    return float(concordant / (np.sqrt((total - tied_a) * (total - tied_b)) + EPSILON))
+    denom = float(np.sqrt((total - tied_a) * (total - tied_b)))
+    if denom == 0.0:
+        return float("nan")
+    return float(concordant / denom)
 
 
 def frequency_ranks(x: np.ndarray, w: np.ndarray) -> np.ndarray:

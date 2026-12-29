@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from calibrax.metrics._utils import _EPSILON, _EPSILON_CLIP
+from calibrax.metrics._utils import _EPSILON_CLIP, normalize_l2
 
 
 class ArcFaceLoss(nnx.Module):
@@ -59,10 +59,8 @@ class ArcFaceLoss(nnx.Module):
             Scalar loss value.
         """
         # Normalize embeddings and weights
-        emb_norm = embeddings / (jnp.linalg.norm(embeddings, axis=-1, keepdims=True) + _EPSILON)
-        w_norm = self._weight[...] / (
-            jnp.linalg.norm(self._weight[...], axis=0, keepdims=True) + _EPSILON
-        )
+        emb_norm = normalize_l2(embeddings, axis=-1)
+        w_norm = normalize_l2(self._weight[...], axis=0)
 
         # Cosine similarity
         cos_theta = emb_norm @ w_norm
@@ -123,10 +121,8 @@ class CosFaceLoss(nnx.Module):
         Returns:
             Scalar loss value.
         """
-        emb_norm = embeddings / (jnp.linalg.norm(embeddings, axis=-1, keepdims=True) + _EPSILON)
-        w_norm = self._weight[...] / (
-            jnp.linalg.norm(self._weight[...], axis=0, keepdims=True) + _EPSILON
-        )
+        emb_norm = normalize_l2(embeddings, axis=-1)
+        w_norm = normalize_l2(self._weight[...], axis=0)
 
         cos_theta = emb_norm @ w_norm
         one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1])

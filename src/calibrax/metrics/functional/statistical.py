@@ -20,20 +20,21 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.stats import rankdata
 from jax.typing import ArrayLike
-from substrax.math import as_bool_mask, working_float_dtype
+from substrax.math import as_bool_mask, pow2_divisor, working_float_dtype
+from substrax.solver import nan_when_false
 from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
-    _EPSILON,
     _FEATURE_MATRIX_NDIM,
     _MIN_CORRELATED_FEATURES,
+    _normalize_weights,
     _promote_working_float,
+    _scaled_centered,
     _SERIES_NDIM,
     nan_when_empty,
     safe_root,
     sample_weights,
     substitute_excluded,
-    weighted_mean,
 )
 from calibrax.statistics.ranks import midranks
 
@@ -59,7 +60,10 @@ def pearson_correlation(
 
     Note:
         Direction: HIGHER (1.0 = perfect positive correlation).
-        Range: [-1, 1].
+        Range: [-1, 1]. Returns ``NaN`` with exact zero gradient when either
+        input is constant (or the selection is empty), matching
+        ``scipy.stats.pearsonr`` and differing deliberately from defaults that
+        return ``0.0``.
         Measures linear association only.
 
     Args:
@@ -92,19 +96,16 @@ def pearson_correlation(
     if mask is None and weights is None:
         if a_arr.size == 0:
             return jnp.array(jnp.nan, dtype=out_dtype)
-        # The unweighted path expresses "no weights" by not having any, rather than by
-        # multiplying through a vector of ones. Both the cost and the answer turn on that:
-        # routing it through `sample_weights` and `weighted_mean` moved the result by up to
-        # 1 float32 ULP against the pre-weights implementation, and took one eager call from
-        # 462 Python-level calls to 1014 -- on the branch every existing caller takes. The
-        # suite's one benchmark covers `mse`, so nothing caught it.
-        a_centered = a_arr - jnp.mean(a_arr)
-        b_centered = b_arr - jnp.mean(b_arr)
+        a_centered, _, _, a_const = _scaled_centered(a_arr)
+        b_centered, _, _, b_const = _scaled_centered(b_arr)
+        ss_a = jnp.sum(jnp.square(a_centered))
+        ss_b = jnp.sum(jnp.square(b_centered))
         cov = jnp.sum(a_centered * b_centered)
-        return cov / (
-            safe_root(jnp.sum(jnp.square(a_centered))) * safe_root(jnp.sum(jnp.square(b_centered)))
-            + _EPSILON
-        )
+        zero = out_dtype.type(0.0)
+        one = out_dtype.type(1.0)
+        valid = (~a_const.reshape(())) & (~b_const.reshape(())) & (ss_a > zero) & (ss_b > zero)
+        safe_denom = jnp.where(valid, safe_root(ss_a) * safe_root(ss_b), one)
+        return nan_when_false(valid, cov / safe_denom)
 
     # Fold the mask and weights at the input's own shape, then flatten alongside the data.
     # Broadcasting against the raveled shape instead would refuse a mask shaped like a
@@ -134,16 +135,23 @@ def _weighted_pearson(a: jax.Array, b: jax.Array, w: jax.Array) -> jax.Array:
     a_f = a if a.dtype == out_dtype else a.astype(out_dtype)
     b_f = b if b.dtype == out_dtype else b.astype(out_dtype)
     w_f = w if w.dtype == out_dtype else w.astype(out_dtype)
-    a_centered = a_f - weighted_mean(a_f, w_f)
-    b_centered = b_f - weighted_mean(b_f, w_f)
-    cov = jnp.sum(w_f * a_centered * b_centered)
-    # The guarded root, because an empty selection or a constant input drives these sums
-    # to zero, where the plain root's derivative is infinite and `d/dw` comes back non-finite
-    # in every entry -- including the elements that were not the problem. The value is the
-    # same number at every input; only the derivative at zero differs.
-    std_a = safe_root(jnp.sum(w_f * jnp.square(a_centered)))
-    std_b = safe_root(jnp.sum(w_f * jnp.square(b_centered)))
-    return nan_when_empty(cov / (std_a * std_b + _EPSILON), w_f)
+    w_s, w_sum, has_weight = _normalize_weights(w_f)
+    a_centered, _, _, a_const = _scaled_centered(
+        a_f, weights=w_s, weight_sum=w_sum, has_weight=has_weight
+    )
+    b_centered, _, _, b_const = _scaled_centered(
+        b_f, weights=w_s, weight_sum=w_sum, has_weight=has_weight
+    )
+    cov = jnp.sum(w_s * a_centered * b_centered)
+    ss_a = jnp.sum(w_s * jnp.square(a_centered))
+    ss_b = jnp.sum(w_s * jnp.square(b_centered))
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    valid = (
+        has_weight & (~a_const.reshape(())) & (~b_const.reshape(())) & (ss_a > zero) & (ss_b > zero)
+    )
+    safe_denom = jnp.where(valid, safe_root(ss_a) * safe_root(ss_b), one)
+    return nan_when_false(valid, cov / safe_denom)
 
 
 def spearman_rank_correlation(
@@ -216,7 +224,8 @@ def spearman_rank_correlation(
     given = None if weights is None else w
     a_arr = substitute_excluded(a_arr, flat_mask, given)
     b_arr = substitute_excluded(b_arr, flat_mask, given)
-    return _weighted_pearson(midranks(a_arr, weights=w), midranks(b_arr, weights=w), w)
+    w_s, _, _ = _normalize_weights(w)
+    return _weighted_pearson(midranks(a_arr, weights=w_s), midranks(b_arr, weights=w_s), w_s)
 
 
 def kendall_tau(
@@ -311,42 +320,55 @@ def kendall_tau(
         a_arr = substitute_excluded(a_arr, flat_mask, given)
         b_arr = substitute_excluded(b_arr, flat_mask, given)
 
-    # Pairwise comparisons using broadcasting
-    a_diff = a_arr[:, None] - a_arr[None, :]  # (n, n)
-    b_diff = b_arr[:, None] - b_arr[None, :]  # (n, n)
+    # Overflow-free pairwise sign comparisons (avoiding a_i - a_j overflow near finfo.max).
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    a_gt = a_arr[:, None] > a_arr[None, :]
+    a_lt = a_arr[:, None] < a_arr[None, :]
+    b_gt = b_arr[:, None] > b_arr[None, :]
+    b_lt = b_arr[:, None] < b_arr[None, :]
+    a_eq = a_arr[:, None] == a_arr[None, :]
+    b_eq = b_arr[:, None] == b_arr[None, :]
+    # Infinities carry an order in rank statistics (matching scipy.stats.kendalltau); only NaN
+    # makes a pair undefined.
+    a_not_nan = ~jnp.isnan(a_arr)
+    b_not_nan = ~jnp.isnan(b_arr)
+    a_sign = jnp.where(
+        a_not_nan[:, None] & a_not_nan[None, :],
+        jnp.where(a_gt, one, jnp.where(a_lt, -one, zero)),
+        jnp.nan,
+    )
+    b_sign = jnp.where(
+        b_not_nan[:, None] & b_not_nan[None, :],
+        jnp.where(b_gt, one, jnp.where(b_lt, -one, zero)),
+        jnp.nan,
+    )
 
     # Upper triangle only (avoid double counting and diagonal)
     upper = jnp.triu(jnp.ones((n, n), dtype=jnp.bool_), k=1)
-    agreement = jnp.sign(a_diff) * jnp.sign(b_diff)
+    agreement = a_sign * b_sign
 
     if pair_scale is None:
-        concordant_minus_discordant = jnp.sum(jnp.where(upper, agreement, 0.0))
-        total_pairs = n * (n - 1) / 2
-        tied_in_a = jnp.sum(upper & (a_diff == 0)).astype(out_dtype)
-        tied_in_b = jnp.sum(upper & (b_diff == 0)).astype(out_dtype)
-        # Spelled exactly as it was before the weighted path existed, and kept in this
-        # branch rather than shared below, so the unweighted compiled graph does not move.
-        # Nothing here can reach the root's singularity: `total_pairs` is a positive
-        # constant and the tie counts are integers below it unless every pair is tied, which
-        # needs a constant input, and a constant input has no unweighted caller to serve.
-        untied_pairs = jnp.sqrt((total_pairs - tied_in_a) * (total_pairs - tied_in_b))
-    else:
-        # One weight per pair, zero wherever either element is excluded, so a masked element
-        # leaves every pair it belongs to out of all three totals at once. Folded at the
-        # input's own shape then flattened, so the pair weights line up with the flattened
-        # elements however the caller shaped them.
-        pair_weight = jnp.where(upper, pair_scale[:, None] * pair_scale[None, :], 0.0)
-        concordant_minus_discordant = jnp.sum(pair_weight * agreement)
-        total_pairs = jnp.sum(pair_weight)
-        tied_in_a = jnp.sum(jnp.where(a_diff == 0, pair_weight, 0.0))
-        tied_in_b = jnp.sum(jnp.where(b_diff == 0, pair_weight, 0.0))
-        # The guarded root here, where all three totals are weighted sums that an empty
-        # selection drives to zero together. A constant input reaches it exactly as well:
-        # every pair is tied, so `total_pairs - tied_in_b` is zero rather than merely small.
-        untied_pairs = safe_root((total_pairs - tied_in_a) * (total_pairs - tied_in_b))
-        return nan_when_empty(concordant_minus_discordant / (untied_pairs + _EPSILON), pair_scale)
+        concordant_minus_discordant = jnp.sum(jnp.where(upper, agreement, zero))
+        total_pairs = out_dtype.type(n * (n - 1) / 2)
+        tied_in_a = jnp.sum(upper & a_eq).astype(out_dtype)
+        tied_in_b = jnp.sum(upper & b_eq).astype(out_dtype)
+        untied_sq = (total_pairs - tied_in_a) * (total_pairs - tied_in_b)
+        valid = untied_sq > zero
+        safe_untied = jnp.where(valid, safe_root(untied_sq), one)
+        return nan_when_false(valid, concordant_minus_discordant / safe_untied)
 
-    return concordant_minus_discordant / (untied_pairs + _EPSILON)
+    # Scale pair weights by a power of two so scaling all weights by 1e-9 leaves tau-b exact.
+    w_s, _, has_weight = _normalize_weights(pair_scale)
+    pair_weight = jnp.where(upper, w_s[:, None] * w_s[None, :], zero)
+    concordant_minus_discordant = jnp.sum(pair_weight * agreement)
+    total_pairs = jnp.sum(pair_weight)
+    tied_in_a = jnp.sum(jnp.where(a_eq, pair_weight, zero))
+    tied_in_b = jnp.sum(jnp.where(b_eq, pair_weight, zero))
+    untied_sq = (total_pairs - tied_in_a) * (total_pairs - tied_in_b)
+    valid = has_weight & (untied_sq > zero)
+    safe_untied = jnp.where(valid, safe_root(untied_sq), one)
+    return nan_when_false(valid, concordant_minus_discordant / safe_untied)
 
 
 def concordance_correlation(
@@ -399,38 +421,112 @@ def concordance_correlation(
         1.0
     """
     a_raw = jnp.asarray(a)
-    a_arr = a_raw.ravel()
-    b_arr = jnp.asarray(b).ravel()
+    b_raw = jnp.asarray(b)
+    out_dtype = working_float_dtype(a_raw.dtype, b_raw.dtype)
+    a_flat = a_raw.ravel()
+    b_flat = b_raw.ravel()
+    a_arr = a_flat if a_flat.dtype == out_dtype else a_flat.astype(out_dtype)
+    b_arr = b_flat if b_flat.dtype == out_dtype else b_flat.astype(out_dtype)
     if a_arr.size != b_arr.size:
         raise ValueError(f"Shape mismatch: a has {a_arr.size} elements, b has {b_arr.size}")
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    two = out_dtype.type(2.0)
     if mask is None and weights is None:
         if a_arr.size == 0:
-            return jnp.array(jnp.nan, dtype=working_float_dtype(a_arr.dtype, b_arr.dtype))
-        # As in `pearson_correlation`: the ones vector is neither free nor bit-neutral.
-        # Measured against the pre-weights implementation, routing this path through it
-        # moved the result by up to 2 float32 ULP and took an eager call from 424
-        # Python-level calls to 1239.
-        mean_a = jnp.mean(a_arr)
-        mean_b = jnp.mean(b_arr)
-        cov = jnp.mean((a_arr - mean_a) * (b_arr - mean_b))
-        denom = jnp.var(a_arr) + jnp.var(b_arr) + (mean_a - mean_b) ** 2
-        return 2.0 * cov / (denom + _EPSILON)
+            return jnp.array(jnp.nan, dtype=out_dtype)
+        hi_a, lo_a = jnp.max(a_arr), jnp.min(a_arr)
+        hi_b, lo_b = jnp.max(b_arr), jnp.min(b_arr)
+        max_abs = jnp.maximum(
+            jnp.maximum(jnp.abs(hi_a), jnp.abs(lo_a)),
+            jnp.maximum(jnp.abs(hi_b), jnp.abs(lo_b)),
+        )
+        joint_divisor = pow2_divisor(max_abs)
+        inv_joint = one / joint_divisor
+        a_const = (hi_a * inv_joint) - (lo_a * inv_joint) == zero
+        b_const = (hi_b * inv_joint) - (lo_b * inv_joint) == zero
+        a_centered, mean_a_s, _, _ = _scaled_centered(
+            a_arr, divisor=joint_divisor, is_constant=a_const
+        )
+        b_centered, mean_b_s, _, _ = _scaled_centered(
+            b_arr, divisor=joint_divisor, is_constant=b_const
+        )
+        var_a = jnp.where(a_const, zero, jnp.mean(jnp.square(a_centered)))
+        var_b = jnp.where(b_const, zero, jnp.mean(jnp.square(b_centered)))
+        cov = jnp.where(a_const | b_const, zero, jnp.mean(a_centered * b_centered))
+        # Difference computed directly on scaled inputs so large offsets cancel cleanly.
+        mean_diff = jnp.mean(a_arr * inv_joint - b_arr * inv_joint)
+        denom = var_a + var_b + jnp.square(mean_diff)
+        both_same_const = a_const & b_const & (mean_a_s.reshape(()) == mean_b_s.reshape(()))
+        valid = (~both_same_const) & (denom != zero)
+        safe_denom = jnp.where(valid, denom, one)
+        return nan_when_false(valid, two * cov / safe_denom)
 
-    w = sample_weights(mask, weights, a_raw.shape).ravel()
-    flat_mask = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), a_raw.shape).ravel()
-    # Before any arithmetic, so an excluded NaN reaches neither the moments nor the
-    # gradient. The unweighted path returned above, so this always has work to do.
+    return _weighted_concordance(a_arr, b_arr, a_raw.shape, mask, weights)
+
+
+def _weighted_concordance(
+    a_arr: jax.Array,
+    b_arr: jax.Array,
+    shape: tuple[int, ...],
+    mask: ArrayLike | None,
+    weights: ArrayLike | None,
+) -> jax.Array:
+    """Weighted/masked Lin's concordance correlation using a shared power-of-two scale."""
+    out_dtype = a_arr.dtype
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    two = out_dtype.type(2.0)
+    w = sample_weights(mask, weights, shape, dtype=out_dtype).ravel()
+    flat_mask = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), shape).ravel()
     given = None if weights is None else w
-    a_arr = substitute_excluded(a_arr, flat_mask, given)
-    b_arr = substitute_excluded(b_arr, flat_mask, given)
-    total = jnp.sum(w) + _EPSILON
-    mean_a = weighted_mean(a_arr, w)
-    mean_b = weighted_mean(b_arr, w)
-    var_a = jnp.sum(w * (a_arr - mean_a) ** 2) / total
-    var_b = jnp.sum(w * (b_arr - mean_b) ** 2) / total
-    cov = jnp.sum(w * (a_arr - mean_a) * (b_arr - mean_b)) / total
-    denom = var_a + var_b + (mean_a - mean_b) ** 2
-    return nan_when_empty(2.0 * cov / (denom + _EPSILON), w)
+    a_sub = substitute_excluded(a_arr, flat_mask, given)
+    b_sub = substitute_excluded(b_arr, flat_mask, given)
+    w_s, w_sum, has_weight = _normalize_weights(w)
+    active = w_s > zero
+    inf = jnp.asarray(jnp.inf, dtype=out_dtype)
+    hi_a = jnp.max(jnp.where(active, a_sub, -inf))
+    lo_a = jnp.min(jnp.where(active, a_sub, inf))
+    hi_b = jnp.max(jnp.where(active, b_sub, -inf))
+    lo_b = jnp.min(jnp.where(active, b_sub, inf))
+    max_abs = jnp.where(
+        has_weight,
+        jnp.maximum(
+            jnp.maximum(jnp.abs(hi_a), jnp.abs(lo_a)),
+            jnp.maximum(jnp.abs(hi_b), jnp.abs(lo_b)),
+        ),
+        zero,
+    )
+    joint_divisor = pow2_divisor(max_abs)
+    inv_joint = one / joint_divisor
+    a_const = has_weight & ((hi_a * inv_joint) - (lo_a * inv_joint) == zero)
+    b_const = has_weight & ((hi_b * inv_joint) - (lo_b * inv_joint) == zero)
+    a_centered, mean_a_s, _, _ = _scaled_centered(
+        a_sub,
+        weights=w_s,
+        weight_sum=w_sum,
+        has_weight=has_weight,
+        divisor=joint_divisor,
+        is_constant=a_const,
+    )
+    b_centered, mean_b_s, _, _ = _scaled_centered(
+        b_sub,
+        weights=w_s,
+        weight_sum=w_sum,
+        has_weight=has_weight,
+        divisor=joint_divisor,
+        is_constant=b_const,
+    )
+    safe_w_sum = jnp.where(has_weight, w_sum, one)
+    var_a = jnp.where(a_const, zero, jnp.sum(w_s * jnp.square(a_centered)) / safe_w_sum)
+    var_b = jnp.where(b_const, zero, jnp.sum(w_s * jnp.square(b_centered)) / safe_w_sum)
+    cov = jnp.where(a_const | b_const, zero, jnp.sum(w_s * a_centered * b_centered) / safe_w_sum)
+    mean_diff = jnp.sum(w_s * (a_sub * inv_joint - b_sub * inv_joint)) / safe_w_sum
+    denom = var_a + var_b + jnp.square(mean_diff)
+    both_same_const = a_const & b_const & (mean_a_s.reshape(()) == mean_b_s.reshape(()))
+    valid = has_weight & (~both_same_const) & (denom != zero)
+    safe_denom = jnp.where(valid, denom, one)
+    return nan_when_false(valid, two * cov / safe_denom)
 
 
 # Minimum sample count for a defined sample Pearson correlation.
@@ -440,18 +536,18 @@ _MIN_CORRELATION_SAMPLES = 2
 def _pearson_correlation_matrix(matrix: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Compute the feature Pearson correlation matrix and per-column validity mask.
 
-    Constancy is decided by exact column equality (``max == min`` per column, matching
-    ``scipy.stats.pearsonr``) rather than centred sum of squares, so repeated non-dyadic
-    values (such as ``0.1`` in float32) are always recognised as constant regardless of
-    row count. Constant or non-finite columns are zeroed before the matrix product so both
-    the correlation matrix and its reverse-mode gradients stay finite everywhere; callers
-    mask out invalid columns using the returned boolean vector.
+    Delegates per-column scaling, corrected two-pass centring, and exact constancy
+    detection to :func:`calibrax.metrics._utils._scaled_centered`, so arbitrary column
+    scales, large offsets, and repeated non-dyadic values (such as ``0.1`` in float32)
+    are handled accurately without overflow, underflow, or rounding drift. Constant or
+    non-finite columns are zeroed before the matrix product so both the correlation
+    matrix and its reverse-mode gradients stay finite everywhere; callers mask out
+    invalid columns using the returned boolean vector.
     """
     all_finite = jnp.all(jnp.isfinite(matrix), axis=0)
-    non_constant = jnp.max(matrix, axis=0) != jnp.min(matrix, axis=0)
-    centered = matrix - jnp.mean(matrix, axis=0, keepdims=True)
+    centered, _, _, is_constant = _scaled_centered(matrix, axis=0)
     sum_sq = jnp.sum(jnp.square(centered), axis=0)
-    valid = all_finite & non_constant & (sum_sq > 0.0) & jnp.isfinite(sum_sq)
+    valid = all_finite & (~is_constant.reshape(-1)) & (sum_sq > 0.0) & jnp.isfinite(sum_sq)
     safe_std = jnp.where(valid, safe_root(sum_sq), jnp.ones_like(sum_sq))
     zero = jnp.zeros((), dtype=matrix.dtype)
     normed = jnp.where(valid[None, :], centered / safe_std[None, :], zero)
@@ -543,7 +639,9 @@ def autocorrelation(series: ArrayLike, *, max_lag: int) -> jax.Array:
     Raises:
         ValueError: If ``max_lag`` exceeds the sequence length or is not positive.
     """
-    data = jnp.asarray(series, dtype=jnp.float32)
+    data_raw = jnp.asarray(series)
+    dtype = working_float_dtype(data_raw.dtype)
+    data = data_raw if data_raw.dtype == dtype else data_raw.astype(dtype)
     if data.ndim != _SERIES_NDIM:
         msg = f"series must have shape (batch, sequence, features), got {data.shape}"
         raise ValueError(msg)
@@ -554,13 +652,27 @@ def autocorrelation(series: ArrayLike, *, max_lag: int) -> jax.Array:
             f"max_lag must be between 1 and the sequence length ({sequence_length}), got {max_lag}"
         )
         raise ValueError(msg)
-    centred = data - jnp.mean(data, axis=1, keepdims=True)
-    values = [jnp.mean(centred**2)]
+    # One shared power-of-two scale across the batch preserves relative sequence weights while
+    # two-pass centring per sequence removes constant offsets without rounding drift.
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    hi = jnp.max(data, axis=1, keepdims=True)
+    lo = jnp.min(data, axis=1, keepdims=True)
+    batch_divisor = pow2_divisor(jnp.max(jnp.maximum(jnp.abs(hi), jnp.abs(lo))))
+    inv_batch = one / batch_divisor
+    is_const = (hi * inv_batch) - (lo * inv_batch) == zero
+    centred, _, _, _ = _scaled_centered(
+        data, divisor=batch_divisor, is_constant=is_const, axis=1, zero_constant=True
+    )
+    values = [jnp.mean(jnp.square(centred))]
     values.extend(
         jnp.mean(centred[:, :-lag, :] * centred[:, lag:, :]) for lag in range(1, valid_max_lag)
     )
     function = jnp.stack(values)
-    return jnp.where(function[0] > 0.0, function / (function[0] + _EPSILON), function)
+    # Test != 0 rather than > 0 so NaN/Inf propagate as NaN instead of taking the zero branch.
+    nonzero = function[0] != zero
+    safe_f0 = jnp.where(nonzero, function[0], one)
+    return jnp.where(nonzero, function / safe_f0, jnp.zeros_like(function))
 
 
 def skewness(data: ArrayLike) -> jax.Array:

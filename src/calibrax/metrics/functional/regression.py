@@ -33,6 +33,7 @@ from calibrax.metrics._utils import (
     _prepare_arrays,
     _prepare_ensemble_arrays,
     _promote_working_float,
+    _scaled_centered,
     coefficient_of_determination,
     excluded_difference,
     reduce_values,
@@ -316,7 +317,9 @@ def r_squared(  # noqa: DOC502  # raised by _prepare_arrays
 
     Note:
         Direction: HIGHER (1.0 = perfect fit, 0.0 = mean predictor).
-        Range: (-inf, 1].
+        Range: (-inf, 1]. ``NaN`` with exact zero gradient when ``targets`` is
+        constant (or the selection is empty), differing deliberately from
+        ``scikit-learn``'s default which returns ``0.0`` or ``1.0``.
         Not a true metric -- not a distance function.
 
     Args:
@@ -411,7 +414,10 @@ def r_squared_adjusted(  # noqa: DOC502  # raised by _prepare_arrays
     # zero weight leaves the observation in the sample, so `residual_dof` stays positive;
     # the core already reads NaN for that selection, and NaN passes through the correction.
     residual_dof = n - num_predictors - 1
-    return nan_when_false(residual_dof > 0, 1.0 - (1.0 - r2) * (n - 1) / (residual_dof + _EPSILON))
+    valid_dof = residual_dof > 0
+    one = r2.dtype.type(1.0)
+    safe_dof = jnp.where(valid_dof, jnp.asarray(residual_dof, dtype=r2.dtype), one)
+    return nan_when_false(valid_dof, one - (one - r2) * (n - 1) / safe_dof)
 
 
 def mape(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
@@ -471,12 +477,15 @@ def relative_error(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # 
 def explained_variance(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
     """Explained variance score.
 
-    Computes ``1 - Var(targets - predictions) / Var(targets)``. Similar to
-    R-squared but uses variance of residuals instead of sum of squares.
+    Computes ``1 - Var(targets - predictions) / Var(targets)`` via power-of-two
+    scaling and corrected two-pass centering so the score is invariant under
+    arbitrary amplitude scaling and constant offsets.
 
     Note:
         Direction: HIGHER (1.0 = perfect).
-        Range: (-inf, 1].
+        Range: (-inf, 1]. ``NaN`` with exact zero gradient when ``targets`` is
+        constant (zero variance), differing deliberately from ``scikit-learn``'s
+        default which returns ``0.0`` or ``1.0``.
         Not a true metric -- not a distance function.
         Unlike R-squared, explained variance is invariant to constant bias
         in predictions.
@@ -486,15 +495,27 @@ def explained_variance(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
         targets: Ground truth values.
 
     Returns:
-        Explained variance as a scalar value.
+        Explained variance as a scalar value, or ``NaN`` for constant targets.
 
     Raises:
         ValueError: If shapes do not match.
     """
-    p, t = _prepare_arrays(predictions, targets)
-    residual_var = jnp.var(t - p)
-    target_var = jnp.var(t)
-    return 1.0 - residual_var / (target_var + _EPSILON)
+    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
+    dtype = t.dtype
+    if t.size == 0:
+        return jnp.array(jnp.nan, dtype=dtype)
+    one = dtype.type(1.0)
+    t_centered, _, t_divisor, t_const = _scaled_centered(t)
+    inv_divisor = one / t_divisor
+    diff_scaled = t * inv_divisor - p * inv_divisor
+    diff_centered, _, _, _ = _scaled_centered(
+        diff_scaled, divisor=one, is_constant=jnp.bool_(False)
+    )
+    res_var = jnp.mean(jnp.square(diff_centered))
+    tgt_var = jnp.mean(jnp.square(t_centered))
+    valid = (~t_const.reshape(())) & (tgt_var > dtype.type(0.0))
+    safe_tgt_var = jnp.where(valid, tgt_var, one)
+    return nan_when_false(valid, one - res_var / safe_tgt_var)
 
 
 def max_error(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays

@@ -28,9 +28,9 @@ from substrax.solver import nan_when_false
 from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
-    _EPSILON,
     _per_sample_pow2_divisor,
     _prepare_arrays,
+    _scaled_centered,
     safe_divide,
     safe_norm,
 )
@@ -160,18 +160,22 @@ def _ncc_misfit_trace(target: jax.Array, prediction: jax.Array) -> jax.Array:
     Returns:
         The trace's misfit, in [0, 2].
     """
-    tc = target - jnp.mean(target)
-    pc = prediction - jnp.mean(prediction)
+    dtype = target.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    tc, _, _, t_const = _scaled_centered(target)
+    pc, _, _, p_const = _scaled_centered(prediction)
     denom = safe_norm(tc) * safe_norm(pc)
-    corr = jnp.correlate(tc, pc, mode="full") / jnp.maximum(denom, _EPSILON)
+    flat = t_const.reshape(()) | p_const.reshape(()) | (denom == zero)
+    safe_denom = jnp.where(flat, one, denom)
+    corr = jnp.correlate(tc, pc, mode="full") / safe_denom
     # A normalized cross-correlation lies in [-1, 1]; the clip removes rounding past the bounds.
-    misfit = 1.0 - jnp.clip(jnp.max(corr), -1.0, 1.0)
+    misfit = one - jnp.clip(jnp.max(corr), -one, one)
     # Two identical traces correlate exactly 1 at lag 0, the maximum, so the misfit and its
     # gradient are exactly 0 there; the rounded quotient reads 1 - ulp on some traces. A flat
     # trace has no correlation structure, so against any other trace it scores the worst, 1.
-    flat = denom < _EPSILON
-    misfit = jnp.where(flat, 1.0, misfit)
-    return jnp.where(jnp.all(target == prediction), 0.0, misfit)
+    misfit = jnp.where(flat, one, misfit)
+    return jnp.where(jnp.all(target == prediction), zero, misfit)
 
 
 def seismic_cross_correlation_misfit(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
@@ -233,7 +237,10 @@ def seismic_velocity_ssim_misfit(
     Args:
         predictions: Predicted velocity model, shape ``(H, W)`` or ``(H, W, C)``.
         targets: True velocity model, the same shape.
-        max_val: The dynamic range; ``max(targets) - min(targets)`` by default.
+        max_val: The dynamic range; ``max(targets) - min(targets)`` by default
+            (falling back to the scaled unit range ``1.0`` when ``targets`` is
+            constant, so constant-target misfit against a varying prediction is
+            scale-invariant rather than clamping ``max_val`` at ``_EPSILON``).
 
     Returns:
         ``1 - SSIM``, a scalar. 0.0 for identical models.
@@ -246,7 +253,17 @@ def seismic_velocity_ssim_misfit(
     """
     pred, target = _inexact_pair(predictions, targets)
     if max_val is None:
-        max_val = jnp.maximum(jnp.max(target) - jnp.min(target), _EPSILON)
+        dtype = target.dtype
+        one = dtype.type(1.0)
+        scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(pred)), jnp.max(jnp.abs(target))))
+        inv_scale = one / scale
+        pred_s = pred * inv_scale
+        target_s = target * inv_scale
+        hi = jnp.max(target_s)
+        lo = jnp.min(target_s)
+        is_const = (hi - lo) == dtype.type(0.0)
+        max_val_s = jnp.where(is_const, one, hi - lo)
+        return one - ssim(pred_s, target_s, max_val=max_val_s)
     return 1.0 - ssim(pred, target, max_val=max_val)
 
 

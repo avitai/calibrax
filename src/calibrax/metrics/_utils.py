@@ -37,6 +37,7 @@ _MIN_NORM = 1e-15
 
 __all__ = [
     "floor_at",
+    "normalize_l2",
     "pow2_divisor",
     "safe_asinh",
     "safe_divide",
@@ -46,6 +47,159 @@ __all__ = [
     "scaled_norm",
     "relative_l2_norm_ratio",
 ]
+
+
+def _normalize_weights(weights: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Scale non-negative weights by a power of two so sums never underflow or overflow.
+
+    Args:
+        weights: Floating-point non-negative weight array.
+
+    Returns:
+        Tuple ``(scaled_weights, weight_sum, has_weight)``.
+    """
+    zero = weights.dtype.type(0.0)
+    w_divisor = pow2_divisor(jnp.max(jnp.abs(weights)))
+    w_scaled = weights / w_divisor
+    w_sum = jnp.sum(w_scaled)
+    return w_scaled, w_sum, w_sum > zero
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("zero_constant", "axis"))
+def _scaled_centered(
+    values: jax.Array,
+    *,
+    weights: jax.Array | None = None,
+    weight_sum: jax.Array | None = None,
+    has_weight: jax.Array | None = None,
+    divisor: jax.Array | None = None,
+    is_constant: jax.Array | None = None,
+    zero_constant: bool = False,
+    axis: int | tuple[int, ...] | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Scale by a power of two, two-pass centre, and detect exact constant inputs.
+
+    Uses one min/max reduction over active elements to obtain both the power-of-two
+    scale ``pow2_divisor(max(|max|, |min|))`` and the exact constancy predicate
+    ``(max * inv_scale) - (min * inv_scale) == 0`` (exact for finite equal inputs
+    and ``False`` for ``Inf`` and ``NaN`` without calling ``jnp.isfinite``), then
+    applies the corrected two-pass algorithm (Chan, Golub & LeVeque 1983) to remove
+    residual mean rounding error under large offsets or near-constant inputs. When
+    both ``divisor`` and ``is_constant`` are already known by the caller, no min/max
+    pass is performed.
+
+    Args:
+        values: Floating-point array (already substituted for excluded elements if
+            ``weights`` is provided).
+        weights: Optional already-scaled non-negative weights matching ``values.shape``.
+        weight_sum: Precomputed sum of ``weights`` when ``weights`` is provided.
+        has_weight: Boolean scalar indicating ``weight_sum > 0`` when weighted.
+        divisor: Optional externally supplied power-of-two divisor (for example a
+            joint scale shared by two inputs in concordance correlation).
+        is_constant: Optional precomputed exact constancy mask matching the reduced
+            shape; skips the min/max pass when supplied together with ``divisor``.
+        zero_constant: If ``True``, replace ``centered`` elements with exact zero
+            where ``is_constant`` holds (needed when constant and non-constant
+            slices are pooled together); callers reducing a single slice mask the
+            scalar reduction with ``is_constant`` instead.
+        axis: Reduction axis or axes; ``None`` reduces all elements.
+
+    Returns:
+        Tuple ``(centered, mean_scaled, divisor, is_constant)`` where ``centered``
+        holds the scaled two-pass centred residuals, ``mean_scaled`` is the
+        two-pass mean in the scaled units, ``divisor`` is the power-of-two scale,
+        and ``is_constant`` is the exact constancy mask.
+    """
+    dtype = values.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    if weights is None:
+        if divisor is None or is_constant is None:
+            hi = jnp.max(values, axis=axis, keepdims=True)
+            lo = jnp.min(values, axis=axis, keepdims=True)
+            scale = (
+                pow2_divisor(jnp.maximum(jnp.abs(hi), jnp.abs(lo))) if divisor is None else divisor
+            )
+            inv_scale = one / scale
+            const = (
+                ((hi * inv_scale) - (lo * inv_scale) == zero)
+                if is_constant is None
+                else is_constant
+            )
+        else:
+            const = is_constant
+            scale = divisor
+            inv_scale = one / scale
+        scaled = values * inv_scale
+        mean1 = jnp.mean(scaled, axis=axis, keepdims=True)
+        r1 = scaled - mean1
+        mean2 = jnp.mean(r1, axis=axis, keepdims=True)
+        diff = r1 - mean2
+        centered = jnp.where(const, zero, diff) if zero_constant else diff
+        mean_scaled = mean1 + mean2
+        return centered, mean_scaled, scale, const
+
+    w_sum = jnp.sum(weights, axis=axis, keepdims=True) if weight_sum is None else weight_sum
+    active_any = (w_sum > zero) if has_weight is None else has_weight
+    if divisor is None or is_constant is None:
+        active = weights > zero
+        inf = jnp.asarray(jnp.inf, dtype=dtype)
+        hi = jnp.max(jnp.where(active, values, -inf), axis=axis, keepdims=True)
+        lo = jnp.min(jnp.where(active, values, inf), axis=axis, keepdims=True)
+        max_abs = jnp.where(active_any, jnp.maximum(jnp.abs(hi), jnp.abs(lo)), zero)
+        scale = pow2_divisor(max_abs) if divisor is None else divisor
+        inv_scale = one / scale
+        const = (
+            (active_any & ((hi * inv_scale) - (lo * inv_scale) == zero))
+            if is_constant is None
+            else is_constant
+        )
+    else:
+        const = is_constant
+        scale = divisor
+        inv_scale = one / scale
+    scaled = values * inv_scale
+    safe_w_sum = jnp.where(active_any, w_sum, one)
+    mean1 = jnp.sum(weights * scaled, axis=axis, keepdims=True) / safe_w_sum
+    r1 = scaled - mean1
+    mean2 = jnp.sum(weights * r1, axis=axis, keepdims=True) / safe_w_sum
+    diff = r1 - mean2
+    centered = jnp.where(const, zero, diff) if zero_constant else diff
+    mean_scaled = mean1 + mean2
+    return centered, mean_scaled, scale, const
+
+
+def normalize_l2(
+    values: jax.Array,
+    *,
+    axis: int = -1,
+) -> jax.Array:
+    """Scale-invariant L2 unit-vector normalization along ``axis``.
+
+    Multiplies ``values`` by the exact reciprocal of :func:`substrax.math.pow2_divisor`
+    of the per-slice maximum magnitude before computing :func:`substrax.math.safe_norm`,
+    so tiny (``1e-30``) and huge (``3.3e38``) vectors normalize to exact unit length
+    without squaring underflow or overflow. Exact zero slices return zeros with finite
+    zero gradient; non-finite slices propagate ``NaN`` rather than collapsing to zero.
+
+    Args:
+        values: Floating-point array to normalize.
+        axis: Axis along which to compute each vector's L2 norm.
+
+    Returns:
+        Unit-normalized array with the same shape and dtype as ``values``.
+    """
+    dtype = values.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    divisor = pow2_divisor(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
+    scaled = values * (one / divisor)
+    norm = safe_norm(scaled, axis=axis, keepdims=True)
+    # Test != 0 rather than > 0 so NaN flows through the non-zero branch and propagates;
+    # adding (norm - norm) propagates Inf across the whole slice as NaN at zero finite cost.
+    nonzero = norm != zero
+    safe_denom = jnp.where(nonzero, norm, one)
+    return jnp.where(nonzero, scaled / safe_denom + (norm - norm), zero)
 
 
 @functools.partial(jax.jit, inline=True, static_argnames=("axis",))
@@ -405,24 +559,29 @@ def sample_weights(
 
 
 def weighted_mean(values: ArrayLike, weights: ArrayLike) -> jax.Array:
-    """The weighted mean ``sum(w * x) / sum(w)``.
+    """The scale-invariant weighted mean ``sum(w * x) / sum(w)``.
 
-    Factored out because three statistics need it, and each deriving it separately is a
-    familiar way for a weighted metric to drift from its reference.
+    Scales both ``values`` and ``weights`` by exact powers of two before summing
+    so large values and tiny weights neither overflow nor suffer epsilon bias,
+    returning ``NaN`` with finite zero gradient when weights sum to zero.
 
     Args:
         values: Values to average.
         weights: Weights, broadcastable to ``values``.
 
     Returns:
-        The weighted mean as a scalar array.
+        The weighted mean as a scalar array, or ``NaN`` if weights sum to zero.
     """
     w = jnp.asarray(weights)
     vals = jnp.asarray(values)
     out_dtype = working_float_dtype(vals.dtype, w.dtype)
     w_f = w if w.dtype == out_dtype else w.astype(out_dtype)
     vals_f = vals if vals.dtype == out_dtype else vals.astype(out_dtype)
-    return jnp.sum(w_f * vals_f) / (jnp.sum(w_f) + _EPSILON)
+    w_s, w_sum, has_weight = _normalize_weights(w_f)
+    x_divisor = pow2_divisor(jnp.max(jnp.abs(vals_f)))
+    safe_w_sum = jnp.where(has_weight, w_sum, out_dtype.type(1.0))
+    mean_val = (jnp.sum(w_s * (vals_f / x_divisor)) / safe_w_sum) * x_divisor
+    return nan_when_false(has_weight, mean_val)
 
 
 def nan_when_empty(value: jax.Array, weights: jax.Array) -> jax.Array:
@@ -511,19 +670,34 @@ def coefficient_of_determination(
     dtype = working_float_dtype(predictions.dtype, targets.dtype)
     p = predictions if predictions.dtype == dtype else predictions.astype(dtype)
     t = targets if targets.dtype == dtype else targets.astype(dtype)
+    one = dtype.type(1.0)
     if mask is None and weights is None:
-        return 1.0 - jnp.sum(jnp.square(p - t)) / (jnp.sum(jnp.square(t - jnp.mean(t))) + _EPSILON)
+        if t.size == 0:
+            return jnp.array(jnp.nan, dtype=dtype)
+        t_centered, _, t_divisor, t_const = _scaled_centered(t)
+        inv_divisor = one / t_divisor
+        diff_scaled = p * inv_divisor - t * inv_divisor
+        ss_res = jnp.mean(jnp.square(diff_scaled))
+        ss_tot = jnp.mean(jnp.square(t_centered))
+        valid = (~t_const.reshape(())) & (ss_tot > dtype.type(0.0))
+        safe_tot = jnp.where(valid, ss_tot, one)
+        return nan_when_false(valid, one - ss_res / safe_tot)
     w = sample_weights(mask, weights, t.shape, dtype=dtype)
-    # Before any arithmetic, so an excluded NaN reaches neither the sums nor the gradient.
     keep = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), t.shape)
     given = None if weights is None else w
     p = substitute_excluded(p, keep, given)
     t = substitute_excluded(t, keep, given)
-    ss_res = jnp.sum(w * jnp.square(p - t))
-    ss_tot = jnp.sum(w * jnp.square(t - weighted_mean(t, w)))
-    # An empty selection has no sample to describe. Unguarded both sums are zero and the
-    # ratio is 0/_EPSILON, a perfect fit from no observations.
-    return nan_when_empty(1.0 - ss_res / (ss_tot + _EPSILON), w)
+    w_s, w_sum, has_weight = _normalize_weights(w)
+    t_centered, _, t_divisor, t_const = _scaled_centered(
+        t, weights=w_s, weight_sum=w_sum, has_weight=has_weight
+    )
+    inv_divisor = one / t_divisor
+    diff_scaled = p * inv_divisor - t * inv_divisor
+    ss_res = jnp.sum(w_s * jnp.square(diff_scaled))
+    ss_tot = jnp.sum(w_s * jnp.square(t_centered))
+    valid = has_weight & (~t_const.reshape(())) & (ss_tot > dtype.type(0.0))
+    safe_tot = jnp.where(valid, ss_tot, one)
+    return nan_when_false(valid, one - ss_res / safe_tot)
 
 
 def substitute_excluded(

@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from calibrax.metrics._utils import _EPSILON
+from calibrax.metrics._utils import _EPSILON, normalize_l2
 
 
 class ProxyNCALoss(nnx.Module):
@@ -56,10 +56,8 @@ class ProxyNCALoss(nnx.Module):
             Scalar loss value.
         """
         # Normalize
-        emb_norm = embeddings / (jnp.linalg.norm(embeddings, axis=-1, keepdims=True) + _EPSILON)
-        proxy_norm = self._proxies[...] / (
-            jnp.linalg.norm(self._proxies[...], axis=-1, keepdims=True) + _EPSILON
-        )
+        emb_norm = normalize_l2(embeddings, axis=-1)
+        proxy_norm = normalize_l2(self._proxies[...], axis=-1)
 
         # Distances to all proxies (batch_size, num_classes)
         distances = jnp.sqrt(
@@ -125,10 +123,8 @@ class ProxyAnchorLoss(nnx.Module):
         num_classes = self._proxies[...].shape[0]
 
         # Normalize
-        emb_norm = embeddings / (jnp.linalg.norm(embeddings, axis=-1, keepdims=True) + _EPSILON)
-        proxy_norm = self._proxies[...] / (
-            jnp.linalg.norm(self._proxies[...], axis=-1, keepdims=True) + _EPSILON
-        )
+        emb_norm = normalize_l2(embeddings, axis=-1)
+        proxy_norm = normalize_l2(self._proxies[...], axis=-1)
 
         # Cosine similarity (num_classes, batch_size)
         similarity = proxy_norm @ emb_norm.T

@@ -9,7 +9,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from calibrax.metrics._utils import _EPSILON
+from calibrax.metrics._utils import _EPSILON, normalize_l2
 from calibrax.metrics.learning._base import _pairwise_distances, MetricLearningLoss
 
 
@@ -163,8 +163,7 @@ class NTXentLoss(MetricLearningLoss):
             Per-anchor loss array.
         """
         # Normalize embeddings
-        norms = jnp.linalg.norm(embeddings, axis=-1, keepdims=True)
-        normalized = embeddings / (norms + _EPSILON)
+        normalized = normalize_l2(embeddings, axis=-1)
 
         # Cosine similarity matrix
         sim_matrix = normalized @ normalized.T / self._temperature

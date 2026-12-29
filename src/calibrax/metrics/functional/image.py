@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import image as jax_image, lax
 from jax.typing import ArrayLike, DTypeLike
-from substrax.math import working_float_dtype
+from substrax.math import pow2_divisor, working_float_dtype
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays
 
@@ -362,17 +362,27 @@ def vendi_score(similarity_matrix: ArrayLike) -> jax.Array:
         >>> vendi_score(identity)  # 3.0
         ...
     """
-    sim = jnp.asarray(similarity_matrix, dtype=jnp.float32)
-    eigenvalues = jnp.linalg.eigvalsh(sim)
+    sim_raw = jnp.asarray(similarity_matrix)
+    dtype = working_float_dtype(sim_raw.dtype)
+    sim = sim_raw if sim_raw.dtype == dtype else sim_raw.astype(dtype)
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    scale = pow2_divisor(jnp.max(jnp.abs(sim)))
+    eigenvalues = jnp.linalg.eigvalsh(sim * (one / scale))
 
-    # Normalize eigenvalues
-    eigenvalues = jnp.maximum(eigenvalues, 0.0)  # Remove numerical negatives
+    # Normalize eigenvalues; test != 0 rather than > 0 so NaN propagates instead of returning 1.0.
+    eigenvalues = jnp.maximum(eigenvalues, zero)
     total = jnp.sum(eigenvalues)
-    probs = eigenvalues / (total + _EPSILON)
+    nonzero_total = total != zero
+    safe_total = jnp.where(nonzero_total, total, one)
+    probs = eigenvalues / safe_total
 
-    # Entropy: -sum(p * log(p)) over p > 0. The log's argument is guarded too, so the zero
-    # eigenvalues of a rank-deficient matrix give a zero gradient rather than 0 * inf = NaN.
-    positive = probs > _EPSILON
-    entropy = -jnp.sum(jnp.where(positive, probs * jnp.log(jnp.where(positive, probs, 1.0)), 0.0))
+    # Entropy: -sum(p * log(p)) over p != 0 (all finite negatives were clamped to 0 above).
+    # The log's argument is guarded so zero eigenvalues of a rank-deficient matrix give a zero
+    # gradient rather than 0 * inf = NaN, while NaN stays on the active branch.
+    nonzero_prob = probs != zero
+    entropy = -jnp.sum(
+        jnp.where(nonzero_prob, probs * jnp.log(jnp.where(nonzero_prob, probs, one)), zero)
+    )
 
-    return jnp.where(total < _EPSILON, 1.0, jnp.exp(entropy))
+    return jnp.where(nonzero_total, jnp.exp(entropy), one)
