@@ -7,6 +7,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `calibrax.metrics.functional.audio.log_spectral_distance`: added short-time L2 log-spectral
+  distance in decibels (dB) (Gray & Markel 1976), sharing the reflect-padded STFT magnitude helper
+  and defaults (`n_fft=1024`, `hop_length=256`, `window="hann"`, `boundary="even"`, `padded=False`)
+  with `spectral_convergence`, rescaling both waveforms per signal by `substrax.math.pow2_divisor`
+  of their joint peak before STFT (avoiding FFT accumulation overflow near `finfo.max` in both
+  metrics), clamping quiet bins symmetrically relative to the joint spectrogram peak
+  (`10^(-top_db / 20)`, `top_db=80.0` dB, refusing `top_db` values whose floor falls below
+  `finfo(dtype).tiny`), and using `substrax.math.scaled_norm` per-frame RMS so the metric is
+  symmetric, scale-invariant, and differentiable at identical frames (registered under
+  `domain="audio"` with `is_symmetric=True`) (#160).
+
 ### Breaking
 
 - `calibrax.metrics.functional.regression.{relative_error,per_sample_relative_l2,relative_l2_error}`:

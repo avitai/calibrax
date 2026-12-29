@@ -53,7 +53,7 @@ results = calculate_all(predictions, targets, metrics=["mse", "mae", "r_squared"
 - [Seismic](seismic.md) -- L2 data misfit, relative model misfit, cross-correlation, velocity SSIM, Wasserstein-2, soft-DTW
 - [Video](video.md) -- VMAF via FFmpeg/libvmaf
 - [Text](text.md) -- BLEU, ROUGE, perplexity, distinct-N
-- [Audio](audio.md) -- SNR, spectral convergence, mel cepstral distortion
+- [Audio](audio.md) -- SNR, spectral convergence, log-spectral distance, mel cepstral distortion
 - [Geometric](geometric.md) -- Chamfer, Hausdorff, Earth Mover's distance
 - [Graph](graph.md) -- spectral distance, graph edit distance, resistance distance
 - [Manifold](manifold.md) -- SPD, Grassmann, Stiefel, ultrahyperbolic distances

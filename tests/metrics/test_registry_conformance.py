@@ -363,6 +363,10 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         (_f32(_Stream.rng.normal(size=1024)), _f32(_Stream.rng.normal(size=1024))),
         {},
     ),
+    "log_spectral_distance": lambda: (
+        (_f32(_Stream.rng.normal(size=1024)), _f32(_Stream.rng.normal(size=1024))),
+        {},
+    ),
 }
 
 
@@ -420,7 +424,7 @@ def _close(a: object, b: object) -> bool:
 
 
 def test_every_registered_metric_is_covered() -> None:
-    assert len(ENTRIES) == 178
+    assert len(ENTRIES) == 179
     stale = sorted(set(FIXTURES) - set(IDS))
     assert stale == [], f"fixtures for unregistered metrics: {stale}"
 

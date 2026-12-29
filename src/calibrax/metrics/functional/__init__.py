@@ -2,6 +2,7 @@
 
 from calibrax.metrics._utils import reduce_values
 from calibrax.metrics.functional.audio import (
+    log_spectral_distance,
     mel_cepstral_distortion,
     signal_to_noise_ratio,
     spectral_convergence,
@@ -352,6 +353,7 @@ __all__ = [
     "kolmogorov_smirnov_distance",
     "log_cosh_loss",
     "log_loss",
+    "log_spectral_distance",
     "lorentz_distance",
     "macro_relative_absolute_error",
     "mae",
