@@ -2,7 +2,7 @@
 
 Calibrax provides a 4-tier metric system that covers everything from stateless
 pure functions to trainable embedding losses. The current `MetricRegistry`
-contains 178 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
+contains 179 Tier 0 pure-function metrics across 22 domains. Tier 1-3 APIs,
 optional plugin metrics, and metric-learning losses are part of the package
 architecture, but they are not all registry entries today.
 
@@ -219,7 +219,7 @@ metrics with a shared evaluation context.
 | `fairness` | 4 | Demographic parity, equalized odds, disparate impact |
 | `image` | 4 | PSNR, SSIM, MS-SSIM, Vendi score |
 | `text` | 5 | BLEU, ROUGE-N, ROUGE-L, perplexity, distinct-N |
-| `audio` | 3 | Spectral convergence, MCD, SNR |
+| `audio` | 4 | Spectral convergence, LSD, MCD, SNR |
 | `geometric` | 6 | Chamfer, Hausdorff, exact and 1D Earth Mover's distance, RMSD |
 | `graph` | 4 | Spectral distance, resistance, shortest path, GED |
 | `manifold` | 5 | SPD affine-invariant, log-Euclidean, Grassmann, Stiefel |

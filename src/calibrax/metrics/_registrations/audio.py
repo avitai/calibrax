@@ -12,6 +12,7 @@ from calibrax.metrics._types import (
     MetricTier,
 )
 from calibrax.metrics.functional.audio import (
+    log_spectral_distance,
     mel_cepstral_distortion,
     signal_to_noise_ratio,
     spectral_convergence,
@@ -19,7 +20,7 @@ from calibrax.metrics.functional.audio import (
 
 
 def register() -> None:
-    """Register 3 audio metrics at import time."""
+    """Register 4 audio metrics at import time."""
     registry = MetricRegistry()
     builtins: list[tuple[str, MetricFn, str, MetricDirection, bool]] = [
         (
@@ -28,6 +29,13 @@ def register() -> None:
             "STFT-magnitude spectral convergence ratio",
             MetricDirection.LOWER,
             False,
+        ),
+        (
+            "log_spectral_distance",
+            log_spectral_distance,
+            "Short-time L2 log-spectral distance (dB)",
+            MetricDirection.LOWER,
+            True,
         ),
         (
             "mel_cepstral_distortion",
