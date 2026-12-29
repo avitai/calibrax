@@ -153,32 +153,57 @@ def test_pytest_measures_coverage_by_source_directory() -> None:
         assert [source for source in sources if not (ROOT / source).is_dir()] == [], where
 
 
+_EXACT_UV_VERSION = re.compile(r"\d+\.\d+\.\d+")
+
+
+def _setup_uv_steps() -> list[tuple[str, dict]]:
+    """Return ``(path:owner, with_mapping)`` for every ``astral-sh/setup-uv`` step."""
+    github = ROOT / ".github"
+    documents = [
+        *sorted(github.glob("workflows/*.yml")),
+        *sorted(github.glob("actions/*/action.yml")),
+    ]
+    found: list[tuple[str, dict]] = []
+    for path in documents:
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        owners = {**document.get("jobs", {}), "runs": document.get("runs") or {}}
+        for owner, body in owners.items():
+            for step in body.get("steps", []):
+                if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                    found.append((f"{path.relative_to(ROOT)}:{owner}", step.get("with") or {}))
+    return found
+
+
 def test_every_uv_cache_is_pruned_before_it_is_saved() -> None:
     """A saved uv cache holds only what uv built, not every wheel it downloaded.
 
     setup-uv prunes only when asked (``prune-cache`` defaults to false from v9); unpruned, the
     caches of the heavy extras grow to gigabytes each and evict the repository's other caches.
     """
-    github = ROOT / ".github"
-    documents = [
-        *sorted(github.glob("workflows/*.yml")),
-        *sorted(github.glob("actions/*/action.yml")),
+    steps = _setup_uv_steps()
+    assert steps, "no setup-uv step found; the contract is reading the wrong files"
+    unpruned = [
+        location
+        for location, step_with in steps
+        if step_with.get("enable-cache") is not False and step_with.get("prune-cache") is not True
     ]
-    checked = 0
-    unpruned: list[str] = []
-    for path in documents:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
-        owners = {**document.get("jobs", {}), "runs": document.get("runs") or {}}
-        for owner, body in owners.items():
-            for step in body.get("steps", []):
-                if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
-                    continue
-                checked += 1
-                step_with = step.get("with") or {}
-                if step_with.get("enable-cache") is False:
-                    continue
-                if step_with.get("prune-cache") is not True:
-                    unpruned.append(f"{path.relative_to(ROOT)}:{owner}")
-
-    assert checked, "no setup-uv step found; the contract is reading the wrong files"
     assert unpruned == [], f"setup-uv steps saving an unpruned cache: {unpruned}"
+
+
+def test_every_setup_uv_step_pins_version() -> None:
+    """Every setup-uv step pins an exact X.Y.Z uv version and avoids broken 0.14.0 pruning.
+
+    In uv 0.14.0, ``uv cache prune --ci`` retains wheel files linked by the active venv
+    (astral-sh/uv#24194), inflating saved caches. Pinning an exact ``X.Y.Z`` ``version``
+    prevents floating onto 0.14.0.
+    """
+    steps = _setup_uv_steps()
+    assert steps, "no setup-uv step found; the contract is reading the wrong files"
+    bad = [
+        f"{location} (version={step_with.get('version')!r})"
+        for location, step_with in steps
+        if not isinstance(step_with.get("version"), str)
+        or _EXACT_UV_VERSION.fullmatch(step_with["version"]) is None
+        or step_with["version"] == "0.14.0"
+    ]
+    assert bad == [], f"setup-uv steps missing a pinned safe X.Y.Z version: {bad}"
