@@ -596,24 +596,60 @@ class TestLogSpectralDistance:
                             f"grad_norm={float(jnp.linalg.norm(grad))}"
                         )
 
-        # Odd and unusual frame/hop sizes stay exact on identical signals and finite on distinct ones.
+        # Odd and unusual frame/hop sizes stay exact on identical signals and match the float64
+        # reference on a single changed sample (the strictest input for the frame-difference mask).
+        def _numpy_reflect_sc_float64(
+            pred: np.ndarray, tgt: np.ndarray, *, n_fft: int, hop_length: int
+        ) -> float:
+            pred_mag = _numpy_reflect_stft_mag(pred, n_fft=n_fft, hop_length=hop_length)
+            tgt_mag = _numpy_reflect_stft_mag(tgt, n_fft=n_fft, hop_length=hop_length)
+            return float(np.linalg.norm(tgt_mag - pred_mag) / np.linalg.norm(tgt_mag))
+
         rng_odd = np.random.default_rng(16802)
         for n_fft, hop_length in ((255, 64), (7, 3), (512, 100), (256, 256)):
-            length = max(n_fft * 2 + 13, n_fft + hop_length)
-            sig_a = jnp.asarray(rng_odd.standard_normal(length).astype(np.float32))
-            sig_b = jnp.asarray(
-                (np.asarray(sig_a) + 0.1 * rng_odd.standard_normal(length)).astype(np.float32)
-            )
-            for metric in (log_spectral_distance, spectral_convergence):
-                fn = functools.partial(metric, n_fft=n_fft, hop_length=hop_length)
+            sizes = {"n_fft": n_fft, "hop_length": hop_length}
+            target_np = rng_odd.standard_normal(4 * n_fft + 13).astype(np.float32)
+            pred_np = target_np.copy()
+            pred_np[target_np.size // 2] += 1.0
+            target_j = jnp.asarray(target_np)
+            pred_j = jnp.asarray(pred_np)
+            for metric_name, metric, metric64, reference in (
+                (
+                    "log_spectral_distance",
+                    log_spectral_distance,
+                    _stft_lsd_float64,
+                    _numpy_reflect_lsd_float64,
+                ),
+                (
+                    "spectral_convergence",
+                    spectral_convergence,
+                    _stft_sc_float64,
+                    _numpy_reflect_sc_float64,
+                ),
+            ):
+                fn = functools.partial(metric, **sizes)
                 v_eq, g_eq = jax.jit(jax.value_and_grad(fn))(
-                    sig_a, jnp.asarray(np.asarray(sig_a).copy())
+                    target_j, jnp.asarray(target_np.copy())
                 )
                 assert float(v_eq) == 0.0
                 assert float(jnp.max(jnp.abs(g_eq))) == 0.0
-                v_diff = fn(sig_a, sig_b)
-                assert bool(jnp.isfinite(v_diff))
-                assert float(v_diff) > 0.0
+
+                expected = np.float64(reference(pred_np, target_np, **sizes))
+                with jax.enable_x64(True):
+                    condition = float(
+                        mixed_condition_number(
+                            functools.partial(metric64, **sizes),
+                            jnp.asarray(pred_np, dtype=jnp.float64),
+                            jnp.asarray(target_np, dtype=jnp.float64),
+                        )
+                    )
+                got = jax.jit(fn)(pred_j, target_j)
+                assert_forward_error(
+                    got,
+                    expected,
+                    condition=max(condition, 1.0),
+                    what=f"{metric_name} n_fft={n_fft} hop={hop_length} one changed sample",
+                )
 
         # Half-silent copy at length 4096: identical frames must not add noise to the jit gradient.
         arr4k = np.random.default_rng(16801).standard_normal(4096).astype(np.float32)
