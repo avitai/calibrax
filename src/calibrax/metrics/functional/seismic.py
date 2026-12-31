@@ -31,13 +31,14 @@ from calibrax.metrics._utils import (
     _per_sample_pow2_divisor,
     _prepare_arrays,
     _scaled_centered,
-    safe_divide,
+    relative_l2_norm_ratio,
     safe_norm,
 )
 from calibrax.metrics.functional._unbalanced_sinkhorn import (
     _unbalanced_sinkhorn_cost_divergence,
 )
 from calibrax.metrics.functional.image import ssim
+from calibrax.metrics.functional.regression import relative_error
 
 
 def _inexact_pair(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
@@ -91,11 +92,13 @@ def seismic_l2_misfit_normalized(predictions: ArrayLike, targets: ArrayLike) -> 
     """Normalized L2 data misfit: ``mean((p - t)^2) / mean(t^2)``.
 
     :func:`seismic_l2_misfit` over the observed data's energy, so misfits compare across shots of
-    different amplitude.
+    different amplitude. Computed via :func:`calibrax.metrics._utils.relative_l2_norm_ratio`
+    squared (built on :func:`substrax.math.scaled_norm_ratio`), so the ratio is invariant to
+    amplitude scale and returns ``NaN`` with exact zero gradient when ``targets`` is all zeros.
 
     Note:
         Direction: LOWER (0.0 = perfect).
-        Range: [0, inf).
+        Range: [0, inf). Returns ``NaN`` when ``targets`` has zero norm.
         Not symmetric (normalized by the targets' energy).
 
     Args:
@@ -103,7 +106,8 @@ def seismic_l2_misfit_normalized(predictions: ArrayLike, targets: ArrayLike) -> 
         targets: Observed data, the same shape.
 
     Returns:
-        The normalized mean squared difference, a scalar. 0.0 for identical inputs.
+        The normalized mean squared difference, a scalar. 0.0 for identical non-zero inputs;
+        ``NaN`` when ``targets`` is all zeros.
 
     Raises:
         ValueError: If the shapes differ.
@@ -115,18 +119,20 @@ def seismic_l2_misfit_normalized(predictions: ArrayLike, targets: ArrayLike) -> 
         0.0
     """
     pred, target = _inexact_pair(predictions, targets)
-    return safe_divide(jnp.mean(jnp.square(pred - target)), jnp.mean(jnp.square(target)))
+    return jnp.square(relative_l2_norm_ratio(pred, target))
 
 
 def seismic_relative_model_misfit(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
     """Relative model misfit: ``||m_pred - m_true||_2 / ||m_true||_2``.
 
     The velocity-model error an inversion result is scored by against the true model: one ratio of
-    norms over the whole model, the global form of the ``relative_error`` regression metric.
+    norms over the whole model, delegating to
+    :func:`calibrax.metrics.functional.regression.relative_error`. Returns ``NaN`` with exact
+    zero gradient when ``targets`` is all zeros.
 
     Note:
         Direction: LOWER (0.0 = perfect).
-        Range: [0, inf).
+        Range: [0, inf). Returns ``NaN`` when ``targets`` has zero norm.
         Not symmetric (normalized by the true model's norm), and not a true metric (the
         normalization breaks the triangle inequality).
 
@@ -135,7 +141,8 @@ def seismic_relative_model_misfit(predictions: ArrayLike, targets: ArrayLike) ->
         targets: True model, the same shape.
 
     Returns:
-        The relative L2 model error, a scalar. 0.0 for identical inputs.
+        The relative L2 model error, a scalar. 0.0 for identical non-zero inputs; ``NaN`` when
+        ``targets`` is all zeros.
 
     Raises:
         ValueError: If the shapes differ.
@@ -146,8 +153,7 @@ def seismic_relative_model_misfit(predictions: ArrayLike, targets: ArrayLike) ->
         >>> float(seismic_relative_model_misfit(m, m))
         0.0
     """
-    pred, target = _inexact_pair(predictions, targets)
-    return safe_divide(safe_norm(pred - target), safe_norm(target))
+    return relative_error(predictions, targets)
 
 
 def _ncc_misfit_trace(target: jax.Array, prediction: jax.Array) -> jax.Array:

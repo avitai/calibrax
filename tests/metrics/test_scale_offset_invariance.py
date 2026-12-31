@@ -23,10 +23,17 @@ from substrax.testing.accuracy import assert_forward_error, mixed_condition_numb
 from calibrax.metrics import calculate_all
 from calibrax.metrics._utils import normalize_l2
 from calibrax.metrics.functional.audio import signal_to_noise_ratio
+from calibrax.metrics.functional.clustering import (
+    calinski_harabasz_score,
+    davies_bouldin_score,
+    silhouette_score,
+)
 from calibrax.metrics.functional.distance import cosine_distance
 from calibrax.metrics.functional.generative import (
     density_weighted_precision,
     density_weighted_recall,
+    manifold_precision,
+    manifold_recall,
 )
 from calibrax.metrics.functional.image import vendi_score
 from calibrax.metrics.functional.regression import (
@@ -37,6 +44,8 @@ from calibrax.metrics.functional.regression import (
 )
 from calibrax.metrics.functional.seismic import (
     seismic_cross_correlation_misfit,
+    seismic_l2_misfit_normalized,
+    seismic_relative_model_misfit,
     seismic_velocity_ssim_misfit,
 )
 from calibrax.metrics.functional.statistical import (
@@ -45,6 +54,7 @@ from calibrax.metrics.functional.statistical import (
     correlation_preservation,
     kendall_tau,
     pearson_correlation,
+    skewness,
     spearman_rank_correlation,
 )
 from calibrax.metrics.learning.angular import ArcFaceLoss, CosFaceLoss
@@ -929,3 +939,495 @@ class TestScaleOffsetInvarianceAdditionalSites:
             got_h = jax.jit(jax.hessian(fn, argnums=0))(p_s, t_s)
             assert_forward_error(got_j, ref_j, condition=max(cond_j, 1.0), what=f"jacfwd({name})")
             assert_forward_error(got_h, ref_h, condition=max(cond_h, 1.0), what=f"hessian({name})")
+
+
+# ---------------------------------------------------------------------------
+# Exact rational / high-precision Decimal references for #164 (8 ratio metrics)
+# ---------------------------------------------------------------------------
+
+
+def _frac_to_dec(q: Fraction, ctx: decimal.Context) -> decimal.Decimal:
+    return ctx.divide(decimal.Decimal(q.numerator), decimal.Decimal(q.denominator))
+
+
+def _exact_euclidean_matrix(
+    a: np.ndarray, b: np.ndarray, ctx: decimal.Context
+) -> list[list[decimal.Decimal]]:
+    fa = [[Fraction(float(v)) for v in row] for row in np.asarray(a, dtype=np.float32)]
+    fb = [[Fraction(float(v)) for v in row] for row in np.asarray(b, dtype=np.float32)]
+    out: list[list[decimal.Decimal]] = []
+    for ra in fa:
+        row_d: list[decimal.Decimal] = []
+        for rb in fb:
+            sq = sum(((x - y) * (x - y) for x, y in zip(ra, rb, strict=True)), Fraction(0))
+            row_d.append(ctx.sqrt(_frac_to_dec(sq, ctx)))
+        out.append(row_d)
+    return out
+
+
+def _exact_silhouette(features: np.ndarray, labels: np.ndarray) -> float:
+    ctx = decimal.Context(prec=50)
+    dists = _exact_euclidean_matrix(features, features, ctx)
+    lbl = np.asarray(labels, dtype=np.int64)
+    n = len(lbl)
+    clusters = sorted(set(lbl.tolist()))
+    total = decimal.Decimal(0)
+    for i in range(n):
+        ci = int(lbl[i])
+        own_idx = [j for j in range(n) if int(lbl[j]) == ci and j != i]
+        if not own_idx:
+            continue
+        a_i = sum((dists[i][j] for j in own_idx), decimal.Decimal(0)) / decimal.Decimal(
+            len(own_idx)
+        )
+        b_i: decimal.Decimal | None = None
+        for c in clusters:
+            if c == ci:
+                continue
+            other_idx = [j for j in range(n) if int(lbl[j]) == c]
+            mean_d = sum((dists[i][j] for j in other_idx), decimal.Decimal(0)) / decimal.Decimal(
+                len(other_idx)
+            )
+            if b_i is None or mean_d < b_i:
+                b_i = mean_d
+        assert b_i is not None
+        spread = max(a_i, b_i)
+        if spread > 0:
+            total = ctx.add(total, ctx.divide(ctx.subtract(b_i, a_i), spread))
+    return float(ctx.divide(total, decimal.Decimal(n)))
+
+
+def _exact_calinski_harabasz(features: np.ndarray, labels: np.ndarray) -> float:
+    f = [[Fraction(float(v)) for v in row] for row in np.asarray(features, dtype=np.float32)]
+    lbl = np.asarray(labels, dtype=np.int64)
+    n, d = len(f), len(f[0])
+    clusters = sorted(set(lbl.tolist()))
+    k = len(clusters)
+    global_mean = [sum((f[i][j] for i in range(n)), Fraction(0)) / n for j in range(d)]
+    between = Fraction(0)
+    within = Fraction(0)
+    for c in clusters:
+        idx = [i for i in range(n) if int(lbl[i]) == c]
+        nc = len(idx)
+        centroid = [sum((f[i][j] for i in idx), Fraction(0)) / nc for j in range(d)]
+        between += nc * sum(((centroid[j] - global_mean[j]) ** 2 for j in range(d)), Fraction(0))
+        for i in idx:
+            within += sum(((f[i][j] - centroid[j]) ** 2 for j in range(d)), Fraction(0))
+    if within == 0:
+        return 1.0
+    return float(between * (n - k) / (within * (k - 1)))
+
+
+def _exact_davies_bouldin(features: np.ndarray, labels: np.ndarray) -> float:
+    ctx = decimal.Context(prec=50)
+    f = [[Fraction(float(v)) for v in row] for row in np.asarray(features, dtype=np.float32)]
+    lbl = np.asarray(labels, dtype=np.int64)
+    n, d = len(f), len(f[0])
+    clusters = sorted(set(lbl.tolist()))
+    centroids: list[list[Fraction]] = []
+    spreads: list[decimal.Decimal] = []
+    for c in clusters:
+        idx = [i for i in range(n) if int(lbl[i]) == c]
+        nc = len(idx)
+        centroid = [sum((f[i][j] for i in idx), Fraction(0)) / nc for j in range(d)]
+        centroids.append(centroid)
+        s_sum = decimal.Decimal(0)
+        for i in idx:
+            sq = sum(((f[i][j] - centroid[j]) ** 2 for j in range(d)), Fraction(0))
+            s_sum = ctx.add(s_sum, ctx.sqrt(_frac_to_dec(sq, ctx)))
+        spreads.append(ctx.divide(s_sum, decimal.Decimal(nc)))
+    k = len(clusters)
+    worst_sum = decimal.Decimal(0)
+    for i in range(k):
+        best = decimal.Decimal(0)
+        for j in range(k):
+            if i == j:
+                continue
+            sq = sum(((centroids[i][m] - centroids[j][m]) ** 2 for m in range(d)), Fraction(0))
+            sep = ctx.sqrt(_frac_to_dec(sq, ctx))
+            if sep > 0:
+                ratio = ctx.divide(ctx.add(spreads[i], spreads[j]), sep)
+                best = max(best, ratio)
+        worst_sum = ctx.add(worst_sum, best)
+    return float(ctx.divide(worst_sum, decimal.Decimal(k)))
+
+
+def _exact_manifold_coverage(queries: np.ndarray, manifold: np.ndarray, k: int) -> float:
+    fq = [[Fraction(float(v)) for v in row] for row in np.asarray(queries, dtype=np.float32)]
+    fm = [[Fraction(float(v)) for v in row] for row in np.asarray(manifold, dtype=np.float32)]
+    nm = len(fm)
+    radii_sq: list[Fraction] = []
+    for i in range(nm):
+        ds = sorted(
+            sum(((fm[i][d] - fm[j][d]) ** 2 for d in range(len(fm[i]))), Fraction(0))
+            for j in range(nm)
+        )
+        radii_sq.append(ds[k])
+    covered = 0
+    for q in fq:
+        best_j = 0
+        best_d = sum(((q[d] - fm[0][d]) ** 2 for d in range(len(q))), Fraction(0))
+        for j in range(1, nm):
+            dj = sum(((q[d] - fm[j][d]) ** 2 for d in range(len(q))), Fraction(0))
+            if dj < best_d:
+                best_d = dj
+                best_j = j
+        if best_d <= radii_sq[best_j]:
+            covered += 1
+    return covered / len(fq)
+
+
+def _exact_skewness(data: np.ndarray) -> float:
+    ctx = decimal.Context(prec=50)
+    xs = _fracs(data)
+    n = len(xs)
+    mean = sum(xs, Fraction(0)) / n
+    dx = [x - mean for x in xs]
+    m2 = sum((d * d for d in dx), Fraction(0)) / n
+    if m2 == 0:
+        return float("nan")
+    m3 = sum((d * d * d for d in dx), Fraction(0)) / n
+    m2_d = _frac_to_dec(m2, ctx)
+    m3_d = _frac_to_dec(m3, ctx)
+    return float(ctx.divide(m3_d, ctx.multiply(m2_d, ctx.sqrt(m2_d))))
+
+
+def _exact_seismic_l2_normalized(p: np.ndarray, t: np.ndarray) -> float:
+    fp, ft = _fracs(p), _fracs(t)
+    den = sum((y * y for y in ft), Fraction(0))
+    if den == 0:
+        return float("nan")
+    num = sum(((x - y) * (x - y) for x, y in zip(fp, ft, strict=True)), Fraction(0))
+    return float(num / den)
+
+
+def _exact_seismic_relative_model(p: np.ndarray, t: np.ndarray) -> float:
+    ctx = decimal.Context(prec=50)
+    fp, ft = _fracs(p), _fracs(t)
+    den = sum((y * y for y in ft), Fraction(0))
+    if den == 0:
+        return float("nan")
+    num = sum(((x - y) * (x - y) for x, y in zip(fp, ft, strict=True)), Fraction(0))
+    return float(ctx.sqrt(_frac_to_dec(num / den, ctx)))
+
+
+def _f64_skewness(x: jax.Array) -> jax.Array:
+    v = x.ravel()
+    d = v - jnp.mean(v)
+    m2 = jnp.mean(d * d)
+    m3 = jnp.mean(d * d * d)
+    return m3 / (m2 * jnp.sqrt(m2))
+
+
+def _f64_seismic_l2_norm(p: jax.Array, t: jax.Array) -> jax.Array:
+    return jnp.sum((p - t) ** 2) / jnp.sum(t**2)
+
+
+def _f64_seismic_rel_model(p: jax.Array, t: jax.Array) -> jax.Array:
+    return jnp.sqrt(jnp.sum((p - t) ** 2) / jnp.sum(t**2))
+
+
+def _cluster_fixture() -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(1640)
+    c0 = rng.normal(loc=[-2.0, -1.5, 0.5], scale=0.4, size=(14, 3))
+    c1 = rng.normal(loc=[2.5, 1.0, -1.0], scale=0.4, size=(13, 3))
+    c2 = rng.normal(loc=[0.0, 3.0, 2.0], scale=0.4, size=(13, 3))
+    features = np.vstack([c0, c1, c2]).astype(np.float32)
+    labels = np.array([0] * 14 + [1] * 13 + [2] * 13, dtype=np.int32)
+    return features, labels
+
+
+def _manifold_fixture() -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(1641)
+    real = rng.normal(loc=0.0, scale=1.0, size=(24, 4)).astype(np.float32)
+    gen = (rng.normal(loc=0.3, scale=1.1, size=(24, 4))).astype(np.float32)
+    return real, gen
+
+
+class TestRemainingRatioMetricsScaleInvariance:
+    """Scale, offset, NaN, zero-target, transform, and gradient contracts for #164."""
+
+    @pytest.mark.parametrize("scale", [1e-30, 1e-20, 1e-10, 1.0, 1e10, 1e20, 1e30])
+    def test_clustering_metrics_scale_invariance_exact_reference(self, scale: float) -> None:
+        """silhouette, calinski_harabasz, and davies_bouldin stay unit-invariant across 1e-30..1e30."""
+        features, labels = _cluster_fixture()
+        f_s = (features * np.float32(scale)).astype(np.float32)
+        f_j = jnp.asarray(f_s)
+        l_j = jnp.asarray(labels)
+
+        with jax.enable_x64(True):
+            f64 = jnp.asarray(features, dtype=jnp.float64)
+            cond_sil = float(
+                mixed_condition_number(lambda x: silhouette_score(x, l_j, num_clusters=3), f64)
+            )
+            cond_ch = float(
+                mixed_condition_number(
+                    lambda x: calinski_harabasz_score(x, l_j, num_clusters=3), f64
+                )
+            )
+            cond_db = float(
+                mixed_condition_number(lambda x: davies_bouldin_score(x, l_j, num_clusters=3), f64)
+            )
+
+        assert_forward_error(
+            silhouette_score(f_j, l_j),
+            np.float64(_exact_silhouette(f_s, labels)),
+            condition=max(cond_sil, 1.0),
+            what=f"silhouette_score scale={scale}",
+        )
+        assert_forward_error(
+            calinski_harabasz_score(f_j, l_j),
+            np.float64(_exact_calinski_harabasz(f_s, labels)),
+            condition=max(cond_ch, 1.0),
+            what=f"calinski_harabasz_score scale={scale}",
+        )
+        assert_forward_error(
+            davies_bouldin_score(f_j, l_j),
+            np.float64(_exact_davies_bouldin(f_s, labels)),
+            condition=max(cond_db, 1.0),
+            what=f"davies_bouldin_score scale={scale}",
+        )
+
+    @pytest.mark.parametrize("scale", [1e-30, 1e-20, 1e-10, 1.0, 1e10, 1e20, 1e30])
+    def test_manifold_precision_and_recall_scale_invariance_exact_reference(
+        self, scale: float
+    ) -> None:
+        """manifold_precision and manifold_recall match exact rational coverage across 1e-30..1e30."""
+        real, gen = _manifold_fixture()
+        r_s = (real * np.float32(scale)).astype(np.float32)
+        g_s = (gen * np.float32(scale)).astype(np.float32)
+        expected_p = _exact_manifold_coverage(g_s, r_s, k=3)
+        expected_r = _exact_manifold_coverage(r_s, g_s, k=3)
+        got_p = manifold_precision(jnp.asarray(r_s), jnp.asarray(g_s), k=3)
+        got_r = manifold_recall(jnp.asarray(r_s), jnp.asarray(g_s), k=3)
+        assert round(float(got_p) * len(g_s)) == round(expected_p * len(g_s))
+        assert round(float(got_r) * len(r_s)) == round(expected_r * len(r_s))
+        assert_forward_error(
+            got_p, np.float64(expected_p), condition=1.0, what=f"manifold_precision scale={scale}"
+        )
+        assert_forward_error(
+            got_r, np.float64(expected_r), condition=1.0, what=f"manifold_recall scale={scale}"
+        )
+
+    @pytest.mark.parametrize("scale", [1e-30, 1e-20, 1e-10, 1.0, 1e10, 1e20, 1e30])
+    def test_skewness_and_seismic_ratios_scale_invariance_exact_reference(
+        self, scale: float
+    ) -> None:
+        """skewness, seismic_l2_misfit_normalized, and seismic_relative_model_misfit across scales."""
+        rng = np.random.default_rng(1642)
+        skew_x = rng.gamma(shape=2.0, scale=1.0, size=64).astype(np.float32)
+        t_sig = rng.standard_normal(40).astype(np.float32)
+        p_sig = (t_sig + 0.5 * rng.standard_normal(40)).astype(np.float32)
+
+        x_s = (skew_x * np.float32(scale)).astype(np.float32)
+        p_s = (p_sig * np.float32(scale)).astype(np.float32)
+        t_s = (t_sig * np.float32(scale)).astype(np.float32)
+
+        with jax.enable_x64(True):
+            cond_skew = float(
+                mixed_condition_number(_f64_skewness, jnp.asarray(skew_x, dtype=jnp.float64))
+            )
+            cond_l2 = float(
+                mixed_condition_number(
+                    _f64_seismic_l2_norm,
+                    jnp.asarray(p_sig, dtype=jnp.float64),
+                    jnp.asarray(t_sig, dtype=jnp.float64),
+                )
+            )
+            cond_rel = float(
+                mixed_condition_number(
+                    _f64_seismic_rel_model,
+                    jnp.asarray(p_sig, dtype=jnp.float64),
+                    jnp.asarray(t_sig, dtype=jnp.float64),
+                )
+            )
+
+        assert_forward_error(
+            skewness(jnp.asarray(x_s)),
+            np.float64(_exact_skewness(x_s)),
+            condition=max(cond_skew, 1.0),
+            what=f"skewness scale={scale}",
+        )
+        assert_forward_error(
+            seismic_l2_misfit_normalized(jnp.asarray(p_s), jnp.asarray(t_s)),
+            np.float64(_exact_seismic_l2_normalized(p_s, t_s)),
+            condition=max(cond_l2, 1.0),
+            what=f"seismic_l2_misfit_normalized scale={scale}",
+        )
+        assert_forward_error(
+            seismic_relative_model_misfit(jnp.asarray(p_s), jnp.asarray(t_s)),
+            np.float64(_exact_seismic_relative_model(p_s, t_s)),
+            condition=max(cond_rel, 1.0),
+            what=f"seismic_relative_model_misfit scale={scale}",
+        )
+
+    @pytest.mark.parametrize("offset", [1e2, 1e3, 1e4, 1e5, 1e6])
+    def test_skewness_large_offset_matches_exact_reference(self, offset: float) -> None:
+        """skewness stays accurate under offsets 1e2..1e6 on a 257-element gamma sample."""
+        rng = np.random.default_rng(1643)
+        base = rng.gamma(shape=2.0, scale=1.0, size=257).astype(np.float32)
+        shifted = (base + np.float32(offset)).astype(np.float32)
+        exact = _exact_skewness(shifted)
+        with jax.enable_x64(True):
+            # Condition number of the centred sample's skewness (evaluating at the offset
+            # input inflates kappa by O(offset) from input-perturbation sensitivity and would
+            # mask the one-pass centring error on the exact float32 array).
+            shifted_f64 = jnp.asarray(shifted, dtype=jnp.float64)
+            cond = float(mixed_condition_number(_f64_skewness, shifted_f64 - jnp.mean(shifted_f64)))
+        assert_forward_error(
+            skewness(jnp.asarray(shifted)),
+            np.float64(exact),
+            condition=max(cond, 1.0),
+            what=f"skewness offset={offset}",
+        )
+
+    @pytest.mark.parametrize("value", [0.1, 0.9, 3.0])
+    def test_skewness_constant_returns_nan_with_zero_gradient(self, value: float) -> None:
+        """Constant samples (including 0.1 and 0.9 whose mean rounds) return NaN with zero grad."""
+        x = jnp.full((100,), value, dtype=jnp.float32)
+        val = skewness(x)
+        grad = jax.grad(skewness)(x)
+        assert math.isnan(float(val))
+        assert bool(jnp.all(grad == 0.0))
+
+    def test_seismic_ratios_return_nan_for_zero_target(self) -> None:
+        """Zero target returns NaN (not 0.0) for both seismic ratio metrics."""
+        pred = jnp.ones((16,), dtype=jnp.float32)
+        zeros = jnp.zeros((16,), dtype=jnp.float32)
+        assert math.isnan(float(seismic_l2_misfit_normalized(pred, zeros)))
+        assert math.isnan(float(seismic_relative_model_misfit(pred, zeros)))
+        assert math.isnan(float(seismic_l2_misfit_normalized(zeros, zeros)))
+        assert math.isnan(float(seismic_relative_model_misfit(zeros, zeros)))
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_all_remaining_ratio_metrics_return_nan_on_nonfinite_input(self, bad: float) -> None:
+        """A single NaN or Inf produces NaN across all 8 #164 metrics plus density-weighted P/R."""
+        features, labels = _cluster_fixture()
+        f_bad = features.copy()
+        f_bad[0, 0] = bad
+        l_j = jnp.asarray(labels)
+        assert math.isnan(float(silhouette_score(jnp.asarray(f_bad), l_j)))
+        assert math.isnan(float(calinski_harabasz_score(jnp.asarray(f_bad), l_j)))
+        assert math.isnan(float(davies_bouldin_score(jnp.asarray(f_bad), l_j)))
+
+        real, gen = _manifold_fixture()
+        r_bad = real.copy()
+        r_bad[0, 0] = bad
+        g_bad = gen.copy()
+        g_bad[0, 0] = bad
+        for a, b in ((r_bad, gen), (real, g_bad)):
+            ja, jb = jnp.asarray(a), jnp.asarray(b)
+            assert math.isnan(float(manifold_precision(ja, jb, k=3)))
+            assert math.isnan(float(manifold_recall(ja, jb, k=3)))
+            assert math.isnan(float(density_weighted_precision(ja, jb, k=3)))
+            assert math.isnan(float(density_weighted_recall(ja, jb, k=3)))
+
+        x_bad = jnp.array([bad, 1.0, 2.0, 4.0, 8.0], dtype=jnp.float32)
+        assert math.isnan(float(skewness(x_bad)))
+
+        p_ok = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
+        t_ok = jnp.array([1.5, 2.5, 3.5, 4.5], dtype=jnp.float32)
+        p_bad = p_ok.at[0].set(bad)
+        t_bad = t_ok.at[0].set(bad)
+        assert math.isnan(float(seismic_l2_misfit_normalized(p_ok, t_bad)))
+        assert math.isnan(float(seismic_relative_model_misfit(p_ok, t_bad)))
+        if math.isnan(bad):
+            assert math.isnan(float(seismic_l2_misfit_normalized(p_bad, t_ok)))
+            assert math.isnan(float(seismic_relative_model_misfit(p_bad, t_ok)))
+        else:
+            # Infinite prediction against a finite non-zero target has infinite relative error.
+            assert math.isinf(float(seismic_l2_misfit_normalized(p_bad, t_ok)))
+            assert float(seismic_l2_misfit_normalized(p_bad, t_ok)) > 0.0
+            assert math.isinf(float(seismic_relative_model_misfit(p_bad, t_ok)))
+            assert float(seismic_relative_model_misfit(p_bad, t_ok)) > 0.0
+
+    @pytest.mark.parametrize("scale", [1e-20, 1.0, 1e20])
+    def test_differentiable_ratio_metrics_gradients_match_float64(self, scale: float) -> None:
+        """Gradients of clustering, skewness, and seismic ratio metrics match float64 closed forms."""
+        features, labels = _cluster_fixture()
+        f_s = jnp.asarray((features * np.float32(scale)).astype(np.float32))
+        l_j = jnp.asarray(labels)
+
+        rng = np.random.default_rng(1644)
+        skew_x = jnp.asarray((rng.gamma(2.0, 1.0, size=32) * scale).astype(np.float32))
+        t_sig = jnp.asarray((rng.standard_normal(32) * scale).astype(np.float32))
+        p_sig = jnp.asarray(
+            ((np.asarray(t_sig) / scale + 0.5 * rng.standard_normal(32)) * scale).astype(np.float32)
+        )
+
+        # Clustering gradients (scale^-1 relationship: check against float64 at same scaled input).
+        for name, fn in (
+            ("silhouette", lambda x: silhouette_score(x, l_j, num_clusters=3)),
+            ("calinski_harabasz", lambda x: calinski_harabasz_score(x, l_j, num_clusters=3)),
+            ("davies_bouldin", lambda x: davies_bouldin_score(x, l_j, num_clusters=3)),
+        ):
+            with jax.enable_x64(True):
+                f64 = jnp.asarray(np.asarray(f_s), dtype=jnp.float64)
+                ref_g = np.asarray(jax.grad(fn)(f64), dtype=np.float64)
+                cond_g = float(mixed_condition_number(jax.grad(fn), f64))
+            got_g = jax.jit(jax.grad(fn))(f_s)
+            assert_forward_error(
+                got_g, ref_g, condition=max(cond_g, 1.0), what=f"grad({name}) scale={scale}"
+            )
+
+        with jax.enable_x64(True):
+            x64 = jnp.asarray(np.asarray(skew_x), dtype=jnp.float64)
+            ref_sk = np.asarray(jax.grad(_f64_skewness)(x64), dtype=np.float64)
+            cond_sk = float(mixed_condition_number(jax.grad(_f64_skewness), x64))
+        assert_forward_error(
+            jax.jit(jax.grad(skewness))(skew_x),
+            ref_sk,
+            condition=max(cond_sk, 1.0),
+            what=f"grad(skewness) scale={scale}",
+        )
+
+        for name, fn, f64_fn in (
+            ("seismic_l2_norm", seismic_l2_misfit_normalized, _f64_seismic_l2_norm),
+            ("seismic_rel_model", seismic_relative_model_misfit, _f64_seismic_rel_model),
+        ):
+            with jax.enable_x64(True):
+                p64 = jnp.asarray(np.asarray(p_sig), dtype=jnp.float64)
+                t64 = jnp.asarray(np.asarray(t_sig), dtype=jnp.float64)
+                ref_gp = np.asarray(jax.grad(f64_fn, argnums=0)(p64, t64), dtype=np.float64)
+                cond_gp = float(mixed_condition_number(jax.grad(f64_fn, argnums=0), p64, t64))
+            assert_forward_error(
+                jax.jit(jax.grad(fn, argnums=0))(p_sig, t_sig),
+                ref_gp,
+                condition=max(cond_gp, 1.0),
+                what=f"grad({name}) scale={scale}",
+            )
+
+    def test_remaining_ratio_metrics_jit_and_vmap(self) -> None:
+        """All 8 #164 metrics match eager outputs under jit and vmap."""
+        features, labels = _cluster_fixture()
+        f_batch = jnp.stack([jnp.asarray(features), jnp.asarray(features * np.float32(1e-20))])
+        l_batch = jnp.stack([jnp.asarray(labels), jnp.asarray(labels)])
+        for fn in (silhouette_score, calinski_harabasz_score, davies_bouldin_score):
+            wrapped = lambda x, y, f=fn: f(x, y, num_clusters=3)  # noqa: E731
+            vm = jax.jit(jax.vmap(wrapped))(f_batch, l_batch)
+            for i in range(2):
+                assert float(vm[i]) == pytest.approx(
+                    float(wrapped(f_batch[i], l_batch[i])), rel=1e-6
+                )
+
+        real, gen = _manifold_fixture()
+        r_batch = jnp.stack([jnp.asarray(real), jnp.asarray(real * np.float32(1e20))])
+        g_batch = jnp.stack([jnp.asarray(gen), jnp.asarray(gen * np.float32(1e20))])
+        for fn in (manifold_precision, manifold_recall):
+            wrapped = lambda a, b, f=fn: f(a, b, k=3)  # noqa: E731
+            vm = jax.jit(jax.vmap(wrapped))(r_batch, g_batch)
+            for i in range(2):
+                assert float(vm[i]) == float(wrapped(r_batch[i], g_batch[i]))
+
+        rng = np.random.default_rng(1645)
+        x_b = jnp.asarray(rng.gamma(2.0, 1.0, size=(2, 32)).astype(np.float32))
+        sk_vm = jax.jit(jax.vmap(skewness))(x_b)
+        for i in range(2):
+            assert float(sk_vm[i]) == pytest.approx(float(skewness(x_b[i])), rel=1e-6)
+
+        p_b = jnp.asarray(rng.standard_normal((2, 32)).astype(np.float32))
+        t_b = jnp.asarray(rng.standard_normal((2, 32)).astype(np.float32))
+        for fn in (seismic_l2_misfit_normalized, seismic_relative_model_misfit):
+            vm = jax.jit(jax.vmap(fn))(p_b, t_b)
+            for i in range(2):
+                assert float(vm[i]) == pytest.approx(float(fn(p_b[i], t_b[i])), rel=1e-6)
