@@ -124,7 +124,7 @@ def register() -> None:
                     fn,
                     desc,
                     direction,
-                    MetricProperties(),
+                    MetricProperties(invariances=("scale", "translation")),
                     signature=MetricSignature.FEATURES_LABELS,
                     domain="clustering",
                 )

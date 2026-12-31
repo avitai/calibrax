@@ -18,6 +18,11 @@ def register() -> None:
     """
     registry = MetricRegistry()
     rank_concordance = MetricProperties(is_differentiable=False, is_jit_compatible=True)
+    rank_affine = MetricProperties(
+        is_differentiable=False,
+        is_jit_compatible=True,
+        invariances=("scale", "translation"),
+    )
     _register_specs(
         registry,
         [
@@ -26,7 +31,7 @@ def register() -> None:
                 harrell_c_index,
                 "Harrell concordance index for exact or censored outcomes",
                 MetricDirection.HIGHER,
-                rank_concordance,
+                rank_affine,
                 signature=MetricSignature.PREDICTIONS_TARGETS,
                 domain="survival",
             ),

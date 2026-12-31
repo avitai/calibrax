@@ -22,10 +22,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
-- `calibrax.metrics`: made the remaining eight ratio metrics scale-invariant across
-  `1e-30..1e30`, fixed offset cancellation and constant detection in clustering metrics
-  and `skewness`, fixed `manifold_radii` scaling and density-weighted coverage gradients,
-  and propagated non-finite inputs and zero targets cleanly (#164):
+- `calibrax.metrics`: populated `"scale"` and `"translation"` entries in
+  `MetricProperties.invariances` across built-in registrations, added registry-wide
+  float32 scale (`1e-30..1e30`) and translation (`1e2..1e6`) conformance and completeness
+  checks in `tests/metrics/test_registry_conformance.py`, and fixed every scale-, offset-,
+  gradient-, and zero-target defect detected (#164):
   - `silhouette_score`, `calinski_harabasz_score`, and `davies_bouldin_score`: scale
     features by a shared `substrax.math.pow2_divisor` and two-pass centre per column via
     `_scaled_centered(..., zero_constant=True)` so scores and gradients stay accurate
@@ -38,7 +39,8 @@ and uses semantic versioning while the public API stabilizes.
     shared `substrax.math.pow2_divisor` (scaling `manifold_radii` back by the divisor),
     replace `jnp.sqrt` with `substrax.math.safe_root` in `_nearest_neighbors` so
     `jax.grad` of density-weighted precision and recall is finite and matches float64
-    central differences instead of `NaN`, preserve `float64` under
+    central differences instead of `NaN` (updating `density_weighted_precision`'s registry
+    metadata to `is_differentiable=True`), preserve `float64` under
     `jax.enable_x64(True)`, and return `NaN` if any input feature is non-finite.
   - `skewness`: uses `_scaled_centered` two-pass centring followed by power-of-two
     residual rescaling so large offsets (`1e2..1e6`) stay accurate and constant samples
@@ -47,6 +49,31 @@ and uses semantic versioning while the public API stabilizes.
   - `seismic_relative_model_misfit` and `seismic_l2_misfit_normalized`: delegate to
     `relative_error` and `relative_l2_norm_ratio ** 2`, returning `NaN` with exact zero
     gradient when `targets` is all zeros (previously `0.0`).
+  - `spd_log_euclidean_distance` and `spd_affine_invariant_distance`: scale each matrix
+    independently by `substrax.math.pow2_divisor` and restore `(log scale_a - log scale_b) I`
+    (or `(log scale_b - log scale_a) I`), avoiding absolute `eps` clamping across
+    asymmetric factor pairs `(1e-9, 1)`, `(1, 1e9)`, and `(1e-30, 1e30)` with finite
+    gradients.
+  - `per_sample_relative_h1` and `relative_h1_error`: delegate to `relative_l2_norm_ratio`
+    on the concatenated (optionally quadrature-weighted) field and gradient vector so
+    `1e-30..1e30` scales stay accurate, tiny targets (`1e-25`) do not underflow to `0.0`,
+    and zero targets return `NaN` with exact zero gradient (matching `per_sample_relative_l2`).
+  - `frechet_feature_distance`: subtract `mean(real)` from both matrices before two-pass
+    mean/QR computation so offsets up to `1e6` preserve both value and gradient accuracy.
+  - `relative_absolute_error` and `macro_relative_absolute_error`: apply a second
+    centring pass in `_masked_rae` so offsets up to `1e6` preserve both value and gradient
+    accuracy.
+  - `rmsd`: centre `a - b` in two passes instead of centring each conformation separately,
+    removing offset cancellation up to `1e6` for common and independent shifts.
+  - `excess_aurc`: subtract `min(errors)` before evaluating empirical and oracle AURC so
+    shifted error arrays do not cancel.
+  - `spread_skill_ratio`: subtract `target` from `predictions` and divide by
+    `substrax.math.pow2_divisor` before computing variance and squared error, keeping both
+    `1e-30..1e30` scales and `1e6` offsets accurate across unweighted, masked, and weighted
+    paths.
+  - `sliced_wasserstein`: draw projection directions in `float32` before casting to the
+    working dtype and subtract the symmetric midpoint origin before projection so float32
+    and float64 share directions and offsets up to `1e6` cancel cleanly.
 - `calibrax.metrics`: made scale- and offset-invariant statistics independent of data units
   across `1e-30..1e30`, overflowing means, large offsets (`1e2..1e6`), outliers, and tiny
   weights (`1e-9`) via a shared single-min/max-pass power-of-two scaling and corrected

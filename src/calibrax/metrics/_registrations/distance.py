@@ -75,7 +75,7 @@ def register() -> None:
             True,
             True,
             True,
-            (),
+            ("translation",),
         ),
         (
             "hamming_distance",
@@ -149,7 +149,7 @@ def register() -> None:
                 randers_distance,
                 "Randers asymmetric Finsler distance",
                 MetricDirection.LOWER,
-                MetricProperties(is_differentiable=True),
+                MetricProperties(is_differentiable=True, invariances=("translation",)),
                 signature=MetricSignature.CUSTOM,
                 domain="distance",
             )

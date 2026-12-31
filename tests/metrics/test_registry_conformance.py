@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics import MetricRegistry
 from calibrax.metrics._types import MetricEntry, MetricFn, MetricSignature, MetricTier
@@ -467,3 +468,284 @@ def test_differentiability_is_as_declared(entry: MetricEntry) -> None:
         informative = False
 
     assert informative is entry.properties.is_differentiable
+
+
+# Metrics that keep their float64 conformance value under scaling only because of discrete/binary
+# labels, ranking indicators, unweighted adjacency presence, or an explicit definition floor.
+_NOT_SCALE_INVARIANT: dict[str, str] = {
+    "dice_coefficient": "binary segmentation masks {0, 1}",
+    "empirical_power": "binary hypothesis-test indicators {0, 1}",
+    "enrichment_factor": "ranking scores with binary relevance labels",
+    "f1_score": "binary classification predictions thresholded at 0.5",
+    "false_discovery_proportion": "binary hypothesis-test indicators {0, 1}",
+    "hamming_distance": "discrete label equality",
+    "iou": "binary segmentation masks {0, 1}",
+    "jaccard_distance": "binary set indicator inputs {0, 1}",
+    "mape": "fixed _EPSILON denominator floor is part of the definition",
+    "matthews_corrcoef": "binary classification predictions thresholded at 0.5",
+    "mel_cepstral_distortion": "fixed _EPSILON log-spectrum and sqrt floor is part of the definition",
+    "ndcg": "ranking scores with binary relevance labels",
+    "ndcg_at_k": "ranking scores with binary relevance labels",
+    "precision": "binary classification predictions thresholded at 0.5",
+    "recall": "binary classification predictions thresholded at 0.5",
+    "recall_at_k": "ranking scores with binary relevance labels",
+    "sensitivity": "binary classification predictions thresholded at 0.5",
+    "shortest_path_distance": "unweighted graph adjacency presence (adj > 0)",
+}
+
+# Metrics that keep their float64 conformance value under shifting only because of bounded
+# probability/simplex inputs, binary labels, manifold constraints, or graph adjacency presence.
+_NOT_TRANSLATION_INVARIANT: dict[str, str] = {
+    "accuracy": "binary classification predictions in [0, 1]",
+    "adaptive_calibration_error": "probability predictions in [0, 1] and binary outcomes",
+    "brier_score": "probability predictions in [0, 1] and binary outcomes",
+    "dice_coefficient": "binary segmentation masks {0, 1}",
+    "f1_score": "binary classification predictions in [0, 1]",
+    "hamming_distance": "discrete label equality",
+    "hit_rate": "ranking scores with binary relevance labels",
+    "iou": "binary segmentation masks {0, 1}",
+    "matthews_corrcoef": "binary classification predictions in [0, 1]",
+    "pixel_accuracy": "binary segmentation masks {0, 1}",
+    "precision": "binary classification predictions in [0, 1]",
+    "psnr": "bounded image pixel range [0, max_val]",
+    "recall": "binary classification predictions in [0, 1]",
+    "sensitivity": "binary classification predictions in [0, 1]",
+    "shortest_path_distance": "unweighted graph adjacency presence (adj > 0)",
+    "stiefel_distance": "orthonormal frames on the Stiefel manifold (U^T U = I)",
+    "total_variation": "probability distributions on the simplex",
+}
+
+_SCALE_FACTORS: tuple[float, ...] = (1e-30, 1e-20, 1e-9, 1.0, 1e9, 1e20, 1e30)
+_TRANSLATION_OFFSETS: tuple[float, ...] = (0.0, 1e2, 1e4, 1e5, 1e6)
+
+SCALE_ENTRIES = [entry for entry in ENTRIES if "scale" in entry.properties.invariances]
+SCALE_IDS = [entry.name for entry in SCALE_ENTRIES]
+TRANSLATION_ENTRIES = [entry for entry in ENTRIES if "translation" in entry.properties.invariances]
+TRANSLATION_IDS = [entry.name for entry in TRANSLATION_ENTRIES]
+
+
+def _is_float_array(value: object) -> bool:
+    return isinstance(value, (jax.Array, np.ndarray)) and bool(
+        jnp.issubdtype(jnp.asarray(value).dtype, jnp.floating)
+    )
+
+
+def _to_f64(value: object) -> object:
+    return jnp.asarray(value, jnp.float64) if _is_float_array(value) else value
+
+
+def _to_f64_np(value: object) -> object:
+    return np.asarray(value, dtype=np.float64) if _is_float_array(value) else value
+
+
+def _snap_grid_f64(value: object) -> object:
+    """Snap floating arrays onto a 1/16 binary grid so float32 offsets are exact."""
+    if not _is_float_array(value):
+        return value
+    return jnp.round(jnp.asarray(value, jnp.float64) * 16.0) / 16.0
+
+
+def _snap_grid_f64_np(value: object) -> object:
+    """Snap floating arrays onto a 1/16 binary grid in NumPy float64."""
+    if not _is_float_array(value):
+        return value
+    return np.round(np.asarray(value, dtype=np.float64) * 16.0) / 16.0
+
+
+def _float_arg_indices(args: tuple[object, ...]) -> list[int]:
+    return [i for i, arg in enumerate(args) if _is_float_array(arg)]
+
+
+def _derived_condition(
+    fn: MetricFn,
+    args64: tuple[object, ...],
+    kwargs64: Mapping[str, object],
+    float_indices: list[int],
+    *,
+    is_differentiable: bool,
+) -> float:
+    if not is_differentiable or not float_indices:
+        return 1.0
+
+    def _wrapped(*float_args: jax.Array) -> jax.Array:
+        rebuilt = list(args64)
+        for idx, arr in zip(float_indices, float_args, strict=True):
+            rebuilt[idx] = arr
+        return jnp.asarray(fn(*rebuilt, **kwargs64), jnp.float64)
+
+    try:
+        cond = float(mixed_condition_number(_wrapped, *(args64[i] for i in float_indices)))
+    except (TypeError, ValueError, jax.errors.ConcretizationTypeError):
+        return 1.0
+    return cond if np.isfinite(cond) and cond >= 1.0 else 1.0
+
+
+def _assert_invariant_value(got: jax.Array, ref: np.ndarray, condition: float, what: str) -> None:
+    if bool(np.all(ref == 0)):
+        assert bool(jnp.all(got == 0)), f"{what}: expected 0, got {got}"
+    else:
+        assert_forward_error(got, ref, condition=condition, what=what)
+
+
+def _scale_f64_arg(value: object, factor: float) -> object:
+    return value * factor if isinstance(value, jax.Array) else value
+
+
+def _shift_f64_arg(value: object, shift: float) -> object:
+    return value + shift if isinstance(value, jax.Array) else value
+
+
+def _scale_f64_np_to_f32(value: object, factor: float) -> object:
+    if isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.floating):
+        return jnp.asarray((value * factor).astype(np.float32))
+    return value
+
+
+def _shift_f64_np_to_f32(value: object, offset: float) -> object:
+    if isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.floating):
+        return jnp.asarray((value + offset).astype(np.float32))
+    return value
+
+
+def _float64_is_scale_invariant(entry: MetricEntry) -> bool:
+    args, kwargs = _call(entry)
+    fidxs = _float_arg_indices(args)
+    if not fidxs:
+        return False
+    a64 = tuple(_to_f64(a) for a in args)
+    kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
+    try:
+        base = jnp.asarray(_fn(entry)(*a64, **kw64), jnp.float64)
+        if not bool(jnp.all(jnp.isfinite(base))):
+            return False
+        for factor in (0.5, 4.0):
+            scaled = tuple(
+                _scale_f64_arg(a, factor) if i in fidxs else a for i, a in enumerate(a64)
+            )
+            val = jnp.asarray(_fn(entry)(*scaled, **kw64), jnp.float64)
+            if not (
+                bool(jnp.all(jnp.isfinite(val)))
+                and bool(jnp.allclose(val, base, rtol=1e-5, atol=1e-9))
+            ):
+                return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _float64_is_translation_invariant(entry: MetricEntry) -> bool:
+    args, kwargs = _call(entry)
+    fidxs = _float_arg_indices(args)
+    if not fidxs:
+        return False
+    g64 = tuple(_snap_grid_f64(a) for a in args)
+    kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
+    try:
+        base = jnp.asarray(_fn(entry)(*g64, **kw64), jnp.float64)
+        if not bool(jnp.all(jnp.isfinite(base))):
+            return False
+        for shift in (2.0, 8.0):
+            shifted = tuple(
+                _shift_f64_arg(a, shift) if i in fidxs else a for i, a in enumerate(g64)
+            )
+            val = jnp.asarray(_fn(entry)(*shifted, **kw64), jnp.float64)
+            if not (
+                bool(jnp.all(jnp.isfinite(val)))
+                and bool(jnp.allclose(val, base, rtol=1e-5, atol=1e-9))
+            ):
+                return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def test_invariance_declarations_are_complete() -> None:
+    """Every float64 scale/translation-invariant metric is declared or explicitly excluded."""
+    with jax.enable_x64(True):
+        f64_scale = {e.name for e in ENTRIES if _float64_is_scale_invariant(e)}
+        f64_trans = {e.name for e in ENTRIES if _float64_is_translation_invariant(e)}
+
+    declared_scale = set(SCALE_IDS)
+    declared_trans = set(TRANSLATION_IDS)
+    excluded_scale = set(_NOT_SCALE_INVARIANT)
+    excluded_trans = set(_NOT_TRANSLATION_INVARIANT)
+
+    assert declared_scale & excluded_scale == set(), (
+        f"both declared and excluded for scale: {sorted(declared_scale & excluded_scale)}"
+    )
+    assert declared_trans & excluded_trans == set(), (
+        f"both declared and excluded for translation: {sorted(declared_trans & excluded_trans)}"
+    )
+    assert declared_scale - f64_scale == set(), (
+        f"declared scale-invariant but not invariant in float64: {sorted(declared_scale - f64_scale)}"
+    )
+    assert declared_trans - f64_trans == set(), (
+        "declared translation-invariant but not invariant in float64: "
+        f"{sorted(declared_trans - f64_trans)}"
+    )
+    assert f64_scale - (declared_scale | excluded_scale) == set(), (
+        "scale-invariant in float64 but neither declared nor excluded: "
+        f"{sorted(f64_scale - (declared_scale | excluded_scale))}"
+    )
+    assert f64_trans - (declared_trans | excluded_trans) == set(), (
+        "translation-invariant in float64 but neither declared nor excluded: "
+        f"{sorted(f64_trans - (declared_trans | excluded_trans))}"
+    )
+    assert excluded_scale - f64_scale == set(), (
+        f"stale _NOT_SCALE_INVARIANT entries: {sorted(excluded_scale - f64_scale)}"
+    )
+    assert excluded_trans - f64_trans == set(), (
+        f"stale _NOT_TRANSLATION_INVARIANT entries: {sorted(excluded_trans - f64_trans)}"
+    )
+
+
+@pytest.mark.parametrize("entry", SCALE_ENTRIES, ids=SCALE_IDS)
+def test_scale_invariance_holds_in_float32(entry: MetricEntry) -> None:
+    """Every metric declaring ``scale`` invariance holds across 1e-30..1e30 in float32."""
+    args, kwargs = _call(entry)
+    fidxs = _float_arg_indices(args)
+    bound = functools.partial(_fn(entry), **kwargs)
+    args64_np = tuple(_to_f64_np(a) for a in args)
+    with jax.enable_x64(True):
+        a64 = tuple(_to_f64(a) for a in args)
+        kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
+        ref = np.asarray(_fn(entry)(*a64, **kw64), dtype=np.float64)
+        cond = _derived_condition(
+            _fn(entry), a64, kw64, fidxs, is_differentiable=entry.properties.is_differentiable
+        )
+    jitted = jax.jit(bound) if entry.properties.is_jit_compatible else None
+    for factor in _SCALE_FACTORS:
+        scaled = tuple(
+            _scale_f64_np_to_f32(a, factor) if i in fidxs else a for i, a in enumerate(args64_np)
+        )
+        got_eager = jnp.asarray(bound(*scaled), jnp.float32)
+        _assert_invariant_value(got_eager, ref, cond, f"{entry.name} eager scale={factor}")
+        if jitted is not None:
+            got_jit = jnp.asarray(jitted(*scaled), jnp.float32)
+            _assert_invariant_value(got_jit, ref, cond, f"{entry.name} jit scale={factor}")
+
+
+@pytest.mark.parametrize("entry", TRANSLATION_ENTRIES, ids=TRANSLATION_IDS)
+def test_translation_invariance_holds_in_float32(entry: MetricEntry) -> None:
+    """Every metric declaring ``translation`` invariance holds across offsets 1e2..1e6."""
+    args, kwargs = _call(entry)
+    fidxs = _float_arg_indices(args)
+    bound = functools.partial(_fn(entry), **kwargs)
+    grid64_np = tuple(_snap_grid_f64_np(a) for a in args)
+    with jax.enable_x64(True):
+        g64 = tuple(_snap_grid_f64(a) for a in args)
+        kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
+        ref = np.asarray(_fn(entry)(*g64, **kw64), dtype=np.float64)
+        cond = _derived_condition(
+            _fn(entry), g64, kw64, fidxs, is_differentiable=entry.properties.is_differentiable
+        )
+    jitted = jax.jit(bound) if entry.properties.is_jit_compatible else None
+    for offset in _TRANSLATION_OFFSETS:
+        shifted = tuple(
+            _shift_f64_np_to_f32(a, offset) if i in fidxs else a for i, a in enumerate(grid64_np)
+        )
+        got_eager = jnp.asarray(bound(*shifted), jnp.float32)
+        _assert_invariant_value(got_eager, ref, cond, f"{entry.name} eager offset={offset}")
+        if jitted is not None:
+            got_jit = jnp.asarray(jitted(*shifted), jnp.float32)
+            _assert_invariant_value(got_jit, ref, cond, f"{entry.name} jit offset={offset}")

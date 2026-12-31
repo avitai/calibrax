@@ -1035,10 +1035,13 @@ class TestH1Error:
         assert per_sample.tolist() == [0.0, 1.0]
         assert float(h1_error(prediction, target, grads, grads)) == 0.5
 
-    def test_a_zero_target_is_guarded(self) -> None:
+    def test_a_zero_target_returns_nan_with_zero_gradient(self) -> None:
         zeros = jnp.zeros((1, 3))
         grads = jnp.zeros((1, 3, 2))
-        assert bool(jnp.isfinite(relative_h1_error(jnp.ones((1, 3)), zeros, grads, grads)))
+        pred = jnp.ones((1, 3))
+        assert bool(jnp.isnan(relative_h1_error(pred, zeros, grads, grads)))
+        g_pred = jax.grad(lambda p: relative_h1_error(p, zeros, grads, grads))(pred)
+        assert bool(jnp.all(g_pred == 0.0))
 
     def test_mismatched_shapes_are_refused(self) -> None:
         field = jnp.zeros((1, 4))

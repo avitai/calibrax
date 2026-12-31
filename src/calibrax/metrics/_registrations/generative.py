@@ -23,15 +23,29 @@ from calibrax.metrics.functional.statistical import correlation_preservation
 def register() -> None:
     """Register the sample-based generative-model metrics."""
     registry = MetricRegistry()
-    counting = MetricProperties(is_differentiable=False, is_jit_compatible=True)
+    counting_affine = MetricProperties(
+        is_differentiable=False,
+        is_jit_compatible=True,
+        invariances=("scale", "translation"),
+    )
     smooth = MetricProperties(is_differentiable=True, is_jit_compatible=True)
+    smooth_affine = MetricProperties(
+        is_differentiable=True,
+        is_jit_compatible=True,
+        invariances=("scale", "translation"),
+    )
     builtins = [
         _BuiltinMetricSpec(
             "frechet_feature_distance",
             frechet_feature_distance,
             "Frechet distance between the Gaussians fitted to real and generated features (FID core)",
             MetricDirection.LOWER,
-            MetricProperties(is_symmetric=True, is_differentiable=True, is_jit_compatible=True),
+            MetricProperties(
+                is_symmetric=True,
+                is_differentiable=True,
+                is_jit_compatible=True,
+                invariances=("translation",),
+            ),
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
@@ -49,7 +63,7 @@ def register() -> None:
             correlation_preservation,
             "Mean pair-level correlation similarity 1 - |r_real - r_gen| / 2 across defined off-diagonal pairs",
             MetricDirection.HIGHER,
-            smooth,
+            smooth_affine,
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
@@ -58,7 +72,7 @@ def register() -> None:
             manifold_precision,
             "Fraction of generated samples inside the real k-NN manifold",
             MetricDirection.HIGHER,
-            counting,
+            counting_affine,
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
@@ -67,7 +81,7 @@ def register() -> None:
             manifold_recall,
             "Fraction of real samples inside the generated k-NN manifold",
             MetricDirection.HIGHER,
-            counting,
+            counting_affine,
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
@@ -76,7 +90,9 @@ def register() -> None:
             density_weighted_precision,
             "Manifold precision weighted by real-manifold density",
             MetricDirection.HIGHER,
-            counting,
+            # First argument (`real`) is the density-weighted manifold, so grad w.r.t.
+            # `real` is finite and non-zero via the manifold-radii density weights.
+            smooth_affine,
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
@@ -85,7 +101,8 @@ def register() -> None:
             density_weighted_recall,
             "Manifold recall weighted by generated-manifold density",
             MetricDirection.HIGHER,
-            counting,
+            # First argument (`real`) is the query set, which enters only indicator counts.
+            counting_affine,
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
@@ -94,7 +111,7 @@ def register() -> None:
             distance_to_closest_record,
             "Mean record-level normalised closest-record distance in [0, 1]",
             MetricDirection.HIGHER,
-            MetricProperties(is_differentiable=True, is_jit_compatible=True),
+            smooth_affine,
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),
@@ -103,7 +120,7 @@ def register() -> None:
             dcr_share,
             "Share of generated records closer to training than to holdout under training ranges",
             MetricDirection.INFO,
-            counting,
+            counting_affine,
             signature=MetricSignature.CUSTOM,
             domain="generative",
         ),
@@ -112,7 +129,7 @@ def register() -> None:
             memorization_rate,
             "Fraction of generated records identical to a real record across all columns",
             MetricDirection.LOWER,
-            counting,
+            counting_affine,
             signature=MetricSignature.SAMPLES,
             domain="generative",
         ),

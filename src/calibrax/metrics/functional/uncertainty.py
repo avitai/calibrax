@@ -469,8 +469,14 @@ def excess_aurc(  # noqa: DOC502  # raised by risk_coverage_curve
         ValueError: If ``confidences`` and ``errors`` are not non-empty 1D arrays
             of identical shape.
     """
-    aurc = area_under_risk_coverage(confidences=confidences, errors=errors)
-    oracle_aurc = area_under_risk_coverage(confidences=-jnp.asarray(errors), errors=errors)
+    errors_arr = jnp.asarray(errors)
+    shifted_errors = (
+        errors_arr - jnp.min(errors_arr)
+        if errors_arr.ndim == 1 and errors_arr.size > 0
+        else errors_arr
+    )
+    aurc = area_under_risk_coverage(confidences=confidences, errors=shifted_errors)
+    oracle_aurc = area_under_risk_coverage(confidences=-shifted_errors, errors=shifted_errors)
     return jnp.maximum(aurc - oracle_aurc, jnp.asarray(0.0, dtype=aurc.dtype))
 
 
