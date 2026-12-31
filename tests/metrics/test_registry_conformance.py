@@ -19,13 +19,20 @@ import zlib
 from collections.abc import Callable, Mapping
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import nnx
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics import MetricRegistry
 from calibrax.metrics._types import MetricEntry, MetricFn, MetricSignature, MetricTier
+from calibrax.metrics.functional.distance import mahalanobis_distance
+from calibrax.metrics.functional.divergence import sinkhorn_plan, unbalanced_sinkhorn_plan
+from calibrax.metrics.functional.generative import frechet_distance
+from calibrax.metrics.functional.manifold import grassmann_distance
+from calibrax.metrics.plugins.image import LPIPSMetric
 
 
 class _Stream:
@@ -930,3 +937,242 @@ def test_translation_invariance_holds_in_float32(entry: MetricEntry) -> None:
             assert_forward_error(
                 got_jit, ref, condition=cond, what=f"{entry.name} jit offset={offset}"
             )
+
+
+_PRODUCT_PRIMITIVES = frozenset({"dot_general", "conv_general_dilated"})
+_HIGHEST_PRECISIONS = (
+    jax.lax.Precision.HIGHEST,
+    (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST),
+)
+
+JIT_ENTRIES = [entry for entry in ENTRIES if entry.properties.is_jit_compatible]
+JIT_IDS = [entry.name for entry in JIT_ENTRIES]
+
+
+def _iter_nested_jaxprs(value: object) -> list[jax.extend.core.Jaxpr]:
+    """Extract all nested ``Jaxpr`` objects from an equation parameter value."""
+    if isinstance(value, jax.extend.core.Jaxpr):
+        return [value]
+    inner = getattr(value, "jaxpr", None)
+    if isinstance(inner, jax.extend.core.Jaxpr):
+        return [inner]
+    if isinstance(value, (tuple, list)):
+        nested: list[jax.extend.core.Jaxpr] = []
+        for item in value:
+            nested.extend(_iter_nested_jaxprs(item))
+        return nested
+    if isinstance(value, Mapping):
+        nested = []
+        for item in value.values():
+            nested.extend(_iter_nested_jaxprs(item))
+        return nested
+    return []
+
+
+def _is_inexact_var(var: object) -> bool:
+    """Return True when a jaxpr atom carries a floating or complex dtype."""
+    aval = getattr(var, "aval", None)
+    dtype = getattr(aval, "dtype", None)
+    return dtype is not None and bool(jnp.issubdtype(dtype, jnp.inexact))
+
+
+def _inexact_product_eqns(jaxpr: jax.extend.core.Jaxpr) -> list[jax.extend.core.JaxprEqn]:
+    """Collect every inexact ``dot_general`` or ``conv_general_dilated`` equation recursively."""
+    found: list[jax.extend.core.JaxprEqn] = []
+
+    def _walk(current: jax.extend.core.Jaxpr) -> None:
+        for eqn in current.eqns:
+            if eqn.primitive.name in _PRODUCT_PRIMITIVES and any(
+                _is_inexact_var(var) for var in (*eqn.invars, *eqn.outvars)
+            ):
+                found.append(eqn)
+            for param in eqn.params.values():
+                for child in _iter_nested_jaxprs(param):
+                    _walk(child)
+
+    _walk(jaxpr)
+    return found
+
+
+def _non_highest_products(
+    jaxpr: jax.extend.core.Jaxpr,
+) -> list[tuple[str, object]]:
+    """Return ``(primitive_name, precision)`` for every inexact product without ``HIGHEST``."""
+    return [
+        (eqn.primitive.name, eqn.params.get("precision"))
+        for eqn in _inexact_product_eqns(jaxpr)
+        if eqn.params.get("precision") not in _HIGHEST_PRECISIONS
+    ]
+
+
+@pytest.mark.parametrize("entry", JIT_ENTRIES, ids=JIT_IDS)
+def test_product_precision_is_highest(entry: MetricEntry) -> None:
+    """Every inexact ``dot_general`` and ``conv_general_dilated`` uses ``Precision.HIGHEST``."""
+    args, kwargs = _call(entry)
+    bound = functools.partial(_fn(entry), **kwargs)
+
+    value_jaxpr = jax.make_jaxpr(bound)(*args).jaxpr
+    value_offenders = _non_highest_products(value_jaxpr)
+    assert value_offenders == [], (
+        f"{entry.name} (value) has inexact product(s) without Precision.HIGHEST: {value_offenders}"
+    )
+
+    if entry.properties.is_differentiable:
+        first, rest = args[0], args[1:]
+        grad_fn = jax.grad(lambda x: jnp.sum(jnp.asarray(bound(x, *rest), jnp.float32)))
+        grad_jaxpr = jax.make_jaxpr(grad_fn)(first).jaxpr
+        grad_offenders = _non_highest_products(grad_jaxpr)
+        assert grad_offenders == [], (
+            f"{entry.name} (grad) has inexact product(s) without Precision.HIGHEST: "
+            f"{grad_offenders}"
+        )
+
+
+def test_product_precision_check_catches_default_precision() -> None:
+    """Positive control: default-precision matmul/conv (including nested) is caught."""
+    a = jnp.ones((4, 4), dtype=jnp.float32)
+    b = jnp.ones((4, 4), dtype=jnp.float32)
+    ai = jnp.ones((4, 4), dtype=jnp.int32)
+
+    assert _non_highest_products(jax.make_jaxpr(lambda x, y: x @ y)(a, b).jaxpr) == [
+        ("dot_general", None)
+    ]
+    assert (
+        _non_highest_products(
+            jax.make_jaxpr(lambda x, y: jnp.matmul(x, y, precision=jax.lax.Precision.HIGHEST))(
+                a, b
+            ).jaxpr
+        )
+        == []
+    )
+    assert _non_highest_products(jax.make_jaxpr(lambda x, y: x @ y)(ai, ai).jaxpr) == []
+
+    # Default-precision convolution must be caught too.
+    img = jnp.ones((1, 1, 6, 6), dtype=jnp.float32)
+    kern = jnp.ones((1, 1, 3, 3), dtype=jnp.float32)
+    conv_default = jax.make_jaxpr(lambda x, k: jax.lax.conv_general_dilated(x, k, (1, 1), "VALID"))(
+        img, kern
+    ).jaxpr
+    assert _non_highest_products(conv_default) == [("conv_general_dilated", None)]
+    conv_highest = jax.make_jaxpr(
+        lambda x, k: jax.lax.conv_general_dilated(
+            x, k, (1, 1), "VALID", precision=jax.lax.Precision.HIGHEST
+        )
+    )(img, kern).jaxpr
+    assert _non_highest_products(conv_highest) == []
+
+    # Nested branch inside lax.cond must be walked too.
+    cond_jaxpr = jax.make_jaxpr(
+        lambda pred, x, y: jax.lax.cond(
+            pred,
+            lambda pair: jnp.matmul(pair[0], pair[1], precision=jax.lax.Precision.HIGHEST),
+            lambda pair: pair[0] @ pair[1],
+            (x, y),
+        )
+    )(jnp.array(True), a, b).jaxpr
+    assert _non_highest_products(cond_jaxpr) == [("dot_general", None)]
+
+
+def test_product_precision_check_catches_custom_vjp_backward_without_precision() -> None:
+    """Positive control: a ``custom_vjp`` backward rule without explicit precision is caught."""
+
+    @jax.custom_vjp
+    def _prod(x: jax.Array) -> jax.Array:
+        return jnp.sum(jnp.matmul(x, x.T, precision=jax.lax.Precision.HIGHEST))
+
+    def _prod_fwd(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return _prod(x), x
+
+    def _prod_bwd(res: jax.Array, g: jax.Array) -> tuple[jax.Array]:
+        return (g * (res @ res.T),)
+
+    _prod.defvjp(_prod_fwd, _prod_bwd)
+
+    x = jnp.ones((4, 4), dtype=jnp.float32)
+    assert _non_highest_products(jax.make_jaxpr(_prod)(x).jaxpr) == []
+    assert _non_highest_products(jax.make_jaxpr(jax.grad(_prod))(x).jaxpr) == [
+        ("dot_general", None)
+    ]
+
+
+def test_non_default_and_plugin_product_precision_is_highest() -> None:
+    """Paths the default-argument registry walk cannot trace still state ``Precision.HIGHEST``."""
+    rng = np.random.default_rng(169)
+    vec_a = _f32(rng.normal(size=4))
+    vec_b = _f32(rng.normal(size=4))
+    spd_a = _f32((raw := rng.normal(size=(4, 4))) @ raw.T + 4.0 * np.eye(4))
+    spd_b = _f32((raw2 := rng.normal(size=(4, 4))) @ raw2.T + 4.0 * np.eye(4))
+    sub_u = _f32(np.linalg.qr(rng.normal(size=(6, 3)))[0])
+    sub_v = _f32(np.linalg.qr(rng.normal(size=(6, 3)))[0])
+
+    def _assert_clean(label: str, fn: Callable[..., object], *args: jax.Array) -> None:
+        val_offenders = _non_highest_products(jax.make_jaxpr(fn)(*args).jaxpr)
+        assert val_offenders == [], f"{label} (value): {val_offenders}"
+
+    def _assert_clean_with_grad(label: str, fn: Callable[..., jax.Array], *args: jax.Array) -> None:
+        _assert_clean(label, fn, *args)
+        grad_fn = jax.grad(lambda *xs: jnp.sum(jnp.asarray(fn(*xs), jnp.float32)), argnums=0)
+        grad_offenders = _non_highest_products(jax.make_jaxpr(grad_fn)(*args).jaxpr)
+        assert grad_offenders == [], f"{label} (grad): {grad_offenders}"
+
+    _assert_clean_with_grad(
+        "mahalanobis_distance(precision_matrix=...)",
+        lambda a, b, p: mahalanobis_distance(a, b, precision_matrix=p),
+        vec_a,
+        vec_b,
+        spd_a,
+    )
+    _assert_clean_with_grad(
+        "frechet_distance",
+        frechet_distance,
+        vec_a,
+        spd_a,
+        vec_b,
+        spd_b,
+    )
+    _assert_clean(
+        "grassmann_distance(rank_deficient='ye_lim')",
+        lambda u, v: grassmann_distance(u, v, rank_deficient="ye_lim"),
+        sub_u,
+        sub_v,
+    )
+
+    # Balanced Sinkhorn implicit JVP / Schur CG backward path.
+    cost_sq = _f32(rng.uniform(0.1, 1.0, (4, 5)))
+    mu4 = jax.nn.softmax(_f32(rng.normal(size=4)))
+    nu5 = jax.nn.softmax(_f32(rng.normal(size=5)))
+    _assert_clean_with_grad(
+        "sinkhorn_plan",
+        lambda c, m, n: sinkhorn_plan(c, m, n, regularization=0.5).plan,
+        cost_sq,
+        mu4,
+        nu5,
+    )
+
+    # Unbalanced Sinkhorn implicit JVP / both n_rows <= n_cols and n_rows > n_cols Schur branches.
+    _assert_clean_with_grad(
+        "unbalanced_sinkhorn_plan(rows<=cols)",
+        lambda c, m, n: unbalanced_sinkhorn_plan(c, mu=m, nu=n, epsilon=0.5, rho=1.0),
+        cost_sq,
+        mu4,
+        nu5,
+    )
+    _assert_clean_with_grad(
+        "unbalanced_sinkhorn_plan(rows>cols)",
+        lambda c, m, n: unbalanced_sinkhorn_plan(c, mu=m, nu=n, epsilon=0.5, rho=1.0),
+        cost_sq.T,
+        nu5,
+        mu4,
+    )
+
+    # LPIPS plugin channel-weighted projection (value + grad).
+    lpips = LPIPSMetric(backbone=None, feature_channels=(4,), pretrained=False, rngs=nnx.Rngs(0))
+    lpips.train()
+    feat_a = _f32(rng.normal(size=(2, 4, 4, 4)))
+    feat_b = _f32(rng.normal(size=(2, 4, 4, 4)))
+    _assert_clean_with_grad(
+        "LPIPSMetric.compute_per_sample",
+        lambda a, b: lpips.compute_per_sample([a], [b]),
+        feat_a,
+        feat_b,
+    )

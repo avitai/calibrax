@@ -110,7 +110,8 @@ def spd_affine_invariant_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
     # M = A_unit^{-1/2} B_unit A_unit^{-1/2} is SPD with eigenvalues equal to
     # the scaled generalized eigenvalues of (B, A); adding (log b - log a) I
     # preserves exact congruence/scale invariance and finite degenerate derivatives.
-    m = a_inv_sqrt @ b_unit @ a_inv_sqrt
+    highest = jax.lax.Precision.HIGHEST
+    m = jnp.matmul(jnp.matmul(a_inv_sqrt, b_unit, precision=highest), a_inv_sqrt, precision=highest)
     eye = jnp.eye(a_arr.shape[-1], dtype=dtype)
     log_m = matrix_log_spd(m, eps=_EPSILON) + (jnp.log(scale_b) - jnp.log(scale_a)) * eye
     return safe_norm(log_m)
@@ -172,10 +173,15 @@ def _principal_angles(u: jax.Array, v: jax.Array) -> jax.Array:
     Returns:
         The ``min(k, l)`` principal angles, the cosines' order.
     """
-    overlap = u.T @ v
+    highest = jax.lax.Precision.HIGHEST
+    overlap = jnp.matmul(u.T, v, precision=highest)
     # Cosines in descending order pair with sines in ascending order, angle by angle.
     cosines = jnp.clip(jnp.linalg.svd(overlap, compute_uv=False), 0.0, 1.0)
-    outside = v - u @ overlap if u.shape[1] >= v.shape[1] else u - v @ overlap.T
+    outside = (
+        v - jnp.matmul(u, overlap, precision=highest)
+        if u.shape[1] >= v.shape[1]
+        else u - jnp.matmul(v, overlap.T, precision=highest)
+    )
     sines = jnp.clip(jnp.sort(jnp.linalg.svd(outside, compute_uv=False)), 0.0, 1.0)
     sines = sines[: cosines.shape[0]]
     small = sines < _HALF_SQRT2
@@ -230,7 +236,13 @@ def _ye_lim_distance(u: jax.Array, v: jax.Array) -> jax.Array:
     # The left singular vectors past the rank span nothing of the column space: zeroed.
     basis_u = left_u * (jnp.arange(left_u.shape[1]) < rank_u)
     basis_v = left_v * (jnp.arange(left_v.shape[1]) < rank_v)
-    cosines = jnp.clip(jnp.linalg.svd(basis_u.T @ basis_v, compute_uv=False), 0.0, 1.0)
+    cosines = jnp.clip(
+        jnp.linalg.svd(
+            jnp.matmul(basis_u.T, basis_v, precision=jax.lax.Precision.HIGHEST), compute_uv=False
+        ),
+        0.0,
+        1.0,
+    )
     shared = jnp.arange(cosines.shape[0]) < jnp.minimum(rank_u, rank_v)
     angles = jnp.where(shared, jnp.arccos(cosines), 0.0)
     missing = jnp.abs(rank_u - rank_v).astype(angles.dtype)
@@ -312,8 +324,11 @@ def grassmann_distance(
     full_rank = (_column_rank(u) == u.shape[1]) & (_column_rank(v) == v.shape[1])
     # A rank-deficient matrix's QR divides by zero in its gradient; it reads a full-rank stand-in
     # instead (inner where), its result discarded below.
-    basis_u, _ = jnp.linalg.qr(jnp.where(full_rank, u, jnp.eye(*u.shape, dtype=u.dtype)))
-    basis_v, _ = jnp.linalg.qr(jnp.where(full_rank, v, jnp.eye(*v.shape, dtype=v.dtype)))
+    # JAX's qr_jvp_rule leaves its internal matrix products at default precision;
+    # scope highest precision around qr so reverse-mode gradients keep full precision on GPU.
+    with jax.default_matmul_precision("highest"):
+        basis_u, _ = jnp.linalg.qr(jnp.where(full_rank, u, jnp.eye(*u.shape, dtype=u.dtype)))
+        basis_v, _ = jnp.linalg.qr(jnp.where(full_rank, v, jnp.eye(*v.shape, dtype=v.dtype)))
     angles = _principal_angles(basis_u, basis_v)
     missing = abs(u.shape[1] - v.shape[1]) * (jnp.pi / 2) ** 2
     distance = safe_root(jnp.sum(angles**2) + missing)

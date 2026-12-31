@@ -707,8 +707,12 @@ def frechet_distance(
     cov_a = _symmetrize(jnp.asarray(cov_a, dtype=jnp.float32))
     cov_b = _symmetrize(jnp.asarray(cov_b, dtype=jnp.float32))
     diff = jnp.asarray(mean_a, dtype=jnp.float32) - jnp.asarray(mean_b, dtype=jnp.float32)
+    highest = jax.lax.Precision.HIGHEST
     sqrt_cov_a = matrix_sqrtm(cov_a)
-    cross = matrix_sqrtm(_symmetrize(sqrt_cov_a @ cov_b @ sqrt_cov_a))
+    sandwich = jnp.matmul(
+        jnp.matmul(sqrt_cov_a, cov_b, precision=highest), sqrt_cov_a, precision=highest
+    )
+    cross = matrix_sqrtm(_symmetrize(sandwich))
     distance = jnp.sum(diff**2) + jnp.trace(cov_a) + jnp.trace(cov_b) - 2.0 * jnp.trace(cross)
     return jnp.maximum(distance, 0.0)
 
@@ -725,7 +729,9 @@ def frechet_feature_distance(real: ArrayLike, generated: ArrayLike) -> jax.Array
     divided by ``sqrt((n_r - 1)(n_g - 1))``. Correlated features give covariances
     with condition numbers near 1e7, where float32 square roots of covariance
     matrices lose digits and differ between LAPACK builds; the factored form
-    stays within about 1e-6 of a float64 reference.
+    avoids squaring the condition number, though subtracting the cross term
+    from the trace sum still amplifies rounding by
+    ``(Tr(S_r) + Tr(S_g)) / distance`` when the two feature sets are close.
 
     Note:
         Direction: LOWER (0.0 = identical feature distributions).
@@ -755,10 +761,18 @@ def frechet_feature_distance(real: ArrayLike, generated: ArrayLike) -> jax.Array
     generated_shifted = generated_features - origin
     real_mean = jnp.mean(real_shifted, axis=0)
     generated_mean = jnp.mean(generated_shifted, axis=0)
-    real_factor = jnp.linalg.qr(real_shifted - real_mean, mode="r")
-    generated_factor = jnp.linalg.qr(generated_shifted - generated_mean, mode="r")
+    # JAX's qr_jvp_rule leaves its internal matrix products at default precision;
+    # scope highest precision around qr so reverse-mode gradients keep full precision on GPU.
+    with jax.default_matmul_precision("highest"):
+        real_factor = jnp.linalg.qr(real_shifted - real_mean, mode="r")
+        generated_factor = jnp.linalg.qr(generated_shifted - generated_mean, mode="r")
     real_dof, generated_dof = n_real - 1, n_generated - 1
-    cross = jnp.sum(jnp.linalg.svd(real_factor @ generated_factor.T, compute_uv=False))
+    cross = jnp.sum(
+        jnp.linalg.svd(
+            jnp.matmul(real_factor, generated_factor.T, precision=jax.lax.Precision.HIGHEST),
+            compute_uv=False,
+        )
+    )
     distance = (
         jnp.sum((real_mean - generated_mean) ** 2)
         + jnp.sum(real_factor**2) / real_dof

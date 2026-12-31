@@ -261,7 +261,7 @@ def ensemble_mutual_information(ensemble_probabilities: ArrayLike) -> jax.Array:
 def _mahalanobis(errors: jax.Array, covariances: jax.Array) -> jax.Array:
     """Per-step squared Mahalanobis distance ``e_t^T C_t^{-1} e_t``."""
     solved = jax.vmap(jnp.linalg.solve)(covariances, errors)
-    return jnp.einsum("ti,ti->t", errors, solved)
+    return jnp.einsum("ti,ti->t", errors, solved, precision=jax.lax.Precision.HIGHEST)
 
 
 def anees(  # noqa: DOC502  # raised by _prepare_arrays

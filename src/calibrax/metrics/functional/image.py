@@ -77,6 +77,7 @@ def _conv2d(image: jax.Array, kernel: jax.Array) -> jax.Array:
         window_strides=(1, 1),
         padding="VALID",
         dimension_numbers=("NCHW", "OIHW", "NCHW"),
+        precision=lax.Precision.HIGHEST,
     )
     return out[0, 0]
 

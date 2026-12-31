@@ -369,10 +369,13 @@ def _silhouette_from_masks(features: jax.Array, masks: jax.Array, sizes: jax.Arr
     one = dtype.type(1.0)
     masks_f = masks.astype(dtype)
     sizes_f = sizes.astype(dtype)
+    highest = jax.lax.Precision.HIGHEST
     own = masks_f.T  # (n, k)
-    to_cluster = _pairwise_distances(feats) @ own  # summed distance to each cluster, (n, k)
+    to_cluster = jnp.matmul(
+        _pairwise_distances(feats), own, precision=highest
+    )  # summed distance to each cluster, (n, k)
 
-    own_size = own @ sizes_f
+    own_size = jnp.matmul(own, sizes_f, precision=highest)
     alone = own_size <= one
     a = jnp.sum(to_cluster * own, axis=1) / jnp.where(alone, one, own_size - one)
     other = (own == zero) & (sizes_f[None, :] > zero)
@@ -429,7 +432,10 @@ def _centroids(features: jax.Array, masks: jax.Array, sizes: jax.Array) -> jax.A
     """Each cluster's mean feature vector, zero for an empty cluster, shape ``(k, d)``."""
     zero = features.dtype.type(0.0)
     one = features.dtype.type(1.0)
-    return (masks @ features) / jnp.where(sizes > zero, sizes, one)[:, None]
+    return (
+        jnp.matmul(masks, features, precision=jax.lax.Precision.HIGHEST)
+        / jnp.where(sizes > zero, sizes, one)[:, None]
+    )
 
 
 @jax.jit(inline=True)
@@ -447,7 +453,9 @@ def _calinski_harabasz_from_masks(
     k = jnp.sum(sizes_f > zero).astype(dtype)
     centroids = _centroids(feats, masks_f, sizes_f)
     between = jnp.sum(sizes_f * jnp.sum((centroids - jnp.mean(feats, axis=0)) ** 2, axis=1))
-    within = jnp.sum((feats - masks_f.T @ centroids) ** 2)
+    within = jnp.sum(
+        (feats - jnp.matmul(masks_f.T, centroids, precision=jax.lax.Precision.HIGHEST)) ** 2
+    )
     is_zero = within == zero
     safe_within = jnp.where(is_zero, one, within)
     score = jnp.where(is_zero, one, between * (n - k) / (safe_within * (k - one)))
@@ -510,8 +518,11 @@ def _davies_bouldin_from_masks(
     sizes_f = sizes.astype(dtype)
     present = sizes_f > zero
     centroids = _centroids(feats, masks_f, sizes_f)
-    to_own = safe_norm(feats - masks_f.T @ centroids, axis=1)  # each sample to its centroid
-    spread = (masks_f @ to_own) / jnp.where(present, sizes_f, one)
+    highest = jax.lax.Precision.HIGHEST
+    to_own = safe_norm(
+        feats - jnp.matmul(masks_f.T, centroids, precision=highest), axis=1
+    )  # each sample to its centroid
+    spread = jnp.matmul(masks_f, to_own, precision=highest) / jnp.where(present, sizes_f, one)
     separation = _pairwise_distances(centroids)
 
     # Pairs of distinct non-empty clusters, the diagonal excluded by index: under jit a

@@ -576,7 +576,7 @@ def _pearson_correlation_matrix(matrix: jax.Array) -> tuple[jax.Array, jax.Array
     safe_std = jnp.where(valid, safe_root(sum_sq), jnp.ones_like(sum_sq))
     zero = jnp.zeros((), dtype=matrix.dtype)
     normed = jnp.where(valid[None, :], centered / safe_std[None, :], zero)
-    corr = jnp.clip(normed.T @ normed, -1.0, 1.0)
+    corr = jnp.clip(jnp.matmul(normed.T, normed, precision=jax.lax.Precision.HIGHEST), -1.0, 1.0)
     return corr, valid
 
 
