@@ -596,10 +596,6 @@ def _derived_condition(
     return cond if np.isfinite(cond) and cond >= 1.0 else 1.0
 
 
-def _assert_invariant_value(got: jax.Array, ref: np.ndarray, condition: float, what: str) -> None:
-    assert_forward_error(got, ref, condition=condition, what=what)
-
-
 def _scale_f64_arg(value: object, factor: float) -> object:
     return value * factor if isinstance(value, jax.Array) else value
 
@@ -755,10 +751,14 @@ def test_scale_invariance_holds_in_float32(entry: MetricEntry) -> None:
             _scale_f64_np_to_f32(a, factor) if i in fidxs else a for i, a in enumerate(args64_np)
         )
         got_eager = jnp.asarray(bound(*scaled), jnp.float32)
-        _assert_invariant_value(got_eager, ref, cond, f"{entry.name} eager scale={factor}")
+        assert_forward_error(
+            got_eager, ref, condition=cond, what=f"{entry.name} eager scale={factor}"
+        )
         if jitted is not None:
             got_jit = jnp.asarray(jitted(*scaled), jnp.float32)
-            _assert_invariant_value(got_jit, ref, cond, f"{entry.name} jit scale={factor}")
+            assert_forward_error(
+                got_jit, ref, condition=cond, what=f"{entry.name} jit scale={factor}"
+            )
 
 
 @pytest.mark.parametrize("entry", TRANSLATION_ENTRIES, ids=TRANSLATION_IDS)
@@ -781,7 +781,11 @@ def test_translation_invariance_holds_in_float32(entry: MetricEntry) -> None:
             _shift_f64_np_to_f32(a, offset) if i in fidxs else a for i, a in enumerate(grid64_np)
         )
         got_eager = jnp.asarray(bound(*shifted), jnp.float32)
-        _assert_invariant_value(got_eager, ref, cond, f"{entry.name} eager offset={offset}")
+        assert_forward_error(
+            got_eager, ref, condition=cond, what=f"{entry.name} eager offset={offset}"
+        )
         if jitted is not None:
             got_jit = jnp.asarray(jitted(*shifted), jnp.float32)
-            _assert_invariant_value(got_jit, ref, cond, f"{entry.name} jit offset={offset}")
+            assert_forward_error(
+                got_jit, ref, condition=cond, what=f"{entry.name} jit offset={offset}"
+            )

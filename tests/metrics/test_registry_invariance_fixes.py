@@ -299,6 +299,28 @@ class TestRelativeH1ScalingAndZeroTargets:
                 what="tiny target triangle rule",
             )
 
+    def test_relative_h1_negative_error_sum_returns_nan_with_zero_gradient(self) -> None:
+        """Error only at the negative-weight node gives NaN with zero gradient (eager and jit)."""
+        target = jnp.ones((1, 4), dtype=jnp.float32)
+        pred = jnp.array([[2.0, 1.0, 1.0, 1.0]], dtype=jnp.float32)
+        zgrads = jnp.zeros((1, 4, 2), dtype=jnp.float32)
+        tri_w = jnp.asarray(np.array([-27.0, 25.0, 25.0, 25.0]) / 48.0, dtype=jnp.float32)
+
+        def _per_sample(a: jax.Array) -> jax.Array:
+            return per_sample_relative_h1(a, target, zgrads, zgrads, quadrature_weights=tri_w)
+
+        def _mean_err(a: jax.Array) -> jax.Array:
+            return relative_h1_error(a, target, zgrads, zgrads, quadrature_weights=tri_w)
+
+        for label, ps_fn, grad_fn in (
+            ("eager", _per_sample, jax.grad(_mean_err)),
+            ("jit", jax.jit(_per_sample), jax.jit(jax.grad(_mean_err))),
+        ):
+            val = ps_fn(pred)
+            grad = grad_fn(pred)
+            assert bool(jnp.all(jnp.isnan(val))), f"{label}: expected NaN, got {val!r}"
+            assert bool(jnp.all(grad == 0.0)), f"{label}: expected zero gradient, got {grad!r}"
+
 
 class TestOffsetInvarianceValueGradMaskVmap:
     """Offset-invariance checks (value, grad, masks, weights, vmap) for newly fixed metrics."""
