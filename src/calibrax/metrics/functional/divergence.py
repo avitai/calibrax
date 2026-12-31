@@ -313,8 +313,13 @@ def _mmd_terms(  # noqa: DOC502  # raised by _normalised_weights
     between = _quadratic_form(a_arr, kernel(x_arr, y_arr), b_arr)
     if not unbiased:
         return _quadratic_form(a_arr, kxx, a_arr), _quadratic_form(b_arr, kyy, b_arr), between
-    within_x = _quadratic_form(a_arr, _off_diagonal(kxx), a_arr) / (1.0 - jnp.dot(a_arr, a_arr))
-    within_y = _quadratic_form(b_arr, _off_diagonal(kyy), b_arr) / (1.0 - jnp.dot(b_arr, b_arr))
+    highest = jax.lax.Precision.HIGHEST
+    within_x = _quadratic_form(a_arr, _off_diagonal(kxx), a_arr) / (
+        1.0 - jnp.dot(a_arr, a_arr, precision=highest)
+    )
+    within_y = _quadratic_form(b_arr, _off_diagonal(kyy), b_arr) / (
+        1.0 - jnp.dot(b_arr, b_arr, precision=highest)
+    )
     return within_x, within_y, between
 
 
@@ -921,7 +926,12 @@ def _entropic_ot(
     )
     f, g = jax.lax.stop_gradient(f), jax.lax.stop_gradient(g)
     log_plan = log_mu[:, None] + log_nu[None, :] + (f[:, None] + g[None, :] - cost) / epsilon
-    return jnp.dot(f, mu) + jnp.dot(g, nu) - epsilon * (jnp.sum(jnp.exp(log_plan)) - 1.0)
+    highest = jax.lax.Precision.HIGHEST
+    return (
+        jnp.dot(f, mu, precision=highest)
+        + jnp.dot(g, nu, precision=highest)
+        - epsilon * (jnp.sum(jnp.exp(log_plan)) - 1.0)
+    )
 
 
 def _sinkhorn_schur_solve(
@@ -963,7 +973,12 @@ def _sinkhorn_schur_solve(
     u_round = 0.5 * float(jnp.finfo(dtype).eps)
     cg_tol = u_round
     cg_maxiter = 10 * n_cols
-    schur_diag_act = col_sums - jnp.einsum("ij,i,ij->j", plan, inv_r, plan) + gauge / gauge_norm
+    highest = jax.lax.Precision.HIGHEST
+    schur_diag_act = (
+        col_sums
+        - jnp.einsum("ij,i,ij->j", plan, inv_r, plan, precision=highest)
+        + gauge / gauge_norm
+    )
     safe_diag = jnp.where(
         active_col,
         jnp.maximum(schur_diag_act, jnp.asarray(u_round, dtype=dtype)),
@@ -972,7 +987,9 @@ def _sinkhorn_schur_solve(
 
     def matvec(vec: jax.Array) -> jax.Array:
         v_act = jnp.where(active_col, vec, zero)
-        schur_v = col_sums * v_act - plan.T @ (inv_r * (plan @ v_act))
+        schur_v = col_sums * v_act - jnp.matmul(
+            plan.T, inv_r * jnp.matmul(plan, v_act, precision=highest), precision=highest
+        )
         gauge_v = gauge * (jnp.sum(gauge * v_act) / gauge_norm)
         inactive_v = jnp.where(active_col, zero, vec)
         return jnp.where(active_col, schur_v + gauge_v, zero) + inactive_v
@@ -1167,10 +1184,13 @@ def _sinkhorn_plan_implicit_jvp(
     plan_dc = (safe_plan * d_cost_eff) * inv_eps
     rhs_a = da_eff + jnp.sum(plan_dc, axis=1)
     rhs_b = db_eff + jnp.sum(plan_dc, axis=0)
-    schur_rhs = jnp.where(active_col, rhs_b - safe_plan.T @ (inv_r * rhs_a), zero)
+    highest = jax.lax.Precision.HIGHEST
+    schur_rhs = jnp.where(
+        active_col, rhs_b - jnp.matmul(safe_plan.T, inv_r * rhs_a, precision=highest), zero
+    )
 
     dv = _sinkhorn_schur_solve(safe_plan, active_b, valid, inv_r, schur_rhs)
-    du = jnp.where(active_row, inv_r * (rhs_a - safe_plan @ dv), zero)
+    du = jnp.where(active_row, inv_r * (rhs_a - jnp.matmul(safe_plan, dv, precision=highest)), zero)
     d_plan_valid = jnp.where(
         active_2d, safe_plan * (du[:, None] + dv[None, :] - d_cost_eff * inv_eps), zero
     )
@@ -1746,7 +1766,7 @@ def bregman_divergence(
     grad_y = generator_grad(y_arr)
     diff = x_arr - y_arr
 
-    return psi_x - psi_y - jnp.dot(grad_y, diff)
+    return psi_x - psi_y - jnp.dot(grad_y, diff, precision=jax.lax.Precision.HIGHEST)
 
 
 def kolmogorov_smirnov_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:

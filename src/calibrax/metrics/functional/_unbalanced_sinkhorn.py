@@ -266,25 +266,26 @@ def _uot_schur_solve(
     inv_ab_b = jnp.where(act_b, one / (alpha_b * safe_b), zero)
     inv_aa_a = jnp.where(act_a, one / (alpha_a * safe_a), zero)
 
+    highest = lax.Precision.HIGHEST
     if n_rows <= n_cols:
-        schur = jnp.diag(jnp.where(act_a, alpha_a * a_marg, one)) - (
-            (plan * inv_ab_b[None, :]) @ plan.T
+        schur = jnp.diag(jnp.where(act_a, alpha_a * a_marg, one)) - jnp.matmul(
+            plan * inv_ab_b[None, :], plan.T, precision=highest
         )
         schur = jnp.where(act_a[:, None] & act_a[None, :], schur, jnp.eye(n_rows, dtype=dtype))
-        rhs = jnp.where(act_a, rhs_f - plan @ (inv_ab_b * rhs_g), zero)
+        rhs = jnp.where(act_a, rhs_f - jnp.matmul(plan, inv_ab_b * rhs_g, precision=highest), zero)
         chol = jsp_linalg.cho_factor(schur, lower=True)
         df = jnp.where(act_a, jsp_linalg.cho_solve(chol, rhs), zero)
-        dg = jnp.where(act_b, inv_ab_b * (rhs_g - plan.T @ df), zero)
+        dg = jnp.where(act_b, inv_ab_b * (rhs_g - jnp.matmul(plan.T, df, precision=highest)), zero)
         return df, dg
 
-    schur = jnp.diag(jnp.where(act_b, alpha_b * b_marg, one)) - (
-        (plan.T * inv_aa_a[None, :]) @ plan
+    schur = jnp.diag(jnp.where(act_b, alpha_b * b_marg, one)) - jnp.matmul(
+        plan.T * inv_aa_a[None, :], plan, precision=highest
     )
     schur = jnp.where(act_b[:, None] & act_b[None, :], schur, jnp.eye(n_cols, dtype=dtype))
-    rhs = jnp.where(act_b, rhs_g - plan.T @ (inv_aa_a * rhs_f), zero)
+    rhs = jnp.where(act_b, rhs_g - jnp.matmul(plan.T, inv_aa_a * rhs_f, precision=highest), zero)
     chol = jsp_linalg.cho_factor(schur, lower=True)
     dg = jnp.where(act_b, jsp_linalg.cho_solve(chol, rhs), zero)
-    df = jnp.where(act_a, inv_aa_a * (rhs_f - plan @ dg), zero)
+    df = jnp.where(act_a, inv_aa_a * (rhs_f - jnp.matmul(plan, dg, precision=highest)), zero)
     return df, dg
 
 
@@ -365,15 +366,16 @@ def _uot_plan_implicit(
         # Differentiate log(P 1 / mu) = -f / rho_a and log(P^T 1 / nu) = -g / rho_b:
         # (1 + eps/rho_a) a_i df_i + (P dg)_i = (P dC)_i - eps (P dlog_nu)_i
         #     + (P z)_i deps + (eps a_i f_i / rho_a^2) dra
+        highest = lax.Precision.HIGHEST
         rhs_f = (
             jnp.sum(safe_p * dc, axis=1)
-            - safe_eps * (safe_p @ dlog_nu)
+            - safe_eps * jnp.matmul(safe_p, dlog_nu, precision=highest)
             + jnp.sum(safe_p * safe_z, axis=1) * deps
             + (safe_eps * a_marg * safe_f / (safe_ra * safe_ra)) * dra
         )
         rhs_g = (
             jnp.sum(safe_p * dc, axis=0)
-            - safe_eps * (safe_p.T @ dlog_mu)
+            - safe_eps * jnp.matmul(safe_p.T, dlog_mu, precision=highest)
             + jnp.sum(safe_p * safe_z, axis=0) * deps
             + (safe_eps * b_marg * safe_g / (safe_rb * safe_rb)) * drb
         )

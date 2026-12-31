@@ -76,7 +76,7 @@ class BERTScoreMetric(FrozenBackboneMetric[dict[str, jax.Array]]):
         # Cosine similarity matrix (seq_c, seq_r)
         cand_norm = normalize_l2(cand, axis=-1)
         ref_norm = normalize_l2(ref, axis=-1)
-        sim_matrix = cand_norm @ ref_norm.T
+        sim_matrix = jnp.matmul(cand_norm, ref_norm.T, precision=jax.lax.Precision.HIGHEST)
 
         # Precision: max similarity for each candidate token
         precision = float(jnp.mean(jnp.max(sim_matrix, axis=1)))

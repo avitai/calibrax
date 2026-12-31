@@ -336,6 +336,9 @@ def graph_edit_distance_approx(adj_a: ArrayLike, adj_b: ArrayLike) -> jax.Array:
     eigenvalue_diff = jnp.sum((eig_a - eig_b) ** 2)
 
     # 2-hop structural difference
-    structural_diff = jnp.sum(jnp.square(a @ a - b @ b))
+    highest = jax.lax.Precision.HIGHEST
+    structural_diff = jnp.sum(
+        jnp.square(jnp.matmul(a, a, precision=highest) - jnp.matmul(b, b, precision=highest))
+    )
 
     return safe_root(eigenvalue_diff + structural_diff)

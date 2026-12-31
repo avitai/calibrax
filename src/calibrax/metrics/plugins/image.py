@@ -691,7 +691,7 @@ class LPIPSMetric(LearnedMetric):
             yb = fb_s / (safe_norm(fb_s, axis=-1, keepdims=True) + eps / db)
             diff_sq = jnp.square(ya - yb)
             kernel = param[...].astype(work_dtype)
-            weighted = jnp.matmul(diff_sq, kernel)[..., 0]
+            weighted = jnp.matmul(diff_sq, kernel, precision=jax.lax.Precision.HIGHEST)[..., 0]
             layer_dist = jnp.mean(weighted, axis=(-2, -1))
             total = layer_dist if total is None else total + layer_dist
 

@@ -179,7 +179,7 @@ def _ncc_misfit_trace(target: jax.Array, prediction: jax.Array) -> jax.Array:
     denom = safe_norm(tc) * safe_norm(pc)
     flat = t_const.reshape(()) | p_const.reshape(()) | (denom == zero)
     safe_denom = jnp.where(flat, one, denom)
-    corr = jnp.correlate(tc, pc, mode="full") / safe_denom
+    corr = jnp.correlate(tc, pc, mode="full", precision=lax.Precision.HIGHEST) / safe_denom
     # A normalized cross-correlation lies in [-1, 1]; the clip removes rounding past the bounds.
     misfit = one - jnp.clip(jnp.max(corr), -one, one)
     # Two identical traces correlate exactly 1 at lag 0, the maximum, so the misfit and its

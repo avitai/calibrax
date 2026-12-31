@@ -22,6 +22,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics`: stated `precision=jax.lax.Precision.HIGHEST` on every inexact matrix
+  product, contraction, and convolution across all 23 affected registered metrics, their custom
+  differentiation rules (`divergence.py`, `_unbalanced_sinkhorn.py`), non-default branches
+  (`mahalanobis_distance` with `precision_matrix`, `frechet_distance`, `grassmann_distance`
+  with `rank_deficient="ye_lim"`), and plugin metrics (`LPIPSMetric`, `BERTScoreMetric`), and
+  adopted `substrax.math.qr` in `frechet_feature_distance` and `grassmann_distance` (raising
+  `substrax` to `>=0.1.57,<0.1.58`) so first and higher-order QR derivatives retain full
+  float32 precision on GPU and TPU backends under `grad(jit(f))`, `grad(checkpoint(f))`, and
+  `lax.scan`; updated the `frechet_feature_distance` docstring to note trace-subtraction
+  conditioning when feature sets are close, updated three `TestSinkhornPlan` tests and
+  documented small-regularization `threshold=None` rounding in `sinkhorn_plan`, and added a
+  registry-wide value, `grad(f)`, and `grad(jit(f))` jaxpr product-precision conformance test
+  in `tests/metrics/test_registry_conformance.py` (#169).
 - `calibrax.metrics`: moved the array computation of `r_squared`
   (`coefficient_of_determination`), `pearson_correlation`, `concordance_correlation`,
   `explained_variance`, `skewness`, `autocorrelation`, `correlation_preservation`,

@@ -50,7 +50,11 @@ def _group_rates(
     )
     actual = jnp.asarray(targets, dtype=jnp.float32) > _POSITIVE_THRESHOLD
     among = (actual if positive else ~actual).astype(jnp.float32)
-    return safe_divide(masks @ (predicted * among), masks @ among)
+    highest = jax.lax.Precision.HIGHEST
+    return safe_divide(
+        jnp.matmul(masks, predicted * among, precision=highest),
+        jnp.matmul(masks, among, precision=highest),
+    )
 
 
 def _spread(rates: jax.Array, present: jax.Array) -> jax.Array:
@@ -100,7 +104,9 @@ def demographic_parity_ratio(
     masks, sizes = label_membership(ids, count)
     present = sizes > 0
     selected = (scores > _POSITIVE_THRESHOLD).astype(jnp.float32)
-    rates = masks @ selected / jnp.where(present, sizes, 1.0)
+    rates = jnp.matmul(masks, selected, precision=jax.lax.Precision.HIGHEST) / jnp.where(
+        present, sizes, 1.0
+    )
     highest = jnp.max(jnp.where(present, rates, -jnp.inf))
     lowest = jnp.min(jnp.where(present, rates, jnp.inf))
     return jnp.where(highest > 0, lowest / jnp.where(highest > 0, highest, 1.0), 1.0)
