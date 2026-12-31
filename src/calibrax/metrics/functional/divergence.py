@@ -461,7 +461,11 @@ def _default_sinkhorn_threshold(n_rows: int, n_cols: int, dtype: jnp.dtype) -> f
     budgeted by LAPACK's ``30 * u`` scalar stability factor. Flooring at ``1e-6`` preserves
     standard iterative stopping in ``float64`` (Peyre & Cuturi 2019, Eq. 4.23; Barrett et al.
     1994, Section 4.2) while placing ``float32`` defaults cleanly above the eager/compiled
-    ``float32`` residual rounding floor across problem sizes.
+    ``float32`` residual rounding floor for moderate regularization. At very small
+    regularization, the exponent ``(f + g - cost) / regularization`` incurs rounding error that
+    grows as ``u / regularization``, which this formula does not include; callers in that regime
+    should evaluate in ``float64`` under ``jax.enable_x64(True)`` or pass a wider explicit
+    ``threshold``.
     """
     unit_round = 0.5 * float(jnp.finfo(dtype).eps)
     op_budget = (
@@ -1412,13 +1416,16 @@ def sinkhorn_plan(  # noqa: DOC503  # TypeError raised via _validate_sinkhorn_hy
       working precision ``u = 0.5 * eps(dtype)`` and problem dimensions ``(n, m)`` as
       ``max(1e-6, (2 * (n + m) + 30) * u)`` (Higham 2002, Section 3.1, Eq. 3.4 and
       Section 4.2, Eq. 4.4; Barrett et al. 1994, Section 4.2), evaluating to ``1e-6`` in
-      ``float64`` and sitting above the ``float32`` dual/primal reduction rounding band
-      (e.g. ``4.29e-6`` at ``12 x 9``, ``1.01e-5`` at ``40 x 30``, ``4.79e-4`` at
-      ``2000 x 2000``). If an ill-conditioned ``float32`` problem or a tighter explicit
-      ``threshold`` reaches an exact floating-point fixed point above tolerance, the solve
-      reports ``Status.STALLED`` (``converged = False``) and refuses implicit tangents;
-      callers requiring tighter residuals should evaluate in ``float64`` under
-      ``jax.enable_x64(True)`` or pass a wider explicit ``threshold``.
+      ``float64`` and sitting above the ``float32`` dual/primal reduction rounding band for
+      moderate regularization (e.g. ``4.29e-6`` at ``12 x 9``, ``1.01e-5`` at ``40 x 30``,
+      ``4.79e-4`` at ``2000 x 2000``). At very small regularization, the exponent
+      ``(f + g - cost) / regularization`` incurs rounding error that grows as
+      ``u / regularization``, which the default formula does not include. If an ill-conditioned
+      or weakly regularized ``float32`` problem or a tighter explicit ``threshold`` fails to
+      reach tolerance, the solve reports ``Status.STALLED`` or ``Status.MAX_ITERS``
+      (``converged = False``) and refuses implicit tangents; callers requiring tighter residuals
+      should evaluate in ``float64`` under ``jax.enable_x64(True)`` or pass a wider explicit
+      ``threshold``.
     - Because :func:`substrax.solver.guard_unconverged_tangents` scales tangents by
       ``NaN`` on unsuccessful lanes, masking a batched loss only on the output
       (``jnp.where(res.converged, loss, 0.0)``) still yields ``0.0 * NaN = NaN`` for

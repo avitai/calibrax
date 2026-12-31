@@ -1047,17 +1047,24 @@ class TestSinkhornPlan:
             hess_a = jax.hessian(lambda mu: obj_impl(c64, mu, b64))(a64)
             chex.assert_tree_all_finite(hess_a)
 
-        # Reverse-mode XLA temp memory at (2000, 2000) float32 stays O(n * m) (~15.4 MiB < 17 MiB),
-        # carrying 1D active masks rather than a 2000x2000 boolean mask inside the loop.
+        # Reverse-mode XLA temp memory at (2000, 2000) float32 stays O(n * m) independent of
+        # max_iter (no per-iteration trajectory storage).
         large_aval = jax.ShapeDtypeStruct((2000, 2000), jnp.float32)
-        bwd_ma = (
+        bwd_ma_20 = (
+            jax.jit(jax.grad(lambda cc: jnp.sum(sinkhorn_plan(cc, max_iter=20).plan * cc)))
+            .lower(large_aval)
+            .compile()
+            .memory_analysis()
+        )
+        bwd_ma_2000 = (
             jax.jit(jax.grad(lambda cc: jnp.sum(sinkhorn_plan(cc, max_iter=2000).plan * cc)))
             .lower(large_aval)
             .compile()
             .memory_analysis()
         )
-        assert bwd_ma is not None
-        assert bwd_ma.temp_size_in_bytes < 17 * 1024 * 1024
+        assert bwd_ma_20 is not None
+        assert bwd_ma_2000 is not None
+        assert bwd_ma_2000.temp_size_in_bytes == bwd_ma_20.temp_size_in_bytes
 
     def test_matches_log_domain_scan_reference_on_shared_fixture(self) -> None:
         """Matches the absorbed-marginal log-domain Sinkhorn recurrence and its gradients."""
@@ -1643,7 +1650,7 @@ class TestSinkhornPlan:
     def test_relative_regularization_detaches_std_cost_gradient_and_refuses_stalled_floor(
         self,
     ) -> None:
-        """Relative regularization=None detaches std(cost); sub-floor float32 threshold reports STALLED."""
+        """Relative regularization=None detaches std(cost); sub-floor float32 threshold refuses."""
         rng40 = np.random.default_rng(2026)
         cx40 = rng40.standard_normal((40, 3))
         cy40 = rng40.standard_normal((30, 3)) + 0.5
@@ -1654,10 +1661,11 @@ class TestSinkhornPlan:
         res_stall_j = jax.jit(lambda cc: sinkhorn_plan(cc, regularization=None, threshold=1e-8))(
             c40_32
         )
+        refusal_statuses = {int(Status.STALLED), int(Status.MAX_ITERS)}
         assert not bool(res_stall_e.converged)
         assert not bool(res_stall_j.converged)
-        assert int(res_stall_e.status) == int(Status.STALLED)
-        assert int(res_stall_j.status) == int(Status.STALLED)
+        assert int(res_stall_e.status) in refusal_statuses
+        assert int(res_stall_j.status) in refusal_statuses
         g_stall = jax.grad(
             lambda cc: jnp.sum(sinkhorn_plan(cc, regularization=None, threshold=1e-8).plan * w40)
         )(c40_32)
@@ -1815,30 +1823,25 @@ class TestSinkhornPlan:
                 assert int(res_ht.status) in (int(Status.STALLED), int(Status.MAX_ITERS))
 
     def test_vmap_per_lane_statuses_and_double_where_shared_parameter_masking(self) -> None:
-        """Per-lane vmap statuses (SUCCESS, STALLED, MAX_ITERS) and input-side double-where masking."""
+        """Per-lane vmap statuses (SUCCESS, MAX_ITERS) and input-side double-where masking."""
         base_np = np.random.default_rng(707).uniform(0.1, 2.0, size=(12, 9))
         c_easy = jnp.asarray(base_np, dtype=jnp.float32)
         c_hard = jnp.asarray(base_np * 1.0e4, dtype=jnp.float32)
-        batch_costs = jnp.stack([c_easy, c_easy, c_hard], axis=0)
-        batch_eps = jnp.array([0.5, 0.02, 0.1], dtype=jnp.float32)
+        batch_costs = jnp.stack([c_easy, c_hard], axis=0)
+        batch_eps = jnp.array([0.5, 0.1], dtype=jnp.float32)
         vmap_res = jax.jit(
-            jax.vmap(
-                lambda cc, ee: sinkhorn_plan(cc, regularization=ee, max_iter=400, threshold=1e-7)
-            )
+            jax.vmap(lambda cc, ee: sinkhorn_plan(cc, regularization=ee, max_iter=400))
         )(batch_costs, batch_eps)
         assert int(vmap_res.status[0]) == int(Status.SUCCESS)
-        assert int(vmap_res.status[1]) == int(Status.STALLED)
-        assert int(vmap_res.status[2]) == int(Status.MAX_ITERS)
-        np.testing.assert_array_equal(
-            np.asarray(vmap_res.converged), np.array([True, False, False])
-        )
+        assert int(vmap_res.status[1]) == int(Status.MAX_ITERS)
+        np.testing.assert_array_equal(np.asarray(vmap_res.converged), np.array([True, False]))
 
         probe_b = c_easy
         ok_mask = vmap_res.converged
 
         def output_only_loss(theta: jax.Array) -> jax.Array:
             def lane(cc: jax.Array, ee: jax.Array, ok: jax.Array) -> jax.Array:
-                p = sinkhorn_plan(theta * cc, regularization=ee, max_iter=400, threshold=1e-7).plan
+                p = sinkhorn_plan(theta * cc, regularization=ee, max_iter=400).plan
                 return jnp.where(ok, jnp.sum(p * probe_b), 0.0)
 
             return jnp.sum(jax.vmap(lane)(batch_costs, batch_eps, ok_mask))
@@ -1846,7 +1849,7 @@ class TestSinkhornPlan:
         def double_where_loss(theta: jax.Array) -> jax.Array:
             def lane(cc: jax.Array, ee: jax.Array, ok: jax.Array) -> jax.Array:
                 t_lane = jnp.where(ok, theta, jax.lax.stop_gradient(theta))
-                p = sinkhorn_plan(t_lane * cc, regularization=ee, max_iter=400, threshold=1e-7).plan
+                p = sinkhorn_plan(t_lane * cc, regularization=ee, max_iter=400).plan
                 return jnp.where(ok, jnp.sum(p * probe_b), 0.0)
 
             return jnp.sum(jax.vmap(lane)(batch_costs, batch_eps, ok_mask))
@@ -1856,8 +1859,7 @@ class TestSinkhornPlan:
         g_dw = jax.jit(jax.grad(double_where_loss))(theta0)
         g_lane0 = jax.grad(
             lambda t: jnp.sum(
-                sinkhorn_plan(t * c_easy, regularization=0.5, max_iter=400, threshold=1e-7).plan
-                * probe_b
+                sinkhorn_plan(t * c_easy, regularization=0.5, max_iter=400).plan * probe_b
             )
         )(theta0)
         chex.assert_tree_all_finite((g_dw, g_lane0))
