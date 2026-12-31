@@ -1011,8 +1011,8 @@ def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
     as any constant rescaling of them. Uniform weights delegate to
     :func:`~calibrax.metrics._utils.relative_l2_norm_ratio`; explicit quadrature weights
     (including signed rules with negative weights) stay inside the power-of-two-rescaled
-    quadratic sums. Returns ``NaN`` with finite zero gradient whenever the target H1 integral
-    is non-positive.
+    quadratic sums. Returns ``NaN`` with finite zero gradient whenever the target's weighted H1
+    sum is not positive or the error's weighted H1 sum is negative.
 
     Note:
         Direction: LOWER (0.0 = perfect).
