@@ -29,6 +29,7 @@ from substrax.solver import nan_when_false
 from calibrax.metrics._utils import (
     _EPSILON,
     _promote_working_float,
+    _scaled_centered,
     _shape_mismatch_message,
     dense_labels,
     label_masks,
@@ -349,11 +350,12 @@ def v_measure(  # noqa: DOC502  # raised by _contingency
 
 
 def _scale_features(features: ArrayLike) -> tuple[jax.Array, jax.Array]:
-    """Promote features to working float, divide by a power of two, and flag finiteness."""
+    """Promote features, scale by a shared power of two, two-pass centre per column, and flag finiteness."""
     (feats,) = _promote_working_float(jnp.asarray(features))
     all_finite = jnp.all(jnp.isfinite(feats))
     scale = pow2_divisor(jnp.max(jnp.abs(feats)))
-    return feats / scale, all_finite
+    centered, _, _, _ = _scaled_centered(feats, axis=0, divisor=scale, zero_constant=True)
+    return centered, all_finite
 
 
 def silhouette_score(

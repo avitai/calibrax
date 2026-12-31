@@ -26,7 +26,12 @@ from substrax.control_flow import check_batch_size
 from substrax.math import as_bool_mask, matrix_sqrtm, pow2_divisor
 from substrax.validation import validate_positive_int
 
-from calibrax.metrics._utils import _EPSILON, _FEATURE_MATRIX_NDIM, _promote_working_float
+from calibrax.metrics._utils import (
+    _EPSILON,
+    _FEATURE_MATRIX_NDIM,
+    _promote_working_float,
+    safe_root,
+)
 
 
 # A sample covariance needs at least two samples; with one, the estimate divides by zero.
@@ -103,7 +108,7 @@ def _nearest_neighbors(query: jax.Array, data: jax.Array, k: int) -> tuple[jax.A
     """
     squared = _pairwise_squared_distances(query, data)
     indices = jnp.argsort(squared, axis=1)[:, : min(k, data.shape[0])]
-    return jnp.sqrt(jnp.take_along_axis(squared, indices, axis=1)), indices
+    return safe_root(jnp.take_along_axis(squared, indices, axis=1)), indices
 
 
 def _scale_feature_pair(
@@ -115,11 +120,19 @@ def _scale_feature_pair(
     return queries / coord_scale, manifold / coord_scale, all_finite
 
 
+def _manifold_radii_unit(points: jax.Array, *, k: int) -> jax.Array:
+    """``k``-th nearest other-point distance on an already-scaled feature matrix."""
+    distances, _ = _nearest_neighbors(points, points, k + 1)
+    return distances[:, k]
+
+
 def manifold_radii(features: ArrayLike, *, k: int) -> jax.Array:
     """Distance from each point to its ``k``-th nearest other point.
 
     The radius of the ball that approximates the data manifold around each point in
-    Kynkaanniemi et al. 2019; the point itself (distance zero) is excluded.
+    Kynkaanniemi et al. 2019; the point itself (distance zero) is excluded. Points are
+    divided by a power of two before distance computation and the radii are scaled back,
+    so extreme input scales do not underflow or overflow.
 
     Args:
         features: Points with shape ``(n_samples, n_features)``.
@@ -129,8 +142,8 @@ def manifold_radii(features: ArrayLike, *, k: int) -> jax.Array:
         Radii with shape ``(n_samples,)``.
     """
     (points,) = _promote_working_float(jnp.asarray(features))
-    distances, _ = _nearest_neighbors(points, points, k + 1)
-    return distances[:, k]
+    scale = pow2_divisor(jnp.max(jnp.abs(points)))
+    return _manifold_radii_unit(points / scale, k=k) * scale
 
 
 def _covered_fraction(queries: jax.Array, manifold: jax.Array, *, k: int) -> jax.Array:
@@ -142,7 +155,7 @@ def _covered_fraction(queries: jax.Array, manifold: jax.Array, *, k: int) -> jax
     """
     dtype = manifold.dtype
     q_s, m_s, all_finite = _scale_feature_pair(queries, manifold)
-    radii = manifold_radii(m_s, k=k)
+    radii = _manifold_radii_unit(m_s, k=k)
     distances, indices = _nearest_neighbors(q_s, m_s, 1)
     covered = jnp.mean((distances[:, 0] <= radii[indices[:, 0]]).astype(dtype))
     return jnp.where(all_finite, covered, jnp.asarray(jnp.nan, dtype=dtype))
@@ -206,7 +219,7 @@ def _density_weighted_coverage(queries: jax.Array, manifold: jax.Array, *, k: in
     zero = dtype.type(0.0)
     one = dtype.type(1.0)
     q_s, m_s, all_finite = _scale_feature_pair(queries, manifold)
-    radii = manifold_radii(m_s, k=k)
+    radii = _manifold_radii_unit(m_s, k=k)
     distances, indices = _nearest_neighbors(q_s, m_s, 1)
     nearest = indices[:, 0]
     nearest_radii = radii[nearest]

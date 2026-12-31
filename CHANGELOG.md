@@ -23,14 +23,23 @@ and uses semantic versioning while the public API stabilizes.
 ### Breaking
 
 - `calibrax.metrics`: made the remaining eight ratio metrics scale-invariant across
-  `1e-30..1e30`, fixed offset cancellation and constant detection in `skewness`, and
-  propagated non-finite inputs and zero targets cleanly (#164):
-  - `silhouette_score`, `calinski_harabasz_score`, `davies_bouldin_score`,
-    `manifold_precision`, and `manifold_recall`: divide features by a shared
-    `substrax.math.pow2_divisor` before distance and dispersion computations, preserve
-    working float precision (`float64` under `jax.enable_x64(True)`), test exact zero
-    with `== 0`, and return `NaN` if any input feature is non-finite (also applied to
-    `density_weighted_precision` and `density_weighted_recall`).
+  `1e-30..1e30`, fixed offset cancellation and constant detection in clustering metrics
+  and `skewness`, fixed `manifold_radii` scaling and density-weighted coverage gradients,
+  and propagated non-finite inputs and zero targets cleanly (#164):
+  - `silhouette_score`, `calinski_harabasz_score`, and `davies_bouldin_score`: scale
+    features by a shared `substrax.math.pow2_divisor` and two-pass centre per column via
+    `_scaled_centered(..., zero_constant=True)` so scores and gradients stay accurate
+    across `1e-30..1e30` and offsets `1e2..1e6` and constant features (`0.1`, `0.9`)
+    return their documented degenerate values, preserve `float64` under
+    `jax.enable_x64(True)`, test exact zero with `== 0`, and return `NaN` if any feature
+    is non-finite.
+  - `manifold_radii`, `manifold_precision`, `manifold_recall`,
+    `density_weighted_precision`, and `density_weighted_recall`: scale point clouds by a
+    shared `substrax.math.pow2_divisor` (scaling `manifold_radii` back by the divisor),
+    replace `jnp.sqrt` with `substrax.math.safe_root` in `_nearest_neighbors` so
+    `jax.grad` of density-weighted precision and recall is finite and matches float64
+    central differences instead of `NaN`, preserve `float64` under
+    `jax.enable_x64(True)`, and return `NaN` if any input feature is non-finite.
   - `skewness`: uses `_scaled_centered` two-pass centring followed by power-of-two
     residual rescaling so large offsets (`1e2..1e6`) stay accurate and constant samples
     (including values whose float32 mean rounds, such as `0.1` and `0.9`) return `NaN`
