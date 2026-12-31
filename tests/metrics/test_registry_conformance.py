@@ -109,6 +109,21 @@ def _h1_fields() -> tuple[jax.Array, ...]:
     return (fields[0], fields[1], grads[0], grads[1])
 
 
+def _probability_pair(size: int = 8) -> tuple[jax.Array, jax.Array]:
+    """Two strictly positive discrete probability distributions on the simplex."""
+    return (
+        jax.nn.softmax(_f32(_Stream.rng.normal(size=size))),
+        jax.nn.softmax(_f32(_Stream.rng.normal(size=size))),
+    )
+
+
+def _memorization_pair() -> tuple[jax.Array, jax.Array]:
+    """Real and generated tables where 12 of 32 generated rows copy real rows (rate 0.375)."""
+    real = _f32(_Stream.rng.normal(size=(_N, 3)))
+    fresh = _f32(_Stream.rng.normal(size=(_N - 12, 3)) + 0.5)
+    return real, jnp.concatenate([real[:12], fresh], axis=0)
+
+
 # Inputs a signature cannot describe: arrays of a particular structure, or keyword arguments.
 # The clustering agreements are called as the registry calls them: predicted labels first.
 FIXTURES: dict[str, Callable[[], Call]] = {
@@ -242,12 +257,13 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         {"generator": lambda u: jnp.sum(u * jnp.log(u))},
     ),
     "f_divergence": lambda: (
-        (
-            jax.nn.softmax(_f32(_Stream.rng.normal(size=8))),
-            jax.nn.softmax(_f32(_Stream.rng.normal(size=8))),
-        ),
+        _probability_pair(),
         {"generator": lambda u: u * jnp.log(u)},
     ),
+    "kl_divergence": lambda: (_probability_pair(), {}),
+    "reverse_kl_divergence": lambda: (_probability_pair(), {}),
+    "js_divergence": lambda: (_probability_pair(), {}),
+    "memorization_rate": lambda: (_memorization_pair(), {}),
     "gaussian_nll": lambda: (
         (
             _f32(_Stream.rng.normal(size=_N)),
@@ -581,10 +597,7 @@ def _derived_condition(
 
 
 def _assert_invariant_value(got: jax.Array, ref: np.ndarray, condition: float, what: str) -> None:
-    if bool(np.all(ref == 0)):
-        assert bool(jnp.all(got == 0)), f"{what}: expected 0, got {got}"
-    else:
-        assert_forward_error(got, ref, condition=condition, what=what)
+    assert_forward_error(got, ref, condition=condition, what=what)
 
 
 def _scale_f64_arg(value: object, factor: float) -> object:
@@ -607,6 +620,16 @@ def _shift_f64_np_to_f32(value: object, offset: float) -> object:
     return value
 
 
+# Metrics whose 1/16-grid translation reference is non-finite (listed explicitly rather than
+# silently skipped; none is translation-invariant).
+_TRANSLATION_SKIPPED: dict[str, str] = {
+    "f_divergence": "1/16 grid breaks probability simplex (small entries round to zero)",
+    "kl_divergence": "1/16 grid breaks probability simplex (small entries round to zero)",
+    "relative_l2_error": "1/16 grid rounds a near-zero scalar sample target to zero",
+    "reverse_kl_divergence": "1/16 grid breaks probability simplex (small entries round to zero)",
+}
+
+
 def _float64_is_scale_invariant(entry: MetricEntry) -> bool:
     args, kwargs = _call(entry)
     fidxs = _float_arg_indices(args)
@@ -614,10 +637,11 @@ def _float64_is_scale_invariant(entry: MetricEntry) -> bool:
         return False
     a64 = tuple(_to_f64(a) for a in args)
     kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
+    base = jnp.asarray(_fn(entry)(*a64, **kw64), jnp.float64)
+    assert bool(jnp.all(jnp.isfinite(base))), (
+        f"{entry.name}: non-finite float64 scale reference {base!r}; fix its conformance fixture"
+    )
     try:
-        base = jnp.asarray(_fn(entry)(*a64, **kw64), jnp.float64)
-        if not bool(jnp.all(jnp.isfinite(base))):
-            return False
         for factor in (0.5, 4.0):
             scaled = tuple(
                 _scale_f64_arg(a, factor) if i in fidxs else a for i, a in enumerate(a64)
@@ -633,7 +657,8 @@ def _float64_is_scale_invariant(entry: MetricEntry) -> bool:
     return True
 
 
-def _float64_is_translation_invariant(entry: MetricEntry) -> bool:
+def _float64_is_translation_invariant(entry: MetricEntry) -> bool | None:
+    """Return True/False for translation invariance, or None when the grid reference is non-finite."""
     args, kwargs = _call(entry)
     fidxs = _float_arg_indices(args)
     if not fidxs:
@@ -642,8 +667,11 @@ def _float64_is_translation_invariant(entry: MetricEntry) -> bool:
     kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
     try:
         base = jnp.asarray(_fn(entry)(*g64, **kw64), jnp.float64)
-        if not bool(jnp.all(jnp.isfinite(base))):
-            return False
+    except (TypeError, ValueError):
+        return None
+    if not bool(jnp.all(jnp.isfinite(base))):
+        return None
+    try:
         for shift in (2.0, 8.0):
             shifted = tuple(
                 _shift_f64_arg(a, shift) if i in fidxs else a for i, a in enumerate(g64)
@@ -663,7 +691,15 @@ def test_invariance_declarations_are_complete() -> None:
     """Every float64 scale/translation-invariant metric is declared or explicitly excluded."""
     with jax.enable_x64(True):
         f64_scale = {e.name for e in ENTRIES if _float64_is_scale_invariant(e)}
-        f64_trans = {e.name for e in ENTRIES if _float64_is_translation_invariant(e)}
+        trans_results = {e.name: _float64_is_translation_invariant(e) for e in ENTRIES}
+
+    f64_trans = {name for name, res in trans_results.items() if res is True}
+    skipped_trans = {name for name, res in trans_results.items() if res is None}
+    assert skipped_trans == set(_TRANSLATION_SKIPPED), (
+        "translation non-finite references do not match _TRANSLATION_SKIPPED: "
+        f"unlisted={sorted(skipped_trans - set(_TRANSLATION_SKIPPED))}, "
+        f"stale={sorted(set(_TRANSLATION_SKIPPED) - skipped_trans)}"
+    )
 
     declared_scale = set(SCALE_IDS)
     declared_trans = set(TRANSLATION_IDS)

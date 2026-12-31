@@ -200,6 +200,105 @@ class TestRelativeH1ScalingAndZeroTargets:
             what="vmap(relative_h1_error)",
         )
 
+    @pytest.mark.parametrize("scale", [1e-30, 1e-20, 1.0, 1e20, 1e30])
+    def test_relative_h1_negative_quadrature_weights_triangle_rule(self, scale: float) -> None:
+        """Degree-3 4-point triangle rule with negative weight (-27, 25, 25, 25)/48 stays accurate."""
+        # Reference triangle vertices (0, 0), (1, 0), (0, 1); degree-3 nodes:
+        # centroid (1/3, 1/3) with weight -27/48, and (0.6, 0.2), (0.2, 0.6), (0.2, 0.2) with 25/48.
+        pts = np.array([[1.0 / 3.0, 1.0 / 3.0], [0.6, 0.2], [0.2, 0.6], [0.2, 0.2]])
+        x, y = pts[:, 0], pts[:, 1]
+        # Smooth linear/quadratic fields so both weighted H1 integrals are strictly positive.
+        t_val = np.stack([1.0 + 0.5 * x + 0.75 * y, 0.5 + x**2 + 0.5 * y**2]).astype(np.float32)
+        p_val = np.stack([1.25 + 0.8 * x + 0.4 * y, 0.75 + 1.2 * x**2 + 0.3 * y**2]).astype(
+            np.float32
+        )
+        gt_val = np.stack(
+            [
+                np.column_stack([np.full(4, 0.5), np.full(4, 0.75)]),
+                np.column_stack([2.0 * x, y]),
+            ]
+        ).astype(np.float32)
+        gp_val = np.stack(
+            [
+                np.column_stack([np.full(4, 0.8), np.full(4, 0.4)]),
+                np.column_stack([2.4 * x, 0.6 * y]),
+            ]
+        ).astype(np.float32)
+        tri_w = (np.array([-27.0, 25.0, 25.0, 25.0]) / 48.0).astype(np.float32)
+
+        with jax.enable_x64(True):
+            p64, t64 = jnp.asarray(p_val, jnp.float64), jnp.asarray(t_val, jnp.float64)
+            gp64, gt64 = jnp.asarray(gp_val, jnp.float64), jnp.asarray(gt_val, jnp.float64)
+            w64 = jnp.asarray(np.array([-27.0, 25.0, 25.0, 25.0]) / 48.0, jnp.float64)
+
+            def _exact_signed_rel_h1(
+                a: jax.Array, b: jax.Array, ga: jax.Array, gb: jax.Array
+            ) -> jax.Array:
+                se = jnp.sum(w64 * (jnp.square(a - b) + jnp.sum(jnp.square(ga - gb), axis=-1)), 1)
+                st = jnp.sum(w64 * (jnp.square(b) + jnp.sum(jnp.square(gb), axis=-1)), 1)
+                return jnp.sqrt(se / st)
+
+            ref_ps = np.asarray(_exact_signed_rel_h1(p64, t64, gp64, gt64), dtype=np.float64)
+            cond_ps = float(mixed_condition_number(_exact_signed_rel_h1, p64, t64, gp64, gt64))
+            ref_g = np.asarray(
+                jax.grad(lambda a: jnp.mean(_exact_signed_rel_h1(a, t64, gp64, gt64)))(p64),
+                dtype=np.float64,
+            )
+            cond_g = float(
+                mixed_condition_number(
+                    jax.grad(lambda a: jnp.mean(_exact_signed_rel_h1(a, t64, gp64, gt64))), p64
+                )
+            )
+
+        s = np.float32(scale)
+        ps = jnp.asarray(p_val * s)
+        ts = jnp.asarray(t_val * s)
+        gps = jnp.asarray(gp_val * s)
+        gts = jnp.asarray(gt_val * s)
+        ws = jnp.asarray(tri_w)
+        got_ps = jax.jit(
+            lambda a, b, ga, gb, q: per_sample_relative_h1(a, b, ga, gb, quadrature_weights=q)
+        )(ps, ts, gps, gts, ws)
+        assert_forward_error(
+            got_ps,
+            ref_ps,
+            condition=max(cond_ps, 1.0),
+            what=f"per_sample_relative_h1 triangle rule@{scale}",
+        )
+        got_g = jax.jit(
+            jax.grad(lambda a: relative_h1_error(a, ts, gps, gts, quadrature_weights=ws))
+        )(ps)
+        assert_forward_error(
+            got_g * s,
+            ref_g,
+            condition=max(cond_g, 1.0),
+            what=f"grad(relative_h1_error) triangle rule@{scale}",
+        )
+
+        if scale == 1.0:
+            zeros = jnp.zeros_like(ts)
+            zgrads = jnp.zeros_like(gts)
+            assert bool(
+                jnp.all(
+                    jnp.isnan(per_sample_relative_h1(ps, zeros, gps, zgrads, quadrature_weights=ws))
+                )
+            )
+            g_zero = jax.grad(
+                lambda a: relative_h1_error(a, zeros, gps, zgrads, quadrature_weights=ws)
+            )(ps)
+            assert bool(jnp.all(g_zero == 0.0))
+
+            ones = jnp.ones((1, 4), dtype=jnp.float32)
+            tiny = jnp.full((1, 4), 1e-25, dtype=jnp.float32)
+            zg = jnp.zeros((1, 4, 2), dtype=jnp.float32)
+            got_tiny = per_sample_relative_h1(ones, tiny, zg, zg, quadrature_weights=ws)
+            assert_forward_error(
+                got_tiny,
+                np.array([1e25], dtype=np.float64),
+                condition=2.0,
+                what="tiny target triangle rule",
+            )
+
 
 class TestOffsetInvarianceValueGradMaskVmap:
     """Offset-invariance checks (value, grad, masks, weights, vmap) for newly fixed metrics."""
