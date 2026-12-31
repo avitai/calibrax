@@ -1,6 +1,6 @@
 # Manifold and Graph Metrics
 
-> Ran in 3.7 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.27, calibrax 0.1.17), from [`examples/metrics/manifold_graph.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/manifold_graph.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/manifold_graph.ipynb)). Run it from the repository root:
+> Ran in 4.0 s on 1 cpu (python 3.12.14, jax 0.12.1, substrax 0.1.56, calibrax 0.1.42), from [`examples/metrics/manifold_graph.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/manifold_graph.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/manifold_graph.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -55,8 +55,9 @@ from calibrax.metrics.functional.manifold import (
 ## Core Concepts
 
 - A graph's Laplacian spectrum summarises its topology, so two graphs with different spectra are
-  structurally different. Resistance distance treats each edge as a unit resistor: two nodes
-  joined by several paths are closer than the hop count says.
+  structurally different. Resistance distance treats edge weights as conductances (unit resistors
+  when weights are 1) and returns ``inf`` across disconnected components: two nodes joined by
+  several paths are closer than the hop count says.
 - The affine-invariant distance between SPD matrices is the geodesic distance of their manifold
   and is unchanged by any congruence, `d(A, B) = d(M A M^T, M B M^T)`; the log-Euclidean distance
   is cheaper and unchanged only by orthogonal ones.
@@ -94,6 +95,9 @@ def spectral_distances() -> dict[str, float]:
         "path vs cycle": float(spectral_distance(PATH, CYCLE)),
     }
 ```
+
+    An NVIDIA GPU may be present on this machine, but a CUDA-enabled jaxlib is not installed. Falling back to cpu.
+
 
 ### Step 2: Compute shortest-path and resistance distances
 
@@ -362,7 +366,7 @@ if __name__ == "__main__":
       d(I, I)                        0.000000  0.000000
       d(I, 4*I)                      2.401132  2.401132
       d(I, aniso)                    1.373887  1.373887
-      d(aniso, other)                1.997191  1.988113
+      d(aniso, other)                1.997190  1.988113
       d(M aniso M', M other M')      1.997191  1.534569
     === Grassmann Subspace Distances ===
       d(U1, U1)                      0.000000
@@ -372,10 +376,10 @@ if __name__ == "__main__":
     === Ultrahyperbolic Distances ===
       (1, 2) d(origin, origin)       0.000000
       (1, 2) d(origin, p1)           0.554275
-      (1, 2) d(origin, p2)           0.881373
+      (1, 2) d(origin, p2)           0.881374
       (2, 2) d(origin, origin)       0.000000
       (2, 2) d(origin, q1)           0.481212
-      (2, 2) d(origin, q2)           0.881373
+      (2, 2) d(origin, q2)           0.881374
       (2, 2) d(origin, -q2), broken  4.022966
       (2, 2) d(origin, -q2), nan     nan
 
@@ -389,4 +393,4 @@ if __name__ == "__main__":
 - [Manifold API reference](../../api-reference/metrics/manifold.md): every manifold metric's
   signature
 
-<!-- substrax-notebooks: {"page": {"body": "bb73dce7cdb3065bc8df06a6c910e2e7cf66041da9bc89998912fa282c0e35a1", "figures": {}, "record": "d05c907c89a6e37071eb1be867657b54737d89ba6a05d9fdf86e908aff7b1a8f"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], ["text"]], "seconds": 3.7, "sha256": "5467afcb349149c71d1ade9724e3e4e92bef3e4d27d06bc713f270b29210ec2f", "source": "examples/metrics/manifold_graph.py", "versions": {"calibrax": "0.1.17", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.27"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "57b8d782d2ffb8fd48f8a574d7ba23a3ec86b27d2cd2df93ed190d1f3d538577", "figures": {}, "record": "af0904c2dba8cd35ba8d34331efaeb56f6376a5265a3ba5375d1575450ec924b"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], ["text"]], "seconds": 4.0, "sha256": "d4f1d67210f69be68a705028fb38b4c27681c518fcdf0882597322a8112f8fb4", "source": "examples/metrics/manifold_graph.py", "versions": {"calibrax": "0.1.42", "jax": "0.12.1", "python": "3.12.14", "substrax": "0.1.56"}}} -->

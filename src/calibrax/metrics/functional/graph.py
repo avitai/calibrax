@@ -18,11 +18,18 @@ Registered with ``domain="graph"``.
 
 from __future__ import annotations
 
+from typing import Final
+
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.math import pow2_divisor, working_float_dtype
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import safe_norm, safe_root
+
+
+_ADJACENCY_NDIM: Final = 2
 
 
 def spectral_distance(
@@ -79,25 +86,116 @@ def spectral_distance(
     return safe_norm(eig_a - eig_b)
 
 
-def resistance_distance(adjacency_matrix: ArrayLike) -> jnp.ndarray:
-    """Resistance distance matrix for a graph.
+def _star_mesh_eliminate(
+    w_scaled: jax.Array, idx: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Run forward star-mesh elimination on scaled non-negative edge conductances."""
+    dtype = w_scaled.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
 
-    The resistance distance between nodes i and j is the effective resistance
-    in the electrical network where each edge is a unit resistor:
-    ``Omega_{ij} = L^+_{ii} + L^+_{jj} - 2*L^+_{ij}`` where ``L^+`` is
-    the Moore-Penrose pseudoinverse of the graph Laplacian.
+    def _forward_step(
+        w: jax.Array, k: jax.Array
+    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+        row = jnp.where(idx > k, w[k], zero)
+        dk = jnp.sum(row)
+        has_edge = dk > zero
+        safe_dk = jnp.where(has_edge, dk, one)
+        p = jnp.where(has_edge, row / safe_dk, zero)
+        upd = jnp.outer(p, row).at[idx, idx].set(zero)
+        return w + upd, (p, dk, has_edge)
 
-    A true metric on graph vertices satisfying all metric space axioms.
-    Captures more topological information than shortest path -- nodes
-    connected by many paths have lower resistance distance.
+    _, (ps, dks, has_edges) = jax.lax.scan(_forward_step, w_scaled, idx)
+    return ps, dks, has_edges
 
-    Complexity: O(n^3) for pseudoinverse computation.
+
+def _back_substitute_resistances(
+    ps: jax.Array, dks: jax.Array, has_edges: jax.Array, idx: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Recover all-pairs resistances and connectivity via anchored back-substitution."""
+    n = ps.shape[0]
+    dtype = ps.dtype
+    half = dtype.type(0.5)
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+
+    def _backward_step(
+        carry: tuple[jax.Array, jax.Array], k: jax.Array
+    ) -> tuple[tuple[jax.Array, jax.Array], None]:
+        r_fin, conn = carry
+        p = ps[k]
+        dk = dks[k]
+        has_edge = has_edges[k]
+        safe_dk = jnp.where(has_edge, dk, one)
+        conn_row = jnp.any((p > zero)[:, None] & conn, axis=0)
+
+        anchor = jnp.argmax(p)
+        p_a = p[anchor]
+        p_rest = p.at[anchor].set(zero)
+        s_rest = jnp.sum(p_rest)
+        u = jnp.matmul(p_rest, r_fin, precision=jax.lax.Precision.HIGHEST)
+        u_a = u[anchor]
+        q_rest = half * jnp.dot(p_rest, u, precision=jax.lax.Precision.HIGHEST)
+
+        inv_dk = jnp.where(has_edge, one / safe_dk, zero)
+        raw = inv_dk + p_a * r_fin[anchor] + (u - u_a) + s_rest * u_a - q_rest
+        r_row = jnp.where(conn_row, jnp.maximum(raw, zero), zero).at[k].set(zero)
+        conn_row = conn_row.at[k].set(True)
+
+        r_fin = r_fin.at[k, :].set(r_row).at[:, k].set(r_row)
+        conn = conn.at[k, :].set(conn_row).at[:, k].set(conn_row)
+        return (r_fin, conn), None
+
+    r_init = jnp.zeros((n, n), dtype=dtype)
+    conn_init = jnp.eye(n, dtype=jnp.bool_)
+    (r_fin, conn), _ = jax.lax.scan(_backward_step, (r_init, conn_init), idx[::-1])
+    return r_fin, conn
+
+
+def resistance_distance(adjacency_matrix: ArrayLike) -> jax.Array:
+    """Effective electrical resistance distance matrix for a weighted undirected graph.
+
+    Treats the symmetrized off-diagonal entries of ``adjacency_matrix`` as non-negative
+    edge conductances (unit resistors for an unweighted 0/1 adjacency matrix) and computes
+    all-pairs effective resistance via star-mesh (Schur complement) elimination on the edge
+    weights (Alfa, Xue & Ye 2002) followed by anchored resistance back-substitution:
+
+    1. **Forward star-mesh elimination**: eliminating node ``k`` adds
+       ``(w_{ki} / d_k) * w_{kj}`` to edge ``(i, j)`` for ``i, j > k`` where
+       ``d_k = sum_{i > k} w_{ki}``. All updates are non-negative, so no cancellation
+       occurs during elimination regardless of the Laplacian's conditioning.
+    2. **Anchored resistance back-substitution**: restoring node ``k`` recovers
+       ``R_{k, j} = 1 / d_k + p_a R'_{a, j} + (u_j - u_a) + s_rest u_a - (1/2) p_rest^T u``
+       anchored at ``k``'s heaviest active neighbor ``a = argmax_i p_i``, where
+       ``p_i = w_{ki} / d_k``, ``p_rest = p`` with ``p_a`` zeroed, ``s_rest = sum(p_rest)``,
+       and ``u = p_rest^T R'``. By Rayleigh monotonicity, ``R_{k, j} >= 1 / d_k`` and
+       ``(1/2) p^T R' p <= (deg(k) - 1) / d_k``, so every entry stays accurate relative to
+       its own magnitude without grounded-potential subtraction across weak cuts.
+
+    Disconnected node pairs have effective resistance ``jnp.inf`` while within-component
+    pairs keep finite values and exact finite gradients both eagerly and under ``jax.jit``.
+    Preserves the input's working floating-point dtype (``float32`` or ``float64`` under
+    ``jax.enable_x64(True)``) via :func:`substrax.math.working_float_dtype`. Returns
+    ``NaN`` with zero gradient if any entry is non-finite or any symmetrized off-diagonal
+    weight is negative.
+
+    Note:
+        Direction: LOWER (0.0 = identical node).
+        Range: ``[0, inf]`` (``inf`` between disconnected components).
+        True metric on graph vertices (extended metric with ``inf`` across components).
+        Complexity: O(n^3) via two ``jax.lax.scan`` passes, using ``Precision.HIGHEST``
+        on back-substitution products and avoiding ``jnp.linalg.pinv`` / ``gesvdj``.
 
     Args:
-        adjacency_matrix: Square adjacency matrix, shape (n, n).
+        adjacency_matrix: Square adjacency / conductance matrix, shape ``(n, n)``, with
+            non-negative off-diagonal edge weights.
 
     Returns:
-        Resistance distance matrix, shape (n, n). Symmetric with zero diagonal.
+        Symmetric resistance distance matrix, shape ``(n, n)``, with zero diagonal and
+        ``jnp.inf`` for pairs in different connected components.
+
+    Raises:
+        ValueError: If ``adjacency_matrix`` is not a 2D square matrix.
 
     Examples:
         >>> import jax.numpy as jnp
@@ -106,20 +204,33 @@ def resistance_distance(adjacency_matrix: ArrayLike) -> jnp.ndarray:
         >>> float(omega[0, 2])  # Path graph: endpoints are 2 apart
         2.0
     """
-    adj = jnp.asarray(adjacency_matrix, dtype=jnp.float32)
+    adj_arr = jnp.asarray(adjacency_matrix)
+    if adj_arr.ndim != _ADJACENCY_NDIM or adj_arr.shape[0] != adj_arr.shape[1]:
+        msg = f"adjacency_matrix must be a 2D square matrix, got shape {adj_arr.shape}"
+        raise ValueError(msg)
 
-    # Graph Laplacian: L = D - A
-    laplacian = jnp.diag(jnp.sum(adj, axis=1)) - adj
+    dtype = working_float_dtype(adj_arr.dtype)
+    adj_f = adj_arr.astype(dtype)
+    n = adj_f.shape[0]
+    if n <= 1:
+        zero_out = jnp.zeros((n, n), dtype=dtype)
+        return nan_when_false(jnp.all(jnp.isfinite(adj_f)), zero_out)
 
-    # Moore-Penrose pseudoinverse
-    l_pinv = jnp.linalg.pinv(laplacian)
+    half = dtype.type(0.5)
+    zero = dtype.type(0.0)
+    idx = jnp.arange(n)
 
-    # Resistance: Omega[i,j] = L_pinv[i,i] + L_pinv[j,j] - 2*L_pinv[i,j]
-    diag = jnp.diag(l_pinv)
-    omega = diag[:, None] + diag[None, :] - 2.0 * l_pinv
+    w0 = half * (adj_f + adj_f.T)
+    w0 = w0.at[idx, idx].set(zero)
+    valid_input = jnp.all(jnp.isfinite(adj_f)) & jnp.all(w0 >= zero)
+    w_clean = jnp.where(valid_input, w0, zero)
 
-    # Ensure non-negative (numerical precision)
-    return jnp.maximum(omega, 0.0)
+    scale = pow2_divisor(jnp.max(w_clean))
+    ps, dks, has_edges = _star_mesh_eliminate(w_clean / scale, idx)
+    r_fin, conn = _back_substitute_resistances(ps, dks, has_edges, idx)
+
+    omega = jnp.where(conn, r_fin / scale, jnp.asarray(jnp.inf, dtype=dtype))
+    return nan_when_false(valid_input, omega)
 
 
 def shortest_path_distance(

@@ -55,8 +55,9 @@ from calibrax.metrics.functional.manifold import (
 ## Core Concepts
 
 - A graph's Laplacian spectrum summarises its topology, so two graphs with different spectra are
-  structurally different. Resistance distance treats each edge as a unit resistor: two nodes
-  joined by several paths are closer than the hop count says.
+  structurally different. Resistance distance treats edge weights as conductances (unit resistors
+  when weights are 1) and returns ``inf`` across disconnected components: two nodes joined by
+  several paths are closer than the hop count says.
 - The affine-invariant distance between SPD matrices is the geodesic distance of their manifold
   and is unchanged by any congruence, `d(A, B) = d(M A M^T, M B M^T)`; the log-Euclidean distance
   is cheaper and unchanged only by orthogonal ones.
