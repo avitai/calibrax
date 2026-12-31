@@ -18,11 +18,13 @@ Registered with ``domain="graph"``.
 
 from __future__ import annotations
 
+import math
 from typing import Final
 
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.control_flow import segmented_remat_scan
 from substrax.math import pow2_divisor, working_float_dtype
 from substrax.solver import nan_when_false
 
@@ -148,7 +150,12 @@ def _back_substitute_resistances(
 
     r_init = jnp.zeros((n, n), dtype=dtype)
     conn_init = jnp.eye(n, dtype=jnp.bool_)
-    (r_fin, conn), _ = jax.lax.scan(_backward_step, (r_init, conn_init), idx[::-1])
+    (r_fin, conn), _ = segmented_remat_scan(
+        _backward_step,
+        (r_init, conn_init),
+        idx[::-1],
+        num_segments=max(1, math.isqrt(n)),
+    )
     return r_fin, conn
 
 
@@ -174,17 +181,23 @@ def resistance_distance(adjacency_matrix: ArrayLike) -> jax.Array:
 
     Disconnected node pairs have effective resistance ``jnp.inf`` while within-component
     pairs keep finite values and exact finite gradients both eagerly and under ``jax.jit``.
-    Preserves the input's working floating-point dtype (``float32`` or ``float64`` under
-    ``jax.enable_x64(True)``) via :func:`substrax.math.working_float_dtype`. Returns
-    ``NaN`` with zero gradient if any entry is non-finite or any symmetrized off-diagonal
-    weight is negative.
+    Gradient accuracy is relative to the largest gradient entry: when a scalar loss sums
+    resistances across a very weak cut (for example, a ``1e-5`` bridge edge), that cut
+    dominates the reverse-mode adjoints and gradient entries inside the clusters can lose
+    relative accuracy (up to about ``1.5e-1`` of their own size), whereas a loss restricted
+    to one cluster stays accurate to float32 precision. Preserves the input's working
+    floating-point dtype (``float32`` or ``float64`` under ``jax.enable_x64(True)``) via
+    :func:`substrax.math.working_float_dtype`. Returns ``NaN`` with zero gradient if any
+    entry is non-finite or any symmetrized off-diagonal weight is negative.
 
     Note:
         Direction: LOWER (0.0 = identical node).
         Range: ``[0, inf]`` (``inf`` between disconnected components).
         True metric on graph vertices (extended metric with ``inf`` across components).
-        Complexity: O(n^3) via two ``jax.lax.scan`` passes, using ``Precision.HIGHEST``
-        on back-substitution products and avoiding ``jnp.linalg.pinv`` / ``gesvdj``.
+        Complexity: O(n^3) time via ``jax.lax.scan`` (forward) and
+        :func:`substrax.control_flow.segmented_remat_scan` (backward, ``O(n^(5/2))``
+        reverse-mode memory), using ``Precision.HIGHEST`` on back-substitution products and
+        avoiding ``jnp.linalg.pinv`` / ``gesvdj``.
 
     Args:
         adjacency_matrix: Square adjacency / conductance matrix, shape ``(n, n)``, with
@@ -220,13 +233,15 @@ def resistance_distance(adjacency_matrix: ArrayLike) -> jax.Array:
     zero = dtype.type(0.0)
     idx = jnp.arange(n)
 
-    w0 = half * (adj_f + adj_f.T)
-    w0 = w0.at[idx, idx].set(zero)
-    valid_input = jnp.all(jnp.isfinite(adj_f)) & jnp.all(w0 >= zero)
-    w_clean = jnp.where(valid_input, w0, zero)
+    is_finite = jnp.all(jnp.isfinite(adj_f))
+    off_diagonal = jnp.where(is_finite, adj_f, zero).at[idx, idx].set(zero)
+    scale = pow2_divisor(jnp.max(jnp.abs(off_diagonal)))
+    scaled = off_diagonal / scale
+    symmetric = half * (scaled + scaled.T)
+    valid_input = is_finite & jnp.all(symmetric >= zero)
+    w_clean = jnp.where(valid_input, symmetric, zero)
 
-    scale = pow2_divisor(jnp.max(w_clean))
-    ps, dks, has_edges = _star_mesh_eliminate(w_clean / scale, idx)
+    ps, dks, has_edges = _star_mesh_eliminate(w_clean, idx)
     r_fin, conn = _back_substitute_resistances(ps, dks, has_edges, idx)
 
     omega = jnp.where(conn, r_fin / scale, jnp.asarray(jnp.inf, dtype=dtype))

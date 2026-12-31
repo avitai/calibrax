@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -298,14 +300,40 @@ class TestResistanceDistance:
         assert bool(jnp.all(jnp.diag(omega) == 0.0))
 
     def test_triangle_inequality(self) -> None:
-        """Ω(i,k) ≤ Ω(i,j) + Ω(j,k)."""
+        """Ω(i,k) ≤ Ω(i,j) + Ω(j,k) within the derived forward-error slack."""
         adj = _cycle_graph(5)
         omega = resistance_distance(adj)
+        # Each of the 3 entries has componentwise condition 1 and forward error <= 30 * u * max_R.
+        unit_roundoff = 0.5 * float(np.finfo(np.float32).eps)
+        slack = 3.0 * 30.0 * unit_roundoff * float(jnp.max(omega))
         n = omega.shape[0]
         for i in range(n):
             for j in range(n):
                 for k in range(n):
-                    assert float(omega[i, k]) <= float(omega[i, j] + omega[j, k]) + 1e-6
+                    assert float(omega[i, k]) <= float(omega[i, j] + omega[j, k]) + slack
+
+    @pytest.mark.parametrize("transform", [lambda f: f, jax.jit], ids=["eager", "jit"])
+    @pytest.mark.parametrize("weight", [1e-30, 1.0, 2e38])
+    def test_path_resistance_over_the_float32_range(
+        self,
+        transform: Callable[[Callable[..., jax.Array]], Callable[..., jax.Array]],
+        weight: float,
+    ) -> None:
+        """Path resistance scales as 1/weight across 1e-30..2e38 without overflow."""
+        adjacency = jnp.asarray(weight * (np.eye(4, k=1) + np.eye(4, k=-1)), jnp.float32)
+        got = np.float64(transform(resistance_distance)(adjacency)[0, 3])
+        np.testing.assert_allclose(
+            got * np.float64(adjacency[0, 1]), 3.0, rtol=8.0 * float(np.finfo(np.float32).eps)
+        )
+
+    def test_gradient_does_not_store_one_matrix_per_node(self) -> None:
+        """Reverse-mode temporary memory stays strictly below n^3 * 4 bytes."""
+        n = 256
+        gradient = jax.jit(jax.grad(lambda a: jnp.sum(resistance_distance(a))))
+        compiled = gradient.lower(jax.ShapeDtypeStruct((n, n), jnp.float32)).compile()
+        mem = compiled.memory_analysis()
+        assert mem is not None
+        assert mem.temp_size_in_bytes < n**3 * 4
 
 
 class TestShortestPathDistance:
