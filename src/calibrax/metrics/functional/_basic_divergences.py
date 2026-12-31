@@ -9,10 +9,10 @@ import jax.numpy as jnp
 import numpy as np
 from jax.scipy.special import rel_entr as _rel_entr
 from jax.typing import ArrayLike
-from substrax.math import pow2_divisor, safe_root, working_float_dtype
+from substrax.math import working_float_dtype
 
 from calibrax.metrics._utils import reduce_values
-from calibrax.metrics.functional._pairwise import safe_abs_power
+from calibrax.metrics.functional._pairwise import scaled_lp_norm
 
 
 def _validate_positive_eps(eps: float | None) -> None:
@@ -365,21 +365,13 @@ def wasserstein_1d(  # noqa: DOC502  # ValueError raised via reduce_values
             p_sorted, q_sorted, sort_axis=sort_axis
         )
 
-    scale = pow2_divisor(jnp.max(jnp.abs(diff), axis=sort_axis, keepdims=True))
-    u = diff / scale
-    scale_out = jnp.squeeze(scale, axis=sort_axis)
-    powered = safe_abs_power(u, order)
-    mean_pow = (
-        jnp.mean(powered, axis=sort_axis)
-        if interval_w is None
-        else jnp.sum(interval_w * powered, axis=sort_axis)
+    dist = scaled_lp_norm(
+        diff,
+        order=order,
+        axis=sort_axis,
+        mean=interval_w is None,
+        weights=interval_w,
     )
-    if order == 1.0:
-        dist = scale_out * mean_pow
-    elif order == 2.0:  # noqa: PLR2004
-        dist = scale_out * safe_root(mean_pow)
-    else:
-        dist = scale_out * safe_root(mean_pow, order=order)
     if flat_mode:
         return dist
     return reduce_values(

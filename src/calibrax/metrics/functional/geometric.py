@@ -31,6 +31,7 @@ from calibrax.metrics._utils import (
     safe_root,
     substitute_excluded,
 )
+from calibrax.metrics.functional._pairwise import scaled_lp_norm
 from calibrax.metrics.functional.divergence import wasserstein_1d
 
 
@@ -108,7 +109,9 @@ def _optimal_matching(x: np.ndarray, y: np.ndarray, *, p: float) -> np.ndarray:
     for index, (x_set, y_set) in enumerate(zip(xs, ys, strict=True)):
         cost = cdist(x_set.astype(np.float64), y_set.astype(np.float64), "sqeuclidean")
         if p != _SQUARED_ORDER:
-            cost = np.sqrt(cost) ** p
+            dist = np.sqrt(cost)
+            max_dist = float(np.max(dist)) if dist.size > 0 else 0.0
+            cost = (dist / max_dist) ** p if np.isfinite(max_dist) and max_dist > 0.0 else dist**p
         if np.all(np.isfinite(cost)):
             columns[index] = linear_sum_assignment(cost)[1]
         else:
@@ -157,6 +160,9 @@ def earth_movers_distance(x: ArrayLike, y: ArrayLike, *, p: float = 2.0) -> jax.
     if x_arr.ndim != _POINT_SET_NDIM or x_arr.shape != y_arr.shape:
         msg = f"point sets must share one (n_points, n_features) shape, got {x_arr.shape} and {y_arr.shape}"
         raise ValueError(msg)
+    if x_arr.shape[0] == 0:
+        msg = "earth_movers_distance requires at least one sample in x and y"
+        raise ValueError(msg)
     scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(x_arr)), jnp.max(jnp.abs(y_arr))))
     x_scaled = x_arr / scale
     y_scaled = y_arr / scale
@@ -168,13 +174,8 @@ def earth_movers_distance(x: ArrayLike, y: ArrayLike, *, p: float = 2.0) -> jax.
         vmap_method="broadcast_all",
     )
     difference = x_scaled - y_scaled[columns]
-    d_scale = pow2_divisor(jnp.max(jnp.abs(difference)))
-    d_unit = difference / d_scale
-    if p == _SQUARED_ORDER:
-        cost = jnp.sum(jnp.square(d_unit), axis=-1)
-    else:
-        cost = scaled_norm(d_unit, axis=-1) ** jnp.asarray(p, dtype=x_arr.dtype)
-    return safe_root(jnp.mean(cost), order=p) * (d_scale * scale)
+    row_norms = scaled_norm(difference, axis=-1)
+    return scaled_lp_norm(row_norms, order=p, mean=True) * scale
 
 
 def directed_hausdorff(set_a: ArrayLike, set_b: ArrayLike) -> jax.Array:

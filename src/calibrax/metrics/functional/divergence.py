@@ -47,6 +47,7 @@ from calibrax.metrics.functional._basic_divergences import (
     wasserstein_1d,
 )
 from calibrax.metrics.functional._energy_distance import energy_distance
+from calibrax.metrics.functional._pairwise import scaled_lp_norm
 from calibrax.metrics.functional._unbalanced_sinkhorn import (
     unbalanced_sinkhorn_divergence,
     unbalanced_sinkhorn_plan,
@@ -1655,6 +1656,9 @@ def sliced_wasserstein(
             f"got {x_arr.shape[0]} and {y_arr.shape[0]}"
         )
         raise ValueError(msg)
+    if x_arr.shape[0] == 0:
+        msg = "sliced_wasserstein requires at least one sample in x and y"
+        raise ValueError(msg)
 
     # Draw projection directions in float32 before casting to working dtype so float32
     # and float64 evaluations use the same unit vectors, and subtract a symmetric origin
@@ -1680,7 +1684,7 @@ def sliced_wasserstein(
         jnp.matmul(y_shifted / scale, directions.T, precision=jax.lax.Precision.HIGHEST),
         axis=0,
     )
-    return safe_root(jnp.mean(jnp.abs(proj_x - proj_y) ** p), order=p) * scale
+    return scaled_lp_norm(proj_x - proj_y, order=p, mean=True) * scale
 
 
 # The registry's fixed projection set: the registry calls metrics as ``fn(predictions,
