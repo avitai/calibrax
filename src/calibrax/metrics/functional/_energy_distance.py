@@ -11,11 +11,55 @@ from substrax.math import pow2_divisor, working_float_dtype
 from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import reduce_values
-from calibrax.metrics.functional._pairwise import tiled_pairwise_norm_power_mean
+from calibrax.metrics.functional._pairwise import pairwise_norm_power
 
 
 _BATCHED_SAMPLES_NDIM = 3
 _VALID_REDUCTIONS = frozenset({"none", "mean", "sum", "batch_sum"})
+
+
+def _row_cancelled_term(
+    a: jax.Array,
+    b: jax.Array,
+    *,
+    beta: float,
+    chunk_size: int | None,
+) -> jax.Array:
+    """Compute ``mean_i (mean_j ||a_i - b_j||^beta - mean_{i'} ||a_i - a_{i'}||^beta)``."""
+    if chunk_size is None:
+        d_ab = pairwise_norm_power(a, b, beta=beta)
+        d_aa = pairwise_norm_power(a, a, beta=beta)
+        return jnp.mean(jnp.mean(d_ab, axis=-1) - jnp.mean(d_aa, axis=-1), axis=-1)
+
+    dtype = a.dtype
+    n_a, dim = a.shape[-2], a.shape[-1]
+    chunk = min(chunk_size, n_a)
+    n_chunks = math.ceil(n_a / chunk)
+    pad = n_chunks * chunk - n_a
+    if pad > 0:
+        a_pad = jnp.concatenate([a, jnp.zeros((pad, dim), dtype=dtype)], axis=0)
+        valid_mask = jnp.concatenate(
+            [jnp.ones((n_a,), dtype=dtype), jnp.zeros((pad,), dtype=dtype)], axis=0
+        )
+    else:
+        a_pad = a
+        valid_mask = jnp.ones((n_a,), dtype=dtype)
+
+    blocks = a_pad.reshape((n_chunks, chunk, dim))
+    mask_blocks = valid_mask.reshape((n_chunks, chunk))
+
+    @jax.checkpoint
+    def _accum_block(
+        total: jax.Array, block_and_mask: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, None]:
+        blk, blk_mask = block_and_mask
+        row_diff = jnp.mean(pairwise_norm_power(blk, b, beta=beta), axis=-1) - jnp.mean(
+            pairwise_norm_power(blk, a, beta=beta), axis=-1
+        )
+        return total + jnp.sum(row_diff * blk_mask), None
+
+    total_sum, _ = jax.lax.scan(_accum_block, jnp.zeros((), dtype=dtype), (blocks, mask_blocks))
+    return total_sum / jnp.asarray(float(n_a), dtype=dtype)
 
 
 def _energy_distance_pair(
@@ -31,10 +75,19 @@ def _energy_distance_pair(
     scale = pow2_divisor(max_mag)
     x_s = x / scale
     y_s = y / scale
-    d_xy = tiled_pairwise_norm_power_mean(x_s, y_s, beta=beta, chunk_size=chunk_size)
-    d_xx = tiled_pairwise_norm_power_mean(x_s, x_s, beta=beta, chunk_size=chunk_size)
-    d_yy = tiled_pairwise_norm_power_mean(y_s, y_s, beta=beta, chunk_size=chunk_size)
-    energy_scaled = (d_xy - d_xx) + (d_xy - d_yy)
+    if chunk_size is None:
+        # Cancel per-sample baseline distances before averaging over samples to avoid
+        # subtracting two large O(n * m) sums in float32.
+        d_xy = pairwise_norm_power(x_s, y_s, beta=beta)
+        d_xx = pairwise_norm_power(x_s, x_s, beta=beta)
+        d_yy = pairwise_norm_power(y_s, y_s, beta=beta)
+        term_x = jnp.mean(jnp.mean(d_xy, axis=-1) - jnp.mean(d_xx, axis=-1), axis=-1)
+        term_y = jnp.mean(jnp.mean(d_xy, axis=-2) - jnp.mean(d_yy, axis=-1), axis=-1)
+        energy_scaled = term_x + term_y
+    else:
+        energy_scaled = _row_cancelled_term(
+            x_s, y_s, beta=beta, chunk_size=chunk_size
+        ) + _row_cancelled_term(y_s, x_s, beta=beta, chunk_size=chunk_size)
     if beta == 1.0:
         return energy_scaled * scale
     if beta == 2.0:  # noqa: PLR2004
