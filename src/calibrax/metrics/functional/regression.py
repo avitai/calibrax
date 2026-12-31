@@ -288,7 +288,16 @@ def rmse(
     if reduction == "batch_sum":
         msg = "rmse takes reduction 'none', 'mean' or 'sum'; 'batch_sum' has no root of a mean"
         raise ValueError(msg)
-    roots = safe_root(mse(predictions, targets, mask=mask, weights=weights, axis=axis))
+    p, t = _prepare_arrays(predictions, targets)
+    diff = excluded_difference(p, t, mask=mask, weights=weights)
+    scale = pow2_divisor(
+        jnp.max(jnp.abs(diff), axis=axis, keepdims=True, initial=diff.dtype.type(0.0))
+    )
+    scaled_mse = reduce_values(
+        jnp.square(diff / scale), mask=mask, weights=weights, reduction="mean", axis=axis
+    )
+    scale_out = scale.reshape(()) if axis is None else jnp.squeeze(scale, axis=axis)
+    roots = safe_root(scaled_mse) * scale_out
     return reduce_values(roots, reduction=reduction)
 
 
@@ -915,47 +924,7 @@ def _validate_h1_inputs(
     return p, t, gp, gt, w, batch, points
 
 
-def _h1_squares(  # noqa: DOC502  # raised by _validate_h1_inputs
-    predictions: ArrayLike,
-    targets: ArrayLike,
-    prediction_gradients: ArrayLike,
-    target_gradients: ArrayLike,
-    quadrature_weights: ArrayLike | None,
-) -> tuple[jax.Array, jax.Array]:
-    """Per sample, the weighted sums of squares of the H1 error and of the target.
-
-    ``sum_q w_q (e_q^2 + |grad e_q|^2)`` and the same of the target, with ``w = 1 / Q`` (a
-    domain of measure 1) when no weights are given.
-
-    Args:
-        predictions: Predicted field, ``(n_samples, *points)``.
-        targets: Target field, the same shape.
-        prediction_gradients: Gradient of the predicted field, ``(n_samples, *points, dims)``.
-        target_gradients: Gradient of the target field, the same shape.
-        quadrature_weights: Weight of each point, the shape of ``points`` or of the field, or
-            ``None`` for ``1 / Q``.
-
-    Returns:
-        The error's and the target's sums of squares, each ``(n_samples,)``.
-
-    Raises:
-        ValueError: If shapes do not match, the gradients are not the field's shape plus one
-            axis, or the weights fit neither the points nor the field.
-    """
-    p, t, gp, gt, w_opt, batch, points = _validate_h1_inputs(
-        predictions, targets, prediction_gradients, target_gradients, quadrature_weights
-    )
-    w = jnp.full((1, points), 1.0 / points, dtype=p.dtype) if w_opt is None else w_opt
-    error = jnp.square(p - t).reshape(batch, points) + jnp.sum(
-        jnp.square(gp - gt), axis=-1
-    ).reshape(batch, points)
-    target = jnp.square(t).reshape(batch, points) + jnp.sum(jnp.square(gt), axis=-1).reshape(
-        batch, points
-    )
-    return jnp.sum(w * error, axis=1), jnp.sum(w * target, axis=1)
-
-
-def per_sample_h1_error(  # noqa: DOC502  # raised by _h1_squares
+def per_sample_h1_error(  # noqa: DOC502  # raised by _validate_h1_inputs
     predictions: ArrayLike,
     targets: ArrayLike,
     prediction_gradients: ArrayLike,
@@ -991,13 +960,28 @@ def per_sample_h1_error(  # noqa: DOC502  # raised by _h1_squares
         ValueError: If shapes do not match, the gradients are not the field's shape plus one
             axis, or the weights fit neither the points nor the field.
     """
-    error, _ = _h1_squares(
+    p, t, gp, gt, w_opt, batch, points = _validate_h1_inputs(
         predictions, targets, prediction_gradients, target_gradients, quadrature_weights
     )
-    return safe_root(error)
+    p_cat = jnp.concatenate([p.reshape(batch, points, 1), gp.reshape(batch, points, -1)], axis=-1)
+    t_cat = jnp.concatenate([t.reshape(batch, points, 1), gt.reshape(batch, points, -1)], axis=-1)
+    dtype = p_cat.dtype
+    half = dtype.type(0.5)
+    zero = dtype.type(0.0)
+    two = dtype.type(2.0)
+    e_half = half * p_cat - half * t_cat
+    d_e = pow2_divisor(jnp.max(jnp.abs(e_half), axis=(1, 2)))
+    e_sq = jnp.sum(jnp.square(e_half / d_e[:, None, None]), axis=-1)
+    if w_opt is None:
+        return two * safe_root(jnp.mean(e_sq, axis=1)) * d_e
+    d_w = pow2_divisor(jnp.max(jnp.abs(w_opt), axis=1))
+    se = jnp.sum((w_opt / d_w[:, None]) * e_sq, axis=1)
+    valid = se >= zero
+    safe_se = jnp.where(valid, se, zero)
+    return nan_when_false(valid, two * safe_root(safe_se) * safe_root(d_w) * d_e)
 
 
-def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
+def per_sample_relative_h1(  # noqa: DOC502  # raised by _validate_h1_inputs
     predictions: ArrayLike,
     targets: ArrayLike,
     prediction_gradients: ArrayLike,
@@ -1063,7 +1047,7 @@ def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
     return nan_when_false(valid, ratio)
 
 
-def h1_error(  # noqa: DOC502  # raised by _h1_squares
+def h1_error(  # noqa: DOC502  # raised by _validate_h1_inputs
     predictions: ArrayLike,
     targets: ArrayLike,
     prediction_gradients: ArrayLike,
@@ -1106,7 +1090,7 @@ def h1_error(  # noqa: DOC502  # raised by _h1_squares
     )
 
 
-def relative_h1_error(  # noqa: DOC502  # raised by _h1_squares
+def relative_h1_error(  # noqa: DOC502  # raised by _validate_h1_inputs
     predictions: ArrayLike,
     targets: ArrayLike,
     prediction_gradients: ArrayLike,

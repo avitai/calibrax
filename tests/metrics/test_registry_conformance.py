@@ -256,6 +256,7 @@ FIXTURES: dict[str, Callable[[], Call]] = {
         (_probabilities(8), _probabilities(8)),
         {"generator": lambda u: jnp.sum(u * jnp.log(u))},
     ),
+    "chi_squared_divergence": lambda: (_probability_pair(), {}),
     "f_divergence": lambda: (
         _probability_pair(),
         {"generator": lambda u: u * jnp.log(u)},
@@ -527,6 +528,7 @@ _NOT_TRANSLATION_INVARIANT: dict[str, str] = {
     "recall": "binary classification predictions in [0, 1]",
     "sensitivity": "binary classification predictions in [0, 1]",
     "shortest_path_distance": "unweighted graph adjacency presence (adj > 0)",
+    "spectral_distance": "graph adjacency matrices (equal-size shift c cancels only via c*n Laplacian shift)",
     "stiefel_distance": "orthonormal frames on the Stiefel manifold (U^T U = I)",
     "total_variation": "probability distributions on the simplex",
 }
@@ -758,6 +760,145 @@ def test_scale_invariance_holds_in_float32(entry: MetricEntry) -> None:
             got_jit = jnp.asarray(jitted(*scaled), jnp.float32)
             assert_forward_error(
                 got_jit, ref, condition=cond, what=f"{entry.name} jit scale={factor}"
+            )
+
+
+# Registered metrics whose output scales linearly with their floating-point inputs
+# (f(c * x) = c * f(x) for c > 0) and must hold across 1e-30..1e30 in float32.
+_SCALE_HOMOGENEOUS: tuple[str, ...] = (
+    "almost_fair_crps",
+    "chamfer_distance",
+    "chebyshev_distance",
+    "crps",
+    "directed_hausdorff",
+    "earth_movers_distance",
+    "earth_movers_distance_1d",
+    "energy_distance",
+    "energy_score",
+    "euclidean_distance",
+    "fair_crps",
+    "h1_error",
+    "hausdorff_distance",
+    "interval_score",
+    "mae",
+    "mahalanobis_distance",
+    "manhattan_distance",
+    "max_error",
+    "mean_error",
+    "minkowski_distance",
+    "mpiw",
+    "quantile_loss",
+    "randers_distance",
+    "rmsd",
+    "rmse",
+    "sliced_wasserstein",
+    "spectral_distance",
+    "stiefel_distance",
+    "variogram_score",
+    "wasserstein_1d",
+)
+
+# Metrics that satisfy f(c * x) = c * f(x) on the conformance fixture only because of simplex
+# probability domains, bounded calibration/classification inputs, covariance scaling, or a zero
+# threshold kwarg.
+_NOT_SCALE_HOMOGENEOUS: dict[str, str] = {
+    "adaptive_calibration_error": "probability predictions in [0, 1] and binary outcomes",
+    "anees": "scales only when mean error and covariance matrix are scaled together",
+    "area_under_risk_coverage": "confidence probabilities in [0, 1] with non-negative risk",
+    "bregman_divergence": "discrete probability distributions on the simplex",
+    "chi_squared_divergence": "discrete probability distributions on the simplex (must sum to 1)",
+    "conditional_entropy": "joint probability table on the simplex (must sum to 1)",
+    "excess_aurc": "confidence probabilities in [0, 1] with non-negative risk",
+    "f_divergence": "discrete probability distributions on the simplex (must sum to 1)",
+    "js_divergence": "discrete probability distributions on the simplex (must sum to 1)",
+    "kl_divergence": "discrete probability distributions on the simplex (must sum to 1)",
+    "precision_at_k": "ranking scores with binary relevance labels",
+    "reverse_kl_divergence": "discrete probability distributions on the simplex (must sum to 1)",
+    "sequential_discovery_nauc": "cumulative binary hit counts",
+    "threshold_weighted_crps": "only homogeneous when threshold lower == 0.0",
+    "total_variation": "discrete probability distributions on the simplex (must sum to 1)",
+}
+
+SCALE_HOMOGENEOUS_ENTRIES = [entry for entry in ENTRIES if entry.name in _SCALE_HOMOGENEOUS]
+SCALE_HOMOGENEOUS_IDS = [entry.name for entry in SCALE_HOMOGENEOUS_ENTRIES]
+
+
+def _float64_is_scale_homogeneous(entry: MetricEntry) -> bool:
+    """Return True when f(c * x) == c * f(x) holds in float64 across c in (1e-3, 4.0)."""
+    args, kwargs = _call(entry)
+    fidxs = _float_arg_indices(args)
+    if not fidxs:
+        return False
+    a64 = tuple(_to_f64(a) for a in args)
+    kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
+    base = jnp.asarray(_fn(entry)(*a64, **kw64), jnp.float64)
+    if not (bool(jnp.all(jnp.isfinite(base))) and float(jnp.max(jnp.abs(base))) > 0.0):
+        return False
+    try:
+        for factor in (1e-3, 4.0):
+            scaled = tuple(
+                _scale_f64_arg(a, factor) if i in fidxs else a for i, a in enumerate(a64)
+            )
+            val = jnp.asarray(_fn(entry)(*scaled, **kw64), jnp.float64)
+            if not (
+                bool(jnp.all(jnp.isfinite(val)))
+                and bool(jnp.allclose(val, base * factor, rtol=1e-5, atol=1e-12))
+            ):
+                return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def test_scale_homogeneity_coverage_is_complete() -> None:
+    """Every degree-1 scale-homogeneous metric is checked or explicitly excluded."""
+    with jax.enable_x64(True):
+        f64_homog = {e.name for e in ENTRIES if _float64_is_scale_homogeneous(e)}
+    checked = set(_SCALE_HOMOGENEOUS)
+    excluded = set(_NOT_SCALE_HOMOGENEOUS)
+    assert checked & excluded == set(), (
+        f"both checked and excluded for scale homogeneity: {sorted(checked & excluded)}"
+    )
+    assert checked - f64_homog == set(), (
+        f"listed as scale-homogeneous but not homogeneous in float64: {sorted(checked - f64_homog)}"
+    )
+    assert f64_homog - (checked | excluded) == set(), (
+        "scale-homogeneous in float64 but neither checked nor excluded: "
+        f"{sorted(f64_homog - (checked | excluded))}"
+    )
+    assert excluded - f64_homog == set(), (
+        f"stale _NOT_SCALE_HOMOGENEOUS entries: {sorted(excluded - f64_homog)}"
+    )
+
+
+@pytest.mark.parametrize("entry", SCALE_HOMOGENEOUS_ENTRIES, ids=SCALE_HOMOGENEOUS_IDS)
+def test_scale_homogeneity_holds_in_float32(entry: MetricEntry) -> None:
+    """Every degree-1 scale-homogeneous metric scales cleanly across 1e-30..1e30 in float32."""
+    args, kwargs = _call(entry)
+    fidxs = _float_arg_indices(args)
+    bound = functools.partial(_fn(entry), **kwargs)
+    args64_np = tuple(_to_f64_np(a) for a in args)
+    with jax.enable_x64(True):
+        a64 = tuple(_to_f64(a) for a in args)
+        kw64 = {k: _to_f64(v) for k, v in kwargs.items()}
+        ref = np.asarray(_fn(entry)(*a64, **kw64), dtype=np.float64)
+        cond = _derived_condition(
+            _fn(entry), a64, kw64, fidxs, is_differentiable=entry.properties.is_differentiable
+        )
+    jitted = jax.jit(bound) if entry.properties.is_jit_compatible else None
+    for factor in _SCALE_FACTORS:
+        scaled = tuple(
+            _scale_f64_np_to_f32(a, factor) if i in fidxs else a for i, a in enumerate(args64_np)
+        )
+        expected = ref * factor
+        got_eager = jnp.asarray(bound(*scaled), jnp.float32)
+        assert_forward_error(
+            got_eager, expected, condition=cond, what=f"{entry.name} eager scale={factor}"
+        )
+        if jitted is not None:
+            got_jit = jnp.asarray(jitted(*scaled), jnp.float32)
+            assert_forward_error(
+                got_jit, expected, condition=cond, what=f"{entry.name} jit scale={factor}"
             )
 
 

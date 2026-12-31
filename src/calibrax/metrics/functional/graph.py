@@ -25,10 +25,10 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.control_flow import segmented_remat_scan
-from substrax.math import pow2_divisor, working_float_dtype
+from substrax.math import pow2_divisor, scaled_norm, working_float_dtype
 from substrax.solver import nan_when_false
 
-from calibrax.metrics._utils import safe_norm, safe_root
+from calibrax.metrics._utils import _promote_working_float, safe_root
 
 
 _ADJACENCY_NDIM: Final = 2
@@ -62,12 +62,14 @@ def spectral_distance(
         >>> spectral_distance(adj, adj)
         0.0
     """
-    a = jnp.asarray(adj_a, dtype=jnp.float32)
-    b = jnp.asarray(adj_b, dtype=jnp.float32)
+    a, b = _promote_working_float(jnp.asarray(adj_a), jnp.asarray(adj_b))
+    scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(a)), jnp.max(jnp.abs(b))))
+    a_scaled = a / scale
+    b_scaled = b / scale
 
     # Compute graph Laplacians: L = D - A
-    laplacian_a = jnp.diag(jnp.sum(a, axis=1)) - a
-    laplacian_b = jnp.diag(jnp.sum(b, axis=1)) - b
+    laplacian_a = jnp.diag(jnp.sum(a_scaled, axis=1)) - a_scaled
+    laplacian_b = jnp.diag(jnp.sum(b_scaled, axis=1)) - b_scaled
 
     # Eigenvalues (real and sorted for symmetric matrices)
     eig_a = jnp.linalg.eigvalsh(laplacian_a)
@@ -81,11 +83,11 @@ def spectral_distance(
     # Zero-pad shorter spectrum for different-sized graphs
     len_a, len_b = len(eig_a), len(eig_b)
     if len_a < len_b:
-        eig_a = jnp.concatenate([eig_a, jnp.zeros(len_b - len_a)])
+        eig_a = jnp.concatenate([eig_a, jnp.zeros(len_b - len_a, dtype=eig_a.dtype)])
     elif len_b < len_a:
-        eig_b = jnp.concatenate([eig_b, jnp.zeros(len_a - len_b)])
+        eig_b = jnp.concatenate([eig_b, jnp.zeros(len_a - len_b, dtype=eig_b.dtype)])
 
-    return safe_norm(eig_a - eig_b)
+    return scaled_norm(eig_a - eig_b) * scale
 
 
 def _star_mesh_eliminate(
