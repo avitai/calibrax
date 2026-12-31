@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics.functional.graph import (
     graph_edit_distance_approx,
@@ -87,39 +89,213 @@ class TestSpectralDistance:
         assert isinstance(result, jax.Array)
 
 
+def _two_clusters_weak_edge(cluster_size: int, bridge_weight: float) -> np.ndarray:
+    """Two complete clusters joined by a single weak bridge edge."""
+    n = 2 * cluster_size
+    adj = np.zeros((n, n), dtype=np.float64)
+    for start in (0, cluster_size):
+        block = slice(start, start + cluster_size)
+        adj[block, block] = 1.0
+    np.fill_diagonal(adj, 0.0)
+    adj[cluster_size - 1, cluster_size] = bridge_weight
+    adj[cluster_size, cluster_size - 1] = bridge_weight
+    return adj
+
+
+def _exact_grounded_resistance_f64(adj: np.ndarray) -> np.ndarray:
+    """Exact connected-graph resistance distance via grounded Laplacian in float64."""
+    n = adj.shape[0]
+    w = 0.5 * (adj + adj.T)
+    np.fill_diagonal(w, 0.0)
+    lap = np.diag(w.sum(axis=1)) - w
+    p_sub = np.linalg.inv(lap[:-1, :-1])
+    p = np.zeros((n, n), dtype=np.float64)
+    p[:-1, :-1] = p_sub
+    diag = np.diag(p)
+    return np.maximum(diag[:, None] + diag[None, :] - 2.0 * p, 0.0)
+
+
 class TestResistanceDistance:
     """Tests for resistance_distance."""
 
-    def test_path_graph(self) -> None:
-        """Path graph: resistance distance between endpoints = n-1."""
-        n = 4
+    @pytest.mark.parametrize("n", [4, 128, 256])
+    def test_path_graph(self, n: int) -> None:
+        """Path graph: resistance distance equals |i - j| for every pair."""
         adj = _path_graph(n)
-        omega = resistance_distance(adj)
-        # For a path graph, Ω(0, n-1) = n-1
-        assert float(omega[0, n - 1]) == pytest.approx(n - 1, abs=0.1)
+        omega = jax.jit(resistance_distance)(adj)
+        idx = np.arange(n, dtype=np.float64)
+        expected = np.abs(idx[:, None] - idx[None, :])
+        # By Rayleigh monotonicity and degree -1 homogeneity, componentwise condition is 1.
+        assert_forward_error(omega, expected, condition=1.0, what=f"path({n}) resistance")
 
     def test_complete_graph(self) -> None:
-        """Complete graph: Ω(i,j) = 2/n for all i≠j."""
+        """Complete graph: resistance distance equals 2/n for all i != j."""
         n = 4
         adj = _complete_graph(n)
-        omega = resistance_distance(adj)
-        expected = 2.0 / n
-        for i in range(n):
-            for j in range(n):
-                if i != j:
-                    assert float(omega[i, j]) == pytest.approx(expected, abs=0.05)
+        omega = jax.jit(resistance_distance)(adj)
+        expected = np.full((n, n), 2.0 / n, dtype=np.float64)
+        np.fill_diagonal(expected, 0.0)
+        assert_forward_error(omega, expected, condition=1.0, what="complete(4) resistance")
+
+    @pytest.mark.parametrize("n", [5, 200])
+    def test_cycle_graph(self, n: int) -> None:
+        """Cycle graph: resistance distance equals k (n - k) / n."""
+        adj = _cycle_graph(n)
+        omega = jax.jit(resistance_distance)(adj)
+        idx = np.arange(n, dtype=np.float64)
+        dist = np.abs(idx[:, None] - idx[None, :])
+        k = np.minimum(dist, n - dist)
+        expected = k * (n - k) / float(n)
+        assert_forward_error(omega, expected, condition=1.0, what=f"cycle({n}) resistance")
+
+    @pytest.mark.parametrize("bridge_weight", [1e-4, 1e-5])
+    def test_two_clusters_weak_edge_global_and_intra_cluster(self, bridge_weight: float) -> None:
+        """Weakly connected clusters remain accurate both globally and within each cluster."""
+        adj64 = _two_clusters_weak_edge(12, bridge_weight)
+        with jax.enable_x64(True):
+            ref = np.asarray(resistance_distance(jnp.asarray(adj64, jnp.float64)), dtype=np.float64)
+        # Cross-check the float64 reference against grounded Laplacian solve in float64.
+        grounded_ref = _exact_grounded_resistance_f64(adj64)
+        np.testing.assert_allclose(ref, grounded_ref, rtol=1e-9, atol=1e-12)
+
+        got = jax.jit(resistance_distance)(jnp.asarray(adj64, jnp.float32))
+        assert_forward_error(got, ref, condition=1.0, what=f"two_clusters({bridge_weight}) global")
+        # Intra-cluster resistances stay accurate relative to their own O(1) scale.
+        assert_forward_error(
+            got[:12, :12],
+            ref[:12, :12],
+            condition=1.0,
+            what=f"two_clusters({bridge_weight}) intra-cluster A",
+        )
+        assert_forward_error(
+            got[12:, 12:],
+            ref[12:, 12:],
+            condition=1.0,
+            what=f"two_clusters({bridge_weight}) intra-cluster B",
+        )
+
+    def test_disconnected_graph_and_gradients(self) -> None:
+        """Disconnected pairs have infinite resistance; within-component values and grads work."""
+        adj = jnp.zeros((5, 5), dtype=jnp.float32)
+        adj = adj.at[0, 1].set(2.0).at[1, 0].set(2.0)
+        adj = adj.at[2, 3].set(4.0).at[3, 2].set(4.0)
+
+        for label, fn in (("eager", resistance_distance), ("jit", jax.jit(resistance_distance))):
+            omega = fn(adj)
+            assert float(omega[0, 0]) == 0.0
+            assert float(omega[4, 4]) == 0.0
+            assert_forward_error(
+                omega[0, 1], np.asarray(0.5, dtype=np.float64), condition=1.0, what=f"{label} R01"
+            )
+            assert_forward_error(
+                omega[2, 3], np.asarray(0.25, dtype=np.float64), condition=1.0, what=f"{label} R23"
+            )
+            assert bool(jnp.isinf(omega[0, 2]))
+            assert bool(jnp.isinf(omega[0, 4]))
+            assert bool(jnp.isinf(omega[2, 4]))
+
+            # Exact derivatives wrt symmetrized weights: d(1/w)/dw = -1/w^2, split 0.5 per entry.
+            g01 = jax.grad(lambda a, f=fn: f(a)[0, 1])(adj)
+            g23 = jax.grad(lambda a, f=fn: f(a)[2, 3])(adj)
+            assert bool(jnp.all(jnp.isfinite(g01)))
+            assert bool(jnp.all(jnp.isfinite(g23)))
+            assert_forward_error(
+                g01[0, 1], np.asarray(-0.125, dtype=np.float64), condition=1.0, what=f"{label} g01"
+            )
+            assert_forward_error(
+                g23[2, 3],
+                np.asarray(-0.03125, dtype=np.float64),
+                condition=1.0,
+                what=f"{label} g23",
+            )
+
+    def test_node_relabelling_equivariance(self) -> None:
+        """Permuting node labels permutes rows and columns of the resistance matrix."""
+        adj64 = _two_clusters_weak_edge(6, 1e-4)
+        adj = jnp.asarray(adj64, dtype=jnp.float32)
+        base = jax.jit(resistance_distance)(adj)
+        perm = jnp.asarray(np.random.default_rng(168).permutation(12))
+        permuted = jax.jit(resistance_distance)(adj[perm][:, perm])
+        expected = np.asarray(base[perm][:, perm], dtype=np.float64)
+        assert_forward_error(permuted, expected, condition=1.0, what="relabelling equivariance")
+
+    def test_gradients_jit_vmap_and_float64_preservation(self) -> None:
+        """Gradients match float64 closed form under jit and vmap, and float64 is preserved."""
+        rng = np.random.default_rng(1681)
+        raw = rng.uniform(0.2, 2.0, size=(8, 8))
+        adj64 = 0.5 * (raw + raw.T)
+        np.fill_diagonal(adj64, 0.0)
+
+        with jax.enable_x64(True):
+            a64 = jnp.asarray(adj64, dtype=jnp.float64)
+            omega64 = resistance_distance(a64)
+            assert omega64.dtype == jnp.float64
+            ref_val = np.asarray(omega64, dtype=np.float64)
+            cond_val = float(mixed_condition_number(resistance_distance, a64))
+            ref_grad = np.asarray(
+                jax.grad(lambda a: jnp.sum(resistance_distance(a)))(a64), dtype=np.float64
+            )
+            cond_grad = float(
+                mixed_condition_number(jax.grad(lambda a: jnp.sum(resistance_distance(a))), a64)
+            )
+
+        a32 = jnp.asarray(adj64, dtype=jnp.float32)
+        got_val = jax.jit(resistance_distance)(a32)
+        assert_forward_error(got_val, ref_val, condition=max(cond_val, 1.0), what="weighted graph")
+        got_grad = jax.jit(jax.grad(lambda a: jnp.sum(resistance_distance(a))))(a32)
+        assert_forward_error(
+            got_grad, ref_grad, condition=max(cond_grad, 1.0), what="grad(resistance_distance)"
+        )
+
+        # vmap across a batch of distinct graphs
+        batch = jnp.stack([a32, _cycle_graph(8).astype(jnp.float32)])
+        batched = jax.jit(jax.vmap(resistance_distance))(batch)
+        assert batched.shape == (2, 8, 8)
+        assert_forward_error(
+            batched[0], ref_val, condition=max(cond_val, 1.0), what="vmap resistance[0]"
+        )
+
+    def test_cuda_export_omits_gesvdj(self) -> None:
+        """Elimination does not lower to cuSOLVER gesvdj on CUDA."""
+        adj = _complete_graph(6).astype(jnp.float32)
+        mlir = jax.export.export(jax.jit(resistance_distance), platforms=["cuda"])(
+            adj
+        ).mlir_module()
+        assert "gesvdj" not in mlir
+
+    def test_invalid_shapes_and_edge_cases(self) -> None:
+        """Non-square inputs raise ValueError; n=0/1 and NaN inputs are handled cleanly."""
+        with pytest.raises(ValueError, match="square"):
+            resistance_distance(jnp.ones((3, 4), dtype=jnp.float32))
+        with pytest.raises(ValueError, match="square"):
+            resistance_distance(jnp.ones((3,), dtype=jnp.float32))
+
+        assert resistance_distance(jnp.zeros((0, 0), dtype=jnp.float32)).shape == (0, 0)
+        assert float(resistance_distance(jnp.zeros((1, 1), dtype=jnp.float32))[0, 0]) == 0.0
+
+        nan_adj = _path_graph(4).at[0, 1].set(jnp.nan)
+        assert bool(jnp.all(jnp.isnan(resistance_distance(nan_adj))))
+        g_nan = jax.grad(lambda a: jnp.sum(resistance_distance(a)))(nan_adj)
+        assert bool(jnp.all(g_nan == 0.0))
+
+        neg_adj = _path_graph(4).at[0, 1].set(-1.0).at[1, 0].set(-1.0)
+        assert bool(jnp.all(jnp.isnan(resistance_distance(neg_adj))))
+        g_neg = jax.grad(lambda a: jnp.sum(resistance_distance(a)))(neg_adj)
+        assert bool(jnp.all(g_neg == 0.0))
 
     def test_symmetric_matrix(self) -> None:
         """Resistance distance matrix is symmetric."""
         adj = _cycle_graph(5)
         omega = resistance_distance(adj)
-        assert jnp.allclose(omega, omega.T, atol=1e-5)
+        assert_forward_error(
+            omega, np.asarray(omega.T, dtype=np.float64), condition=1.0, what="symmetry"
+        )
 
     def test_zero_diagonal(self) -> None:
         """Diagonal entries are 0."""
         adj = _path_graph(4)
         omega = resistance_distance(adj)
-        assert jnp.allclose(jnp.diag(omega), 0.0, atol=1e-5)
+        assert bool(jnp.all(jnp.diag(omega) == 0.0))
 
     def test_triangle_inequality(self) -> None:
         """Ω(i,k) ≤ Ω(i,j) + Ω(j,k)."""
@@ -129,7 +305,7 @@ class TestResistanceDistance:
         for i in range(n):
             for j in range(n):
                 for k in range(n):
-                    assert float(omega[i, k]) <= float(omega[i, j] + omega[j, k]) + 1e-5
+                    assert float(omega[i, k]) <= float(omega[i, j] + omega[j, k]) + 1e-6
 
 
 class TestShortestPathDistance:

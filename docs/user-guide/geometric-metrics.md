@@ -322,8 +322,8 @@ from calibrax.metrics.functional.graph import (
 
 adjacency_matrix = jnp.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]])
 
-# Effective electrical resistance between all node pairs
-# Considers ALL paths (not just shortest)
+# Effective electrical resistance between all node pairs (star-mesh elimination
+# on non-negative conductances; inf between disconnected components)
 R = resistance_distance(adjacency_matrix)
 
 # Floyd-Warshall shortest paths (hop count)
@@ -333,7 +333,7 @@ D = shortest_path_distance(adjacency_matrix)
 **Spectral vs resistance vs shortest path:**
 
 - Spectral distance captures global structure (eigenvalue distribution)
-- Resistance distance accounts for multiple paths and connectivity
+- Resistance distance accounts for multiple paths and connectivity, stays accurate on long paths and weakly connected clusters, and returns `inf` across disconnected components
 - Shortest path counts minimum hops, ignoring alternative routes
 
 ## Invariance-Based Selection
