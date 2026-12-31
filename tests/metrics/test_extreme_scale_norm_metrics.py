@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
 
 import jax
@@ -364,3 +365,58 @@ class TestHighOrderPowerAndAnisotropicPrecision:
         )
         assert_forward_error(got_val, ref_val, condition=cond_val, what="chunked energy val")
         assert_forward_error(got_grad, ref_grad, condition=cond_grad, what="chunked energy grad")
+
+    @pytest.mark.parametrize("cluster_distance", [1.0, 100.0, 10000.0])
+    @pytest.mark.parametrize("p", [3.0, 9.0, 64.0, 160.0])
+    def test_emd_clustered_points_high_order_matches_brute_force_permutations(
+        self,
+        cluster_distance: float,
+        p: float,
+    ) -> None:
+        """Clustered point sets at high ``p`` find the true optimal matching without underflow."""
+        rng = np.random.default_rng(1681 + int(cluster_distance) + int(p))
+        all_perms = np.asarray(list(itertools.permutations(range(6))), dtype=np.int64)
+        rows = np.arange(6)
+        for case_idx in range(12):
+            c0 = np.zeros(3, dtype=np.float64)
+            c1 = np.array([cluster_distance, 0.0, 0.0], dtype=np.float64)
+            x_np = np.vstack(
+                [
+                    c0 + 0.05 * rng.standard_normal((3, 3)),
+                    c1 + 0.05 * rng.standard_normal((3, 3)),
+                ]
+            )
+            if case_idx < 6:
+                y_np = np.vstack(
+                    [
+                        c0 + 0.05 * rng.standard_normal((3, 3)),
+                        c1 + 0.05 * rng.standard_normal((3, 3)),
+                    ]
+                )
+            else:
+                # Move one point across clusters so one matched pair spans cluster_distance.
+                y_np = np.vstack(
+                    [
+                        c0 + 0.05 * rng.standard_normal((2, 3)),
+                        c1 + 0.05 * rng.standard_normal((4, 3)),
+                    ]
+                )
+            x32 = jnp.asarray(x_np.astype(np.float32), dtype=jnp.float32)
+            y32 = jnp.asarray(y_np.astype(np.float32), dtype=jnp.float32)
+            x64 = np.asarray(x32, dtype=np.float64)
+            y64 = np.asarray(y32, dtype=np.float64)
+            dists = np.linalg.norm(x64[:, None, :] - y64[None, :, :], axis=-1)
+            # Evaluate every permutation's exact Lp mean via max-scaled powers in float64.
+            matched = dists[rows[None, :], all_perms]  # (720, 6)
+            m_max = np.max(matched, axis=1, keepdims=True)
+            safe_max = np.where(m_max > 0.0, m_max, 1.0)
+            perm_vals = (np.mean((matched / safe_max) ** p, axis=1) ** (1.0 / p)) * m_max[:, 0]
+            ref_val = float(np.min(perm_vals))
+
+            got = earth_movers_distance(x32, y32, p=p)
+            assert_forward_error(
+                got,
+                ref_val,
+                condition=10.0,
+                what=f"emd cluster dist={cluster_distance} p={p} case={case_idx}",
+            )
