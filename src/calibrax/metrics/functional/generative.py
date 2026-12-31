@@ -106,6 +106,15 @@ def _nearest_neighbors(query: jax.Array, data: jax.Array, k: int) -> tuple[jax.A
     return jnp.sqrt(jnp.take_along_axis(squared, indices, axis=1)), indices
 
 
+def _scale_feature_pair(
+    queries: jax.Array, manifold: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Scale two feature clouds by a shared power of two and flag whether all entries are finite."""
+    all_finite = jnp.all(jnp.isfinite(queries)) & jnp.all(jnp.isfinite(manifold))
+    coord_scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(queries)), jnp.max(jnp.abs(manifold))))
+    return queries / coord_scale, manifold / coord_scale, all_finite
+
+
 def manifold_radii(features: ArrayLike, *, k: int) -> jax.Array:
     """Distance from each point to its ``k``-th nearest other point.
 
@@ -119,16 +128,24 @@ def manifold_radii(features: ArrayLike, *, k: int) -> jax.Array:
     Returns:
         Radii with shape ``(n_samples,)``.
     """
-    points = jnp.asarray(features, dtype=jnp.float32)
+    (points,) = _promote_working_float(jnp.asarray(features))
     distances, _ = _nearest_neighbors(points, points, k + 1)
     return distances[:, k]
 
 
 def _covered_fraction(queries: jax.Array, manifold: jax.Array, *, k: int) -> jax.Array:
-    """Fraction of ``queries`` inside the k-NN manifold of ``manifold`` points."""
-    radii = manifold_radii(manifold, k=k)
-    distances, indices = _nearest_neighbors(queries, manifold, 1)
-    return jnp.mean((distances[:, 0] <= radii[indices[:, 0]]).astype(jnp.float32))
+    """Fraction of ``queries`` inside the k-NN manifold of ``manifold`` points.
+
+    Both point clouds are scaled by one shared power of two before distance computation
+    so coverage is invariant to feature units. Returns ``NaN`` if any feature is
+    non-finite.
+    """
+    dtype = manifold.dtype
+    q_s, m_s, all_finite = _scale_feature_pair(queries, manifold)
+    radii = manifold_radii(m_s, k=k)
+    distances, indices = _nearest_neighbors(q_s, m_s, 1)
+    covered = jnp.mean((distances[:, 0] <= radii[indices[:, 0]]).astype(dtype))
+    return jnp.where(all_finite, covered, jnp.asarray(jnp.nan, dtype=dtype))
 
 
 def manifold_precision(real: ArrayLike, generated: ArrayLike, *, k: int = 3) -> jax.Array:  # noqa: DOC502  # raised by _prepare_feature_arrays
@@ -182,14 +199,13 @@ def _density_weighted_coverage(queries: jax.Array, manifold: jax.Array, *, k: in
     normalised over the queries, so dense regions of the manifold dominate. Both point
     clouds are scaled by a shared power of two before distance computation and radii are
     scaled by their own power of two before inversion so the coverage is invariant under
-    arbitrary rescaling of the feature space.
+    arbitrary rescaling of the feature space. Returns ``NaN`` if any feature is
+    non-finite.
     """
     dtype = manifold.dtype
     zero = dtype.type(0.0)
     one = dtype.type(1.0)
-    coord_scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(queries)), jnp.max(jnp.abs(manifold))))
-    q_s = queries / coord_scale
-    m_s = manifold / coord_scale
+    q_s, m_s, all_finite = _scale_feature_pair(queries, manifold)
     radii = manifold_radii(m_s, k=k)
     distances, indices = _nearest_neighbors(q_s, m_s, 1)
     nearest = indices[:, 0]
@@ -207,7 +223,7 @@ def _density_weighted_coverage(queries: jax.Array, manifold: jax.Array, *, k: in
         inv_r / jnp.where(inv_sum > zero, inv_sum, one),
     )
     inside = (distances[:, 0] <= nearest_radii).astype(dtype)
-    return jnp.sum(inside * weights)
+    return jnp.where(all_finite, jnp.sum(inside * weights), jnp.asarray(jnp.nan, dtype=dtype))
 
 
 def density_weighted_precision(real: ArrayLike, generated: ArrayLike, *, k: int = 5) -> jax.Array:  # noqa: DOC502  # raised by _prepare_feature_arrays

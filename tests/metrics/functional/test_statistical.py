@@ -396,8 +396,10 @@ class TestSkewness:
     def test_right_tail_is_positive(self) -> None:
         assert float(skewness(jnp.array([0.0, 0.0, 0.0, 1.0, 10.0]))) > 0.0
 
-    def test_constant_data_is_zero(self) -> None:
-        assert skewness(jnp.full((6,), 3.0)) == pytest.approx(0.0, abs=1e-6)
+    def test_constant_data_is_nan_with_zero_gradient(self) -> None:
+        x = jnp.full((6,), 3.0)
+        assert bool(jnp.isnan(skewness(x)))
+        assert bool(jnp.all(jax.grad(skewness)(x) == 0.0))
 
 
 #: ``(a, b, keep)`` triples whose kept subset is what the coefficient must describe. The

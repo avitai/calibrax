@@ -678,18 +678,34 @@ def autocorrelation(series: ArrayLike, *, max_lag: int) -> jax.Array:
 def skewness(data: ArrayLike) -> jax.Array:
     """Skewness of a sample: the third standardised moment.
 
+    Uses power-of-two scaling and corrected two-pass centring (Chan, Golub & LeVeque
+    1983) followed by power-of-two residual rescaling so the statistic is invariant to
+    input scale and large constant offsets.
+
     Note:
         Direction: INFO (0 for a symmetric sample; positive for a right tail).
-        Range: (-inf, inf).
+        Range: (-inf, inf). Returns ``NaN`` with exact zero gradient for a constant
+        or empty sample, matching ``scipy.stats.skew``.
 
     Args:
         data: Sample values of any shape; all elements are pooled.
 
     Returns:
-        Scalar skewness as a JAX array; ``0.0`` for a constant sample.
+        Scalar skewness as a JAX array; ``NaN`` for a constant or empty sample.
     """
-    values = jnp.asarray(data, dtype=jnp.float32).ravel()
-    mean = jnp.mean(values)
-    std = jnp.std(values)
-    standardised = (values - mean) / jnp.where(std > 0.0, std, 1.0)
-    return jnp.where(std > 0.0, jnp.mean(standardised**3), 0.0)
+    values_raw = jnp.asarray(data).ravel()
+    out_dtype = working_float_dtype(values_raw.dtype)
+    values = values_raw if values_raw.dtype == out_dtype else values_raw.astype(out_dtype)
+    if values.size == 0:
+        return jnp.array(jnp.nan, dtype=out_dtype)
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    centered, _, _, is_const = _scaled_centered(values)
+    res_scale = pow2_divisor(jnp.max(jnp.abs(centered)))
+    res = centered / res_scale
+    m2 = jnp.mean(jnp.square(res))
+    m3 = jnp.mean(res * jnp.square(res))
+    valid = (~is_const.reshape(())) & (m2 != zero)
+    safe_m2 = jnp.where(valid, m2, one)
+    denom = safe_m2 * safe_root(safe_m2)
+    return nan_when_false(valid, m3 / denom)

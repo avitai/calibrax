@@ -22,6 +22,22 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics`: made the remaining eight ratio metrics scale-invariant across
+  `1e-30..1e30`, fixed offset cancellation and constant detection in `skewness`, and
+  propagated non-finite inputs and zero targets cleanly (#164):
+  - `silhouette_score`, `calinski_harabasz_score`, `davies_bouldin_score`,
+    `manifold_precision`, and `manifold_recall`: divide features by a shared
+    `substrax.math.pow2_divisor` before distance and dispersion computations, preserve
+    working float precision (`float64` under `jax.enable_x64(True)`), test exact zero
+    with `== 0`, and return `NaN` if any input feature is non-finite (also applied to
+    `density_weighted_precision` and `density_weighted_recall`).
+  - `skewness`: uses `_scaled_centered` two-pass centring followed by power-of-two
+    residual rescaling so large offsets (`1e2..1e6`) stay accurate and constant samples
+    (including values whose float32 mean rounds, such as `0.1` and `0.9`) return `NaN`
+    with exact zero gradient (previously `0.0` or `1.0`).
+  - `seismic_relative_model_misfit` and `seismic_l2_misfit_normalized`: delegate to
+    `relative_error` and `relative_l2_norm_ratio ** 2`, returning `NaN` with exact zero
+    gradient when `targets` is all zeros (previously `0.0`).
 - `calibrax.metrics`: made scale- and offset-invariant statistics independent of data units
   across `1e-30..1e30`, overflowing means, large offsets (`1e2..1e6`), outliers, and tiny
   weights (`1e-9`) via a shared single-min/max-pass power-of-two scaling and corrected

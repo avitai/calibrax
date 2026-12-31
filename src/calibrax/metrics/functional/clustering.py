@@ -23,9 +23,12 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.special import betaln
 from jax.typing import ArrayLike
+from substrax.math import pow2_divisor
+from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
     _EPSILON,
+    _promote_working_float,
     _shape_mismatch_message,
     dense_labels,
     label_masks,
@@ -345,6 +348,14 @@ def v_measure(  # noqa: DOC502  # raised by _contingency
 # ---------------------------------------------------------------------------
 
 
+def _scale_features(features: ArrayLike) -> tuple[jax.Array, jax.Array]:
+    """Promote features to working float, divide by a power of two, and flag finiteness."""
+    (feats,) = _promote_working_float(jnp.asarray(features))
+    all_finite = jnp.all(jnp.isfinite(feats))
+    scale = pow2_divisor(jnp.max(jnp.abs(feats)))
+    return feats / scale, all_finite
+
+
 def silhouette_score(
     features: ArrayLike, labels: ArrayLike, *, num_clusters: int | None = None
 ) -> jax.Array:
@@ -352,6 +363,8 @@ def silhouette_score(
 
     For each sample: s = (b - a) / max(a, b) where a = mean intra-cluster distance and
     b = mean distance to the nearest other cluster; a sample alone in its cluster scores 0.
+    Features are scaled by a power of two before distance computation so the score is
+    invariant to feature units. Returns ``NaN`` if any feature is non-finite.
     O(n^2) complexity.
 
     Args:
@@ -369,27 +382,33 @@ def silhouette_score(
         >>> silhouette_score(features, labels)  # Close to 1.0
         ...
     """
-    features = jnp.asarray(features, dtype=jnp.float32)
+    feats, all_finite = _scale_features(features)
+    dtype = feats.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
     masks, sizes = label_masks(labels, num_clusters)
+    masks = masks.astype(dtype)
+    sizes = sizes.astype(dtype)
     own = masks.T  # (n, k)
-    to_cluster = _pairwise_distances(features) @ own  # summed distance to each cluster, (n, k)
+    to_cluster = _pairwise_distances(feats) @ own  # summed distance to each cluster, (n, k)
 
     own_size = own @ sizes
-    alone = own_size <= 1
-    a = jnp.sum(to_cluster * own, axis=1) / jnp.where(alone, 1.0, own_size - 1.0)
-    other = (own == 0) & (sizes[None, :] > 0)
-    mean_to_other = to_cluster / jnp.where(sizes > 0, sizes, 1.0)[None, :]
-    b = jnp.min(jnp.where(other, mean_to_other, jnp.inf), axis=1)
+    alone = own_size <= one
+    a = jnp.sum(to_cluster * own, axis=1) / jnp.where(alone, one, own_size - one)
+    other = (own == zero) & (sizes[None, :] > zero)
+    mean_to_other = to_cluster / jnp.where(sizes > zero, sizes, one)[None, :]
+    b = jnp.min(jnp.where(other, mean_to_other, jnp.asarray(jnp.inf, dtype=dtype)), axis=1)
     spread = jnp.maximum(a, b)
-    silhouettes = jnp.where(
-        alone | (spread <= 0), 0.0, (b - a) / jnp.where(spread > 0, spread, 1.0)
-    )
-    return jnp.mean(silhouettes)
+    is_zero = spread == zero
+    silhouettes = jnp.where(alone | is_zero, zero, (b - a) / jnp.where(is_zero, one, spread))
+    return nan_when_false(all_finite, jnp.mean(silhouettes))
 
 
 def _centroids(features: jax.Array, masks: jax.Array, sizes: jax.Array) -> jax.Array:
     """Each cluster's mean feature vector, zero for an empty cluster, shape ``(k, d)``."""
-    return (masks @ features) / jnp.where(sizes > 0, sizes, 1.0)[:, None]
+    zero = features.dtype.type(0.0)
+    one = features.dtype.type(1.0)
+    return (masks @ features) / jnp.where(sizes > zero, sizes, one)[:, None]
 
 
 def calinski_harabasz_score(
@@ -399,7 +418,9 @@ def calinski_harabasz_score(
 
     Ratio of between-cluster to within-cluster dispersion, adjusted for the counts of
     non-empty clusters ``k`` and samples ``n``: ``B (n - k) / (W (k - 1))``; 1.0 when every
-    cluster is a single point (W = 0).
+    cluster is a single point (W = 0). Features are scaled by a power of two before
+    dispersion computation so the score is invariant to feature units. Returns ``NaN`` if
+    any feature is non-finite.
 
     Args:
         features: Feature matrix of shape (n, d).
@@ -416,16 +437,22 @@ def calinski_harabasz_score(
         >>> calinski_harabasz_score(features, labels)  # Large value
         ...
     """
-    features = jnp.asarray(features, dtype=jnp.float32)
+    feats, all_finite = _scale_features(features)
+    dtype = feats.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
     masks, sizes = label_masks(labels, num_clusters)
-    n = features.shape[0]
-    k = jnp.sum(sizes > 0)
-    centroids = _centroids(features, masks, sizes)
-    between = jnp.sum(sizes * jnp.sum((centroids - jnp.mean(features, axis=0)) ** 2, axis=1))
-    within = jnp.sum((features - masks.T @ centroids) ** 2)
-    return jnp.where(
-        within > 0, between * (n - k) / (jnp.where(within > 0, within, 1.0) * (k - 1)), 1.0
-    )
+    masks = masks.astype(dtype)
+    sizes = sizes.astype(dtype)
+    n = dtype.type(feats.shape[0])
+    k = jnp.sum(sizes > zero).astype(dtype)
+    centroids = _centroids(feats, masks, sizes)
+    between = jnp.sum(sizes * jnp.sum((centroids - jnp.mean(feats, axis=0)) ** 2, axis=1))
+    within = jnp.sum((feats - masks.T @ centroids) ** 2)
+    is_zero = within == zero
+    safe_within = jnp.where(is_zero, one, within)
+    score = jnp.where(is_zero, one, between * (n - k) / (safe_within * (k - one)))
+    return nan_when_false(all_finite, score)
 
 
 def davies_bouldin_score(
@@ -435,7 +462,9 @@ def davies_bouldin_score(
 
     The mean over non-empty clusters of the largest ``(s_i + s_j) / d(c_i, c_j)`` against
     another cluster, ``s`` a cluster's mean distance to its centroid. 0 when every cluster
-    is a single point or all centroids coincide. Lower = better separated clusters.
+    is a single point or all centroids coincide. Features are scaled by a power of two
+    before distance computation so the score is invariant to feature units. Returns ``NaN``
+    if any feature is non-finite. Lower = better separated clusters.
 
     Args:
         features: Feature matrix of shape (n, d).
@@ -452,22 +481,27 @@ def davies_bouldin_score(
         >>> davies_bouldin_score(features, labels)  # Close to 0
         ...
     """
-    features = jnp.asarray(features, dtype=jnp.float32)
+    feats, all_finite = _scale_features(features)
+    dtype = feats.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
     masks, sizes = label_masks(labels, num_clusters)
-    present = sizes > 0
-    centroids = _centroids(features, masks, sizes)
-    to_own = safe_norm(features - masks.T @ centroids, axis=1)  # each sample to its centroid
-    spread = (masks @ to_own) / jnp.where(present, sizes, 1.0)
+    masks = masks.astype(dtype)
+    sizes = sizes.astype(dtype)
+    present = sizes > zero
+    centroids = _centroids(feats, masks, sizes)
+    to_own = safe_norm(feats - masks.T @ centroids, axis=1)  # each sample to its centroid
+    spread = (masks @ to_own) / jnp.where(present, sizes, one)
     separation = _pairwise_distances(centroids)
 
     # Pairs of distinct non-empty clusters, the diagonal excluded by index: under jit a
     # centroid's distance to itself need not come out exactly 0.
     pair = present[:, None] & present[None, :] & ~jnp.eye(present.shape[0], dtype=bool)
-    apart = pair & (separation > 0)  # coinciding centroids add no ratio, as in scikit-learn
+    apart = pair & (separation != zero)  # coinciding centroids add no ratio, as in scikit-learn
     ratios = jnp.where(
-        apart, (spread[:, None] + spread[None, :]) / jnp.where(apart, separation, 1.0), 0.0
+        apart, (spread[:, None] + spread[None, :]) / jnp.where(apart, separation, one), zero
     )
     worst = jnp.max(ratios, axis=1)
-    score = jnp.sum(jnp.where(present, worst, 0.0)) / jnp.sum(present)
-    degenerate = jnp.all(jnp.where(present, spread, 0.0) <= 0) | ~jnp.any(apart)
-    return jnp.where(degenerate, 0.0, score)
+    score = jnp.sum(jnp.where(present, worst, zero)) / jnp.sum(present).astype(dtype)
+    degenerate = jnp.all(jnp.where(present, spread, zero) == zero) | ~jnp.any(apart)
+    return nan_when_false(all_finite, jnp.where(degenerate, zero, score))
