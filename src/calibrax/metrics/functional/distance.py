@@ -33,6 +33,7 @@ from calibrax.metrics._utils import (
     safe_root,
 )
 from calibrax.metrics.functional._hyperboloid import hyperboloid_haversine_distance
+from calibrax.metrics.functional._pairwise import scaled_lp_norm
 
 
 def _batch_or_single(  # noqa: DOC502  # raised by _prepare_arrays
@@ -270,15 +271,13 @@ def mahalanobis_distance(  # noqa: DOC502  # raised by _prepare_arrays
         if prec is None:
             return scaled_norm(diff)
         d_scale = pow2_divisor(jnp.max(jnp.abs(diff)))
-        p_scale = pow2_divisor(jnp.max(jnp.abs(prec)))
         d_unit = diff / d_scale
-        p_unit = prec / p_scale
         quad = jnp.dot(
             d_unit,
-            jnp.dot(p_unit, d_unit, precision=jax.lax.Precision.HIGHEST),
+            jnp.dot(prec, d_unit, precision=jax.lax.Precision.HIGHEST),
             precision=jax.lax.Precision.HIGHEST,
         )
-        return safe_root(quad) * (d_scale * safe_root(p_scale))
+        return safe_root(quad) * d_scale
 
     # The shared helper, rather than a second copy of its dispatch: it takes the keyword
     # through, and with it comes the shape check every other distance here gets.
@@ -345,8 +344,7 @@ def minkowski_distance(a: ArrayLike, b: ArrayLike, *, p: float = 2.0) -> jax.Arr
         diff = x - y
         if p == 2.0:  # noqa: PLR2004
             return scaled_norm(diff)
-        scale = pow2_divisor(jnp.max(jnp.abs(diff)))
-        return safe_root(jnp.sum((jnp.abs(diff) / scale) ** p), order=p) * scale
+        return scaled_lp_norm(diff, order=p)
 
     return _batch_or_single(a, b, _single, p=p)
 

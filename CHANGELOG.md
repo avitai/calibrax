@@ -23,15 +23,17 @@ and uses semantic versioning while the public API stabilizes.
 ### Fixed
 
 - `calibrax.metrics`: scaled norm-type metrics by `substrax.math.pow2_divisor` /
-  `substrax.math.scaled_norm` so float32 values and gradients remain accurate across
-  `1e-30..1e30` without underflowing to `0` or overflowing to `inf` (`rmse`,
-  `per_sample_h1_error`, `h1_error`, `euclidean_distance`, `minkowski_distance`,
-  `mahalanobis_distance`, `randers_distance`, `spectral_distance`, `stiefel_distance`,
-  `earth_movers_distance`, and `sliced_wasserstein`), reduced float32 summation
-  cancellation in `energy_distance` by subtracting per-sample baseline means before
-  averaging over samples, documented that `chi_squared_divergence` requires discrete
-  probability distributions summing to 1, and added registry-wide degree-1
-  scale-homogeneity conformance tests in `tests/metrics/test_registry_conformance.py` (#167).
+  `substrax.math.scaled_norm` and a shared max-magnitude `scaled_lp_norm` helper so float32
+  values and gradients remain accurate across `1e-30..1e30` and high orders `p` without
+  underflowing to `0` or overflowing to `inf` (`rmse`, `per_sample_h1_error`, `h1_error`,
+  `euclidean_distance`, `minkowski_distance`, `mahalanobis_distance`, `randers_distance`,
+  `spectral_distance`, `stiefel_distance`, `earth_movers_distance`, `wasserstein_1d`, and
+  `sliced_wasserstein`), raised explicit empty-sample `ValueError`s in `earth_movers_distance`
+  and `sliced_wasserstein`, reduced float32 summation cancellation in `energy_distance` via a
+  shared `jax.lax.map`-tiled row-mean helper in `_pairwise.py`, documented that
+  `chi_squared_divergence` requires discrete probability distributions summing to 1, and added
+  registry-wide degree-1 scale-homogeneity conformance tests in
+  `tests/metrics/test_registry_conformance.py` (#167).
 
 ### Breaking
 
