@@ -1642,8 +1642,7 @@ def sliced_wasserstein(
         ValueError: If ``x`` and ``y`` hold different numbers of samples.
     """
     directions_key = require_key(key, name="key")
-    x_arr = jnp.asarray(x)
-    y_arr = jnp.asarray(y)
+    x_arr, y_arr = _promote_working_float(jnp.asarray(x), jnp.asarray(y))
     if x_arr.ndim == 1:
         x_arr = x_arr[:, None]
     if y_arr.ndim == 1:
@@ -1655,12 +1654,22 @@ def sliced_wasserstein(
         )
         raise ValueError(msg)
 
-    directions = jax.random.normal(directions_key, (num_projections, x_arr.shape[1]))
+    # Draw projection directions in float32 before casting to working dtype so float32
+    # and float64 evaluations use the same unit vectors, and subtract a symmetric origin
+    # before projection so large common shifts cancel before accumulation.
+    directions = jax.random.normal(
+        directions_key, (num_projections, x_arr.shape[1]), dtype=jnp.float32
+    ).astype(x_arr.dtype)
     directions = directions / jnp.linalg.norm(directions, axis=1, keepdims=True)
+    origin = x_arr.dtype.type(0.5) * (
+        jnp.mean(x_arr, axis=0, keepdims=True) + jnp.mean(y_arr, axis=0, keepdims=True)
+    )
+    x_shifted = x_arr - origin
+    y_shifted = y_arr - origin
 
     # (n_samples, d) @ (d, num_projections): every projection at once, each column sorted.
-    proj_x = jnp.sort(x_arr @ directions.T, axis=0)
-    proj_y = jnp.sort(y_arr @ directions.T, axis=0)
+    proj_x = jnp.sort(x_shifted @ directions.T, axis=0)
+    proj_y = jnp.sort(y_shifted @ directions.T, axis=0)
     return safe_root(jnp.mean(jnp.abs(proj_x - proj_y) ** p), order=p)
 
 

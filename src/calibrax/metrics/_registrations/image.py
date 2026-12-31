@@ -44,7 +44,7 @@ def register() -> None:
                 vendi_score,
                 "Vendi Score (diversity via eigenvalue entropy)",
                 MetricDirection.HIGHER,
-                MetricProperties(),
+                MetricProperties(invariances=("scale",)),
                 signature=MetricSignature.SINGLE_INPUT,
                 domain="image",
             )

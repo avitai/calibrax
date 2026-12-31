@@ -31,7 +31,9 @@ def register() -> None:
                 seismic_l2_misfit,
                 "L2 data misfit: mean squared difference of seismic gathers",
                 MetricDirection.LOWER,
-                MetricProperties(is_symmetric=True, is_differentiable=True),
+                MetricProperties(
+                    is_symmetric=True, is_differentiable=True, invariances=("translation",)
+                ),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(
@@ -39,7 +41,7 @@ def register() -> None:
                 seismic_l2_misfit_normalized,
                 "Normalized L2 data misfit: MSE divided by observed-data energy",
                 MetricDirection.LOWER,
-                MetricProperties(is_differentiable=True),
+                MetricProperties(is_differentiable=True, invariances=("scale",)),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(
@@ -47,7 +49,7 @@ def register() -> None:
                 seismic_relative_model_misfit,
                 "Relative model misfit: ||m_pred - m_true||_2 / ||m_true||_2",
                 MetricDirection.LOWER,
-                MetricProperties(is_differentiable=True),
+                MetricProperties(is_differentiable=True, invariances=("scale",)),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(
@@ -55,7 +57,11 @@ def register() -> None:
                 seismic_cross_correlation_misfit,
                 "Cross-correlation misfit: 1 - max normalized cross-correlation per trace",
                 MetricDirection.LOWER,
-                MetricProperties(is_symmetric=True, is_differentiable=True),
+                MetricProperties(
+                    is_symmetric=True,
+                    is_differentiable=True,
+                    invariances=("scale", "translation"),
+                ),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(
@@ -63,7 +69,7 @@ def register() -> None:
                 seismic_velocity_ssim_misfit,
                 "SSIM misfit on velocity models: 1 - structural similarity",
                 MetricDirection.LOWER,
-                MetricProperties(is_differentiable=True),
+                MetricProperties(is_differentiable=True, invariances=("scale",)),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(
@@ -72,7 +78,9 @@ def register() -> None:
                 "Squared Wasserstein-2 misfit per trace: exact quantile integral of the "
                 "linearly scaled traces (Engquist & Yang 2022)",
                 MetricDirection.LOWER,
-                MetricProperties(is_symmetric=False, is_differentiable=True),
+                MetricProperties(
+                    is_symmetric=False, is_differentiable=True, invariances=("scale",)
+                ),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(
@@ -80,7 +88,9 @@ def register() -> None:
                 seismic_soft_dtw_misfit,
                 "Soft-DTW misfit: differentiable dynamic time warping per trace",
                 MetricDirection.LOWER,
-                MetricProperties(is_symmetric=True, is_differentiable=True),
+                MetricProperties(
+                    is_symmetric=True, is_differentiable=True, invariances=("translation",)
+                ),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(
@@ -96,7 +106,9 @@ def register() -> None:
                 seismic_awi_misfit,
                 "Adaptive Waveform Inversion Wiener matching-filter misfit per trace",
                 MetricDirection.LOWER,
-                MetricProperties(is_symmetric=False, is_differentiable=True),
+                MetricProperties(
+                    is_symmetric=False, is_differentiable=True, invariances=("scale",)
+                ),
                 domain="seismic",
             ),
             _BuiltinMetricSpec(

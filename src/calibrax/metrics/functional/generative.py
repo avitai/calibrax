@@ -750,10 +750,13 @@ def frechet_feature_distance(real: ArrayLike, generated: ArrayLike) -> jax.Array
             f"covariance, got {n_real} real and {n_generated} generated"
         )
         raise ValueError(msg)
-    real_mean = jnp.mean(real_features, axis=0)
-    generated_mean = jnp.mean(generated_features, axis=0)
-    real_factor = jnp.linalg.qr(real_features - real_mean, mode="r")
-    generated_factor = jnp.linalg.qr(generated_features - generated_mean, mode="r")
+    origin = jnp.mean(real_features, axis=0)
+    real_shifted = real_features - origin
+    generated_shifted = generated_features - origin
+    real_mean = jnp.mean(real_shifted, axis=0)
+    generated_mean = jnp.mean(generated_shifted, axis=0)
+    real_factor = jnp.linalg.qr(real_shifted - real_mean, mode="r")
+    generated_factor = jnp.linalg.qr(generated_shifted - generated_mean, mode="r")
     real_dof, generated_dof = n_real - 1, n_generated - 1
     cross = jnp.sum(jnp.linalg.svd(real_factor @ generated_factor.T, compute_uv=False))
     distance = (

@@ -272,9 +272,12 @@ def rmsd(
     weights = present_1d.astype(dtype)[:, None]
     count = jnp.sum(weights)
     safe_count = jnp.where(count > zero, count, one)
-    centred_a = a - jnp.sum(a * weights, axis=0, keepdims=True) / safe_count
-    centred_b = b - jnp.sum(b * weights, axis=0, keepdims=True) / safe_count
-    rms = scaled_norm((centred_a - centred_b) * weights) / safe_root(safe_count)
+    diff = (a - b) * weights
+    mean_1 = jnp.sum(diff, axis=0, keepdims=True) / safe_count
+    diff_1 = (diff - mean_1) * weights
+    mean_2 = jnp.sum(diff_1, axis=0, keepdims=True) / safe_count
+    centred = (diff_1 - mean_2) * weights
+    rms = scaled_norm(centred) / safe_root(safe_count)
     return jnp.where(count > zero, rms, jnp.inf)
 
 

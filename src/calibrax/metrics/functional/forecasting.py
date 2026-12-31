@@ -41,6 +41,7 @@ from jax.core import Tracer
 from jax.custom_derivatives import SymbolicZero
 from jax.scipy.stats.norm import cdf as _norm_cdf
 from jax.typing import ArrayLike
+from substrax.math import pow2_divisor
 from substrax.rng import require_key
 from substrax.solver import nan_when_false
 from substrax.validation import validate_positive_int
@@ -805,8 +806,11 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, s
     pred, target = _prepare_ensemble_arrays(predictions, targets)
     n_members = pred.shape[1]
     if mask is None and weights is None:
-        per_sample_variance = jnp.var(pred, axis=1, ddof=1)
-        squared_error = (jnp.mean(pred, axis=1) - target) ** 2
+        diff = pred - target[:, None]
+        scale = pow2_divisor(jnp.max(jnp.abs(diff)))
+        diff_s = diff / scale
+        per_sample_variance = jnp.var(diff_s, axis=1, ddof=1)
+        squared_error = jnp.mean(diff_s, axis=1) ** 2
         mean_var = jnp.mean(per_sample_variance)
         unbiased_mse = jnp.mean(squared_error - per_sample_variance / n_members)
         zero = jnp.zeros((), dtype=pred.dtype)
@@ -815,8 +819,6 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, s
     else:
         raw_w = None if weights is None else jnp.asarray(weights)
         pred, target = sanitize_sample_inputs(pred, target, mask=mask, weights=raw_w)
-        per_sample_variance = jnp.var(pred, axis=1, ddof=1)
-        squared_error = (jnp.mean(pred, axis=1) - target) ** 2
         if raw_w is None:
             w = sample_weights(mask, None, (pred.shape[0],), dtype=pred.dtype)
         else:
@@ -824,6 +826,12 @@ def spread_skill_ratio(  # noqa: DOC502  # raised by _prepare_ensemble_arrays, s
             w = sample_weights(mask, promoted_w, (pred.shape[0],), dtype=promoted_w.dtype)
         zero = jnp.zeros((), dtype=w.dtype)
         one = jnp.ones((), dtype=w.dtype)
+        diff = pred - target[:, None]
+        active_abs = jnp.where((w > zero)[:, None], jnp.abs(diff), zero)
+        scale = pow2_divisor(jnp.max(active_abs))
+        diff_s = diff / scale
+        per_sample_variance = jnp.var(diff_s, axis=1, ddof=1)
+        squared_error = jnp.mean(diff_s, axis=1) ** 2
         w_sum = jnp.sum(w)
         safe_w_sum = jnp.where(w_sum > zero, w_sum, one)
         mean_var = jnp.sum(w * per_sample_variance) / safe_w_sum

@@ -25,7 +25,7 @@ from typing import Final
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from substrax.math import as_bool_mask
+from substrax.math import as_bool_mask, pow2_divisor
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
@@ -877,7 +877,45 @@ def relative_l2_error(  # noqa: DOC502  # raised by _prepare_arrays, sample_keep
     )
 
 
-def _h1_squares(
+def _validate_h1_inputs(
+    predictions: ArrayLike,
+    targets: ArrayLike,
+    prediction_gradients: ArrayLike,
+    target_gradients: ArrayLike,
+    quadrature_weights: ArrayLike | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None, int, int]:
+    """Validate and promote H1 field/gradient arrays and optional quadrature weights."""
+    p, t = _prepare_arrays(predictions, targets)
+    gp, gt = jnp.asarray(prediction_gradients), jnp.asarray(target_gradients)
+    if gp.shape != gt.shape:
+        msg = (
+            f"the gradient arrays must have one shape: prediction_gradients {gp.shape} vs "
+            f"target_gradients {gt.shape}"
+        )
+        raise ValueError(msg)
+    if gp.ndim != p.ndim + 1 or gp.shape[:-1] != p.shape:
+        msg = (
+            f"the gradient arrays must be the field's shape {p.shape} plus one trailing axis "
+            f"of components, got {gp.shape}"
+        )
+        raise ValueError(msg)
+    p, t, gp, gt = _promote_working_float(p, t, gp, gt)
+    batch, points = p.shape[0], int(math.prod(p.shape[1:]))
+    if quadrature_weights is None:
+        w: jax.Array | None = None
+    else:
+        given = jnp.asarray(quadrature_weights, dtype=p.dtype)
+        if given.shape not in {p.shape[1:], p.shape}:
+            msg = (
+                f"quadrature_weights must have the points' shape {p.shape[1:]} or the field's "
+                f"{p.shape}, got {given.shape}"
+            )
+            raise ValueError(msg)
+        w = given.reshape(-1, points)
+    return p, t, gp, gt, w, batch, points
+
+
+def _h1_squares(  # noqa: DOC502  # raised by _validate_h1_inputs
     predictions: ArrayLike,
     targets: ArrayLike,
     prediction_gradients: ArrayLike,
@@ -904,32 +942,10 @@ def _h1_squares(
         ValueError: If shapes do not match, the gradients are not the field's shape plus one
             axis, or the weights fit neither the points nor the field.
     """
-    p, t = _prepare_arrays(predictions, targets)
-    gp, gt = jnp.asarray(prediction_gradients), jnp.asarray(target_gradients)
-    if gp.shape != gt.shape:
-        msg = (
-            f"the gradient arrays must have one shape: prediction_gradients {gp.shape} vs "
-            f"target_gradients {gt.shape}"
-        )
-        raise ValueError(msg)
-    if gp.ndim != p.ndim + 1 or gp.shape[:-1] != p.shape:
-        msg = (
-            f"the gradient arrays must be the field's shape {p.shape} plus one trailing axis "
-            f"of components, got {gp.shape}"
-        )
-        raise ValueError(msg)
-    batch, points = p.shape[0], int(math.prod(p.shape[1:]))
-    if quadrature_weights is None:
-        w = jnp.full((1, points), 1.0 / points, dtype=p.dtype)
-    else:
-        given = jnp.asarray(quadrature_weights, dtype=p.dtype)
-        if given.shape not in {p.shape[1:], p.shape}:
-            msg = (
-                f"quadrature_weights must have the points' shape {p.shape[1:]} or the field's "
-                f"{p.shape}, got {given.shape}"
-            )
-            raise ValueError(msg)
-        w = given.reshape(-1, points)
+    p, t, gp, gt, w_opt, batch, points = _validate_h1_inputs(
+        predictions, targets, prediction_gradients, target_gradients, quadrature_weights
+    )
+    w = jnp.full((1, points), 1.0 / points, dtype=p.dtype) if w_opt is None else w_opt
     error = jnp.square(p - t).reshape(batch, points) + jnp.sum(
         jnp.square(gp - gt), axis=-1
     ).reshape(batch, points)
@@ -992,7 +1008,9 @@ def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
     """Each sample's H1 error divided by the H1 norm of its target, with the same weights.
 
     The ratio does not depend on the domain's measure, so uniform weights give the same value
-    as any constant rescaling of them. A zero-norm target is guarded by the shared epsilon.
+    as any constant rescaling of them. Evaluates the weighted H1 norm ratio via
+    :func:`~calibrax.metrics._utils.relative_l2_norm_ratio`, returning ``NaN`` with finite
+    zero gradient for any zero-norm target.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -1014,10 +1032,17 @@ def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
         ValueError: If shapes do not match, the gradients are not the field's shape plus one
             axis, or the weights fit neither the points nor the field.
     """
-    error, target = _h1_squares(
+    p, t, gp, gt, w_opt, batch, points = _validate_h1_inputs(
         predictions, targets, prediction_gradients, target_gradients, quadrature_weights
     )
-    return safe_divide(safe_root(error), safe_root(target))
+    p_cat = jnp.concatenate([p.reshape(batch, points, 1), gp.reshape(batch, points, -1)], axis=-1)
+    t_cat = jnp.concatenate([t.reshape(batch, points, 1), gt.reshape(batch, points, -1)], axis=-1)
+    if w_opt is not None:
+        w_scale = pow2_divisor(jnp.max(jnp.abs(w_opt)))
+        sqrt_w = safe_root(w_opt / w_scale)[..., None]
+        p_cat = p_cat * sqrt_w
+        t_cat = t_cat * sqrt_w
+    return relative_l2_norm_ratio(p_cat.reshape(batch, -1), t_cat.reshape(batch, -1), axis=1)
 
 
 def h1_error(  # noqa: DOC502  # raised by _h1_squares
@@ -1126,8 +1151,10 @@ def _masked_rae(p: jax.Array, t: jax.Array, keep: jax.Array) -> jax.Array:
     safe_count = jnp.where(has_data, count, one)
 
     mean_t = jnp.sum(safe_t) / safe_count
+    dt1 = jnp.where(keep, safe_t - mean_t, zero)
+    dt = jnp.where(keep, dt1 - jnp.sum(dt1) / safe_count, zero)
     numer = jnp.sum(jnp.where(keep, jnp.abs(safe_p - safe_t), zero))
-    denom = jnp.sum(jnp.where(keep, jnp.abs(safe_t - mean_t), zero))
+    denom = jnp.sum(jnp.abs(dt))
     all_finite = jnp.all(jnp.where(keep, jnp.isfinite(p) & jnp.isfinite(t), True))
     valid = has_data & all_finite & (denom > zero)
     safe_denom = jnp.where(valid, denom, one)

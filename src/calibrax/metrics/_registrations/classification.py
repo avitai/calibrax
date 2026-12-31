@@ -177,7 +177,10 @@ def register() -> None:
             description="Cross-entropy of integer labels under softmax logits",
             signature=MetricSignature.CUSTOM,
             properties=MetricProperties(
-                is_proper=True, is_differentiable=True, is_jit_compatible=True
+                is_proper=True,
+                is_differentiable=True,
+                is_jit_compatible=True,
+                invariances=("translation",),
             ),
         ),
     )

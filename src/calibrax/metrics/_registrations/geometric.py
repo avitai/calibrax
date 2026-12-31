@@ -69,6 +69,7 @@ def register() -> None:
             properties=MetricProperties(
                 is_true_metric=is_true,
                 is_symmetric=is_sym,
+                invariances=("translation",),
             ),
         )
         registry.register(name, entry)

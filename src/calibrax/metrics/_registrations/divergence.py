@@ -35,8 +35,10 @@ from calibrax.metrics.functional.divergence import (
 def register() -> None:
     """Register 17 divergence metrics at import time."""
     registry = MetricRegistry()
-    # (name, fn, description, is_true_metric, is_symmetric, is_differentiable, signature)
-    builtins: list[tuple[str, MetricFn, str, bool, bool, bool, MetricSignature]] = [
+    # (name, fn, description, is_true_metric, is_symmetric, is_differentiable, signature, invs)
+    builtins: list[
+        tuple[str, MetricFn, str, bool, bool, bool, MetricSignature, tuple[str, ...]]
+    ] = [
         (
             "kl_divergence",
             kl_divergence,
@@ -45,6 +47,7 @@ def register() -> None:
             False,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
+            (),
         ),
         (
             "reverse_kl_divergence",
@@ -54,6 +57,7 @@ def register() -> None:
             False,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
+            (),
         ),
         (
             "js_divergence",
@@ -63,6 +67,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
+            (),
         ),
         (
             "total_variation",
@@ -72,6 +77,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
+            (),
         ),
         (
             "hellinger_distance",
@@ -81,6 +87,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
+            (),
         ),
         (
             "chi_squared_divergence",
@@ -90,6 +97,7 @@ def register() -> None:
             False,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
+            (),
         ),
         (
             "renyi_divergence",
@@ -99,6 +107,7 @@ def register() -> None:
             False,
             True,
             MetricSignature.PREDICTIONS_TARGETS,
+            (),
         ),
         (
             "f_divergence",
@@ -108,6 +117,7 @@ def register() -> None:
             False,
             True,
             MetricSignature.CUSTOM,
+            (),
         ),
         (
             "wasserstein_1d",
@@ -117,6 +127,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.SAMPLES,
+            ("translation",),
         ),
         (
             "energy_distance",
@@ -126,6 +137,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.SAMPLES,
+            ("translation",),
         ),
         (
             "kolmogorov_smirnov_distance",
@@ -135,6 +147,7 @@ def register() -> None:
             True,
             False,
             MetricSignature.SAMPLES,
+            ("scale", "translation"),
         ),
         (
             "mmd",
@@ -144,6 +157,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.SAMPLES,
+            ("translation",),
         ),
         (
             "mmd_squared_unbiased",
@@ -153,6 +167,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.SAMPLES,
+            ("translation",),
         ),
         (
             "sinkhorn_divergence",
@@ -162,6 +177,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.SAMPLES,
+            ("translation",),
         ),
         (
             "unbalanced_sinkhorn_divergence",
@@ -171,6 +187,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.SAMPLES,
+            ("translation",),
         ),
         (
             "sliced_wasserstein",
@@ -180,6 +197,7 @@ def register() -> None:
             True,
             True,
             MetricSignature.SAMPLES,
+            ("translation",),
         ),
         (
             "bregman_divergence",
@@ -189,9 +207,10 @@ def register() -> None:
             False,
             True,
             MetricSignature.CUSTOM,
+            (),
         ),
     ]
-    for name, fn, desc, is_true, is_sym, is_diff, sig in builtins:
+    for name, fn, desc, is_true, is_sym, is_diff, sig, invs in builtins:
         entry = MetricEntry(
             name=name,
             fn=fn,
@@ -204,6 +223,7 @@ def register() -> None:
                 is_true_metric=is_true,
                 is_symmetric=is_sym,
                 is_differentiable=is_diff,
+                invariances=invs,
             ),
         )
         registry.register(name, entry)

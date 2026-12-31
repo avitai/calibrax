@@ -354,23 +354,24 @@ for m in rotation_inv:
 
 # Metrics unchanged by scaling
 scale_inv = registry.list_by_invariance("scale")
-# cosine_distance: ('scale',)
+# Includes cosine_distance, relative_error, r_squared, pearson_correlation,
+# silhouette_score, spd_affine_invariant_distance, spd_log_euclidean_distance, ...
 
 # Metrics with permutation invariance (graph metrics)
 perm_inv = registry.list_by_invariance("permutation")
 
 # Affine-invariant metrics
 affine_inv = registry.list_by_invariance("affine")
-# spd_affine_invariant_distance: ('affine', 'congruence')
+# spd_affine_invariant_distance: ('affine', 'congruence', 'scale')
 ```
 
 Common invariance tags in the registry:
 
 | Invariance | Meaning | Metrics |
 |-----------|---------|---------|
-| `translation` | Shift-invariant | Euclidean, Manhattan, Chebyshev, Minkowski |
+| `translation` | Shift-invariant | Euclidean, Manhattan, Chebyshev, Minkowski, Mahalanobis, Randers, RMSD, Chamfer, Hausdorff, EMD, regression losses, correlations, clustering indices |
 | `rotation` | Orientation-invariant | Euclidean |
-| `scale` | Magnitude-invariant | Cosine distance |
+| `scale` | Magnitude-invariant | Cosine distance, relative errors, correlations, clustering indices, manifold coverage, SPD and Grassmann distances, spectral audio metrics |
 | `permutation` | Node-order invariant | Spectral distance, GED |
 | `affine` | Affine-transform invariant | SPD affine-invariant distance |
 | `congruence` | Congruence-invariant | SPD affine-invariant distance |

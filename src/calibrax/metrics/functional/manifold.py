@@ -32,7 +32,7 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from substrax.math import matrix_inv_sqrtm, matrix_log_spd, working_float_dtype
+from substrax.math import matrix_inv_sqrtm, matrix_log_spd, pow2_divisor, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_asinh, safe_norm, safe_root
@@ -85,12 +85,22 @@ def spd_affine_invariant_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
     a_arr = a_raw.astype(dtype)
     b_arr = b_raw.astype(dtype)
 
-    a_inv_sqrt = matrix_inv_sqrtm(a_arr, eps=_EPSILON)
-    # M = A^{-1/2} B A^{-1/2} is SPD with eigenvalues equal to the generalized
-    # eigenvalues of (B, A); ||log(M)||_F == sqrt(sum(log(lambda_i)^2)) while
-    # preserving finite degenerate-eigenvalue and a == b derivatives.
-    m = a_inv_sqrt @ b_arr @ a_inv_sqrt
-    return safe_norm(matrix_log_spd(m, eps=_EPSILON))
+    # Scale each matrix independently by a power of two so the absolute floor
+    # in matrix_inv_sqrtm / matrix_log_spd never clamps small SPD matrices;
+    # log((b / a) M) = log(M) + (log b - log a) I restores the exact ratio.
+    scale_a = pow2_divisor(jnp.max(jnp.abs(a_arr)))
+    scale_b = pow2_divisor(jnp.max(jnp.abs(b_arr)))
+    a_unit = a_arr / scale_a
+    b_unit = b_arr / scale_b
+
+    a_inv_sqrt = matrix_inv_sqrtm(a_unit, eps=_EPSILON)
+    # M = A_unit^{-1/2} B_unit A_unit^{-1/2} is SPD with eigenvalues equal to
+    # the scaled generalized eigenvalues of (B, A); adding (log b - log a) I
+    # preserves exact congruence/scale invariance and finite degenerate derivatives.
+    m = a_inv_sqrt @ b_unit @ a_inv_sqrt
+    eye = jnp.eye(a_arr.shape[-1], dtype=dtype)
+    log_m = matrix_log_spd(m, eps=_EPSILON) + (jnp.log(scale_b) - jnp.log(scale_a)) * eye
+    return safe_norm(log_m)
 
 
 def spd_log_euclidean_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
@@ -120,9 +130,16 @@ def spd_log_euclidean_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
     a_raw = jnp.asarray(a)
     b_raw = jnp.asarray(b)
     dtype = working_float_dtype(a_raw, b_raw)
-    log_a = matrix_log_spd(a_raw.astype(dtype), eps=_EPSILON)
-    log_b = matrix_log_spd(b_raw.astype(dtype), eps=_EPSILON)
-    return safe_norm(log_a - log_b)
+    a_arr = a_raw.astype(dtype)
+    b_arr = b_raw.astype(dtype)
+    # Scale each matrix independently by a power of two and restore via
+    # log(s A) = log(A) + log(s) I so small matrices are not clamped by eps.
+    scale_a = pow2_divisor(jnp.max(jnp.abs(a_arr)))
+    scale_b = pow2_divisor(jnp.max(jnp.abs(b_arr)))
+    log_a = matrix_log_spd(a_arr / scale_a, eps=_EPSILON)
+    log_b = matrix_log_spd(b_arr / scale_b, eps=_EPSILON)
+    eye = jnp.eye(a_arr.shape[-1], dtype=dtype)
+    return safe_norm(log_a - log_b + (jnp.log(scale_a) - jnp.log(scale_b)) * eye)
 
 
 def _principal_angles(u: jax.Array, v: jax.Array) -> jax.Array:

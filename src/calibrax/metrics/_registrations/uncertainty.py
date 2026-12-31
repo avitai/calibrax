@@ -30,13 +30,18 @@ def register() -> None:
     registry = MetricRegistry()
     differentiable = MetricProperties(is_differentiable=True, is_jit_compatible=True)
     counting = MetricProperties(is_differentiable=False, is_jit_compatible=True)
+    counting_affine = MetricProperties(
+        is_differentiable=False,
+        is_jit_compatible=True,
+        invariances=("scale", "translation"),
+    )
     builtins = [
         _BuiltinMetricSpec(
             "picp",
             picp,
             "Prediction interval coverage probability",
             MetricDirection.INFO,
-            counting,
+            counting_affine,
             signature=MetricSignature.CUSTOM,
             domain="uncertainty",
         ),
@@ -45,7 +50,11 @@ def register() -> None:
             mpiw,
             "Mean prediction interval width",
             MetricDirection.LOWER,
-            differentiable,
+            MetricProperties(
+                is_differentiable=True,
+                is_jit_compatible=True,
+                invariances=("translation",),
+            ),
             signature=MetricSignature.CUSTOM,
             domain="uncertainty",
         ),
@@ -54,7 +63,12 @@ def register() -> None:
             interval_score,
             "Interval (Winkler) score of central prediction intervals",
             MetricDirection.LOWER,
-            MetricProperties(is_proper=True, is_differentiable=True, is_jit_compatible=True),
+            MetricProperties(
+                is_proper=True,
+                is_differentiable=True,
+                is_jit_compatible=True,
+                invariances=("translation",),
+            ),
             signature=MetricSignature.CUSTOM,
             domain="uncertainty",
         ),
@@ -90,7 +104,9 @@ def register() -> None:
             non_credibility_index,
             "Non-credibility index in decibels",
             MetricDirection.INFO,
-            differentiable,
+            MetricProperties(
+                is_differentiable=True, is_jit_compatible=True, invariances=("scale",)
+            ),
             signature=MetricSignature.CUSTOM,
             domain="uncertainty",
         ),
@@ -108,7 +124,11 @@ def register() -> None:
             excess_aurc,
             "Excess area under the risk-coverage curve above oracle (E-AURC)",
             MetricDirection.LOWER,
-            counting,
+            MetricProperties(
+                is_differentiable=False,
+                is_jit_compatible=True,
+                invariances=("translation",),
+            ),
             signature=MetricSignature.CUSTOM,
             domain="uncertainty",
         ),
@@ -117,7 +137,7 @@ def register() -> None:
             interval_violation_rate,
             "Fraction of censored observations whose point prediction violates [lower, upper]",
             MetricDirection.LOWER,
-            counting,
+            counting_affine,
             signature=MetricSignature.CUSTOM,
             domain="uncertainty",
         ),

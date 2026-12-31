@@ -27,13 +27,19 @@ def register() -> None:
     """
     registry = MetricRegistry()
     proper = MetricProperties(is_proper=True, is_differentiable=True, is_jit_compatible=True)
+    proper_shift = MetricProperties(
+        is_proper=True,
+        is_differentiable=True,
+        is_jit_compatible=True,
+        invariances=("translation",),
+    )
     builtins = [
         _BuiltinMetricSpec(
             "fair_crps",
             fair_crps,
             "Fair (finite-ensemble bias-corrected) CRPS",
             MetricDirection.LOWER,
-            proper,
+            proper_shift,
             signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
             domain="forecasting",
         ),
@@ -42,7 +48,7 @@ def register() -> None:
             almost_fair_crps,
             "Almost-fair CRPS interpolating fair and empirical CRPS",
             MetricDirection.LOWER,
-            proper,
+            proper_shift,
             signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
             domain="forecasting",
         ),
@@ -60,7 +66,7 @@ def register() -> None:
             energy_score,
             "Energy score for multivariate ensemble forecasts",
             MetricDirection.LOWER,
-            proper,
+            proper_shift,
             signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
             domain="forecasting",
         ),
@@ -69,7 +75,7 @@ def register() -> None:
             variogram_score,
             "Variogram score for multivariate ensemble correlation structure",
             MetricDirection.LOWER,
-            proper,
+            proper_shift,
             signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
             domain="forecasting",
         ),
@@ -78,7 +84,11 @@ def register() -> None:
             spread_skill_ratio,
             "Unbiased ensemble spread over ensemble-mean RMSE",
             MetricDirection.INFO,
-            MetricProperties(is_differentiable=True, is_jit_compatible=True),
+            MetricProperties(
+                is_differentiable=True,
+                is_jit_compatible=True,
+                invariances=("scale", "translation"),
+            ),
             signature=MetricSignature.ENSEMBLE_PREDICTIONS_TARGETS,
             domain="forecasting",
         ),

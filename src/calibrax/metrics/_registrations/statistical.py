@@ -18,9 +18,11 @@ from calibrax.metrics.functional.statistical import (
 def register() -> None:
     """Register 5 statistical correlation metrics at import time."""
     registry = MetricRegistry()
-    symmetric = MetricProperties(is_symmetric=True)
+    symmetric = MetricProperties(is_symmetric=True, invariances=("scale", "translation"))
     # Rank correlations carry no gradient to the values they rank.
-    ranked = MetricProperties(is_symmetric=True, is_differentiable=False)
+    ranked = MetricProperties(
+        is_symmetric=True, is_differentiable=False, invariances=("scale", "translation")
+    )
     _register_specs(
         registry,
         [
@@ -61,7 +63,11 @@ def register() -> None:
                 skewness,
                 "Third standardised moment of a sample",
                 MetricDirection.INFO,
-                MetricProperties(is_differentiable=True, is_jit_compatible=True),
+                MetricProperties(
+                    is_differentiable=True,
+                    is_jit_compatible=True,
+                    invariances=("scale", "translation"),
+                ),
                 signature=MetricSignature.SINGLE_INPUT,
                 domain="statistical",
             ),
