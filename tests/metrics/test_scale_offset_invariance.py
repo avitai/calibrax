@@ -33,6 +33,7 @@ from calibrax.metrics.functional.generative import (
     density_weighted_precision,
     density_weighted_recall,
     manifold_precision,
+    manifold_radii,
     manifold_recall,
 )
 from calibrax.metrics.functional.image import vendi_score
@@ -1431,3 +1432,134 @@ class TestRemainingRatioMetricsScaleInvariance:
             vm = jax.jit(jax.vmap(fn))(p_b, t_b)
             for i in range(2):
                 assert float(vm[i]) == pytest.approx(float(fn(p_b[i], t_b[i])), rel=1e-6)
+
+    @pytest.mark.parametrize("offset", [1e2, 1e3, 1e4, 1e5, 1e6])
+    def test_clustering_scores_large_offset_exact_reference(self, offset: float) -> None:
+        """calinski_harabasz_score and davies_bouldin_score stay accurate under offsets 1e2..1e6."""
+        features, labels = _cluster_fixture()
+        # Snap to a 1/16 dyadic grid so adding integer offsets 1e2..1e6 is exact in float32.
+        grid = (np.round(features * 16.0) / 16.0).astype(np.float32)
+        shifted = (grid + np.float32(offset)).astype(np.float32)
+        l_j = jnp.asarray(labels)
+        with jax.enable_x64(True):
+            g64 = jnp.asarray(grid, dtype=jnp.float64)
+            cond_ch = float(
+                mixed_condition_number(
+                    lambda x: calinski_harabasz_score(x, l_j, num_clusters=3), g64
+                )
+            )
+            cond_db = float(
+                mixed_condition_number(lambda x: davies_bouldin_score(x, l_j, num_clusters=3), g64)
+            )
+        assert_forward_error(
+            calinski_harabasz_score(jnp.asarray(shifted), l_j),
+            np.float64(_exact_calinski_harabasz(shifted, labels)),
+            condition=max(cond_ch, 1.0),
+            what=f"calinski_harabasz_score offset={offset}",
+        )
+        assert_forward_error(
+            davies_bouldin_score(jnp.asarray(shifted), l_j),
+            np.float64(_exact_davies_bouldin(shifted, labels)),
+            condition=max(cond_db, 1.0),
+            what=f"davies_bouldin_score offset={offset}",
+        )
+
+    def test_clustering_scores_gradients_at_offset_1e6_match_unshifted_float64(self) -> None:
+        """Gradients of calinski_harabasz_score and davies_bouldin_score stay accurate at offset 1e6."""
+        features, labels = _cluster_fixture()
+        grid = (np.round(features * 16.0) / 16.0).astype(np.float32)
+        shifted = jnp.asarray((grid + np.float32(1e6)).astype(np.float32))
+        l_j = jnp.asarray(labels)
+        for name, fn in (
+            ("calinski_harabasz", lambda x: calinski_harabasz_score(x, l_j, num_clusters=3)),
+            ("davies_bouldin", lambda x: davies_bouldin_score(x, l_j, num_clusters=3)),
+        ):
+            with jax.enable_x64(True):
+                g64 = jnp.asarray(grid, dtype=jnp.float64)
+                ref_g = np.asarray(jax.grad(fn)(g64), dtype=np.float64)
+                cond_g = float(mixed_condition_number(jax.grad(fn), g64))
+            got_g = jax.jit(jax.grad(fn))(shifted)
+            assert_forward_error(
+                got_g, ref_g, condition=max(cond_g, 1.0), what=f"grad({name}) offset=1e6"
+            )
+
+    @pytest.mark.parametrize("value", [0.1, 0.9])
+    def test_clustering_metrics_constant_features(self, value: float) -> None:
+        """Constant features 0.1 and 0.9 return documented degenerate values for all 3 metrics."""
+        _, labels = _cluster_fixture()
+        const = jnp.full((len(labels), 3), value, dtype=jnp.float32)
+        l_j = jnp.asarray(labels)
+        assert float(silhouette_score(const, l_j)) == 0.0
+        assert float(calinski_harabasz_score(const, l_j)) == 1.0
+        assert float(davies_bouldin_score(const, l_j)) == 0.0
+
+    def test_density_weighted_precision_and_recall_gradients_match_central_difference(self) -> None:
+        """Gradients of density_weighted_precision and density_weighted_recall match float64 FD."""
+        real, gen = _manifold_fixture()
+        r_j, g_j = jnp.asarray(real), jnp.asarray(gen)
+        step = 1e-6
+
+        def _central_diff(
+            fn: Callable[[jax.Array, jax.Array], jax.Array], argnum: int
+        ) -> np.ndarray:
+            with jax.enable_x64(True):
+                r64 = jnp.asarray(real, dtype=jnp.float64)
+                g64 = jnp.asarray(gen, dtype=jnp.float64)
+                target = np.asarray(r64 if argnum == 0 else g64, dtype=np.float64)
+                fd = np.zeros_like(target)
+                for idx in np.ndindex(target.shape):
+                    delta = np.zeros_like(target)
+                    delta[idx] = step
+                    if argnum == 0:
+                        hi = float(fn(jnp.asarray(target + delta), g64))
+                        lo = float(fn(jnp.asarray(target - delta), g64))
+                    else:
+                        hi = float(fn(r64, jnp.asarray(target + delta)))
+                        lo = float(fn(r64, jnp.asarray(target - delta)))
+                    fd[idx] = (hi - lo) / (2.0 * step)
+                return fd
+
+        for name, fn in (
+            ("density_weighted_precision", lambda a, b: density_weighted_precision(a, b, k=3)),
+            ("density_weighted_recall", lambda a, b: density_weighted_recall(a, b, k=3)),
+        ):
+            for argnum in (0, 1):
+                got_g = jax.jit(jax.grad(fn, argnums=argnum))(r_j, g_j)
+                assert bool(jnp.all(jnp.isfinite(got_g))), f"grad({name}, arg={argnum}) non-finite"
+                ref_fd = _central_diff(fn, argnum)
+                if np.all(ref_fd == 0.0):
+                    assert bool(jnp.all(got_g == 0.0))
+                else:
+                    with jax.enable_x64(True):
+                        r64 = jnp.asarray(real, dtype=jnp.float64)
+                        g64 = jnp.asarray(gen, dtype=jnp.float64)
+                        cond = float(mixed_condition_number(jax.grad(fn, argnums=argnum), r64, g64))
+                    assert_forward_error(
+                        got_g,
+                        ref_fd,
+                        condition=max(cond, 1.0),
+                        what=f"grad({name}, arg={argnum})",
+                    )
+
+    @pytest.mark.parametrize("scale", [1e-30, 1e-20, 1e-10, 1.0, 1e10, 1e20, 1e30])
+    def test_manifold_radii_scale_invariance_exact_reference(self, scale: float) -> None:
+        """manifold_radii stays representable and matches exact Decimal k-NN radii across scales."""
+        real, _ = _manifold_fixture()
+        r_s = (real * np.float32(scale)).astype(np.float32)
+        ctx = decimal.Context(prec=50)
+        fr = [[Fraction(float(v)) for v in row] for row in r_s]
+        n = len(fr)
+        d = len(fr[0])
+        exact = np.empty((n,), dtype=np.float64)
+        for i in range(n):
+            ds = sorted(
+                sum(((fr[i][m] - fr[j][m]) ** 2 for m in range(d)), Fraction(0)) for j in range(n)
+            )
+            exact[i] = float(ctx.sqrt(_frac_to_dec(ds[3], ctx)))
+        with jax.enable_x64(True):
+            r64 = jnp.asarray(real, dtype=jnp.float64)
+            cond = float(mixed_condition_number(lambda x: manifold_radii(x, k=3), r64))
+        got = manifold_radii(jnp.asarray(r_s), k=3)
+        assert_forward_error(
+            got, exact, condition=max(cond, 1.0), what=f"manifold_radii scale={scale}"
+        )
