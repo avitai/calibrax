@@ -1008,9 +1008,11 @@ def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
     """Each sample's H1 error divided by the H1 norm of its target, with the same weights.
 
     The ratio does not depend on the domain's measure, so uniform weights give the same value
-    as any constant rescaling of them. Evaluates the weighted H1 norm ratio via
-    :func:`~calibrax.metrics._utils.relative_l2_norm_ratio`, returning ``NaN`` with finite
-    zero gradient for any zero-norm target.
+    as any constant rescaling of them. Uniform weights delegate to
+    :func:`~calibrax.metrics._utils.relative_l2_norm_ratio`; explicit quadrature weights
+    (including signed rules with negative weights) stay inside the power-of-two-rescaled
+    quadratic sums. Returns ``NaN`` with finite zero gradient whenever the target H1 integral
+    is non-positive.
 
     Note:
         Direction: LOWER (0.0 = perfect).
@@ -1037,12 +1039,28 @@ def per_sample_relative_h1(  # noqa: DOC502  # raised by _h1_squares
     )
     p_cat = jnp.concatenate([p.reshape(batch, points, 1), gp.reshape(batch, points, -1)], axis=-1)
     t_cat = jnp.concatenate([t.reshape(batch, points, 1), gt.reshape(batch, points, -1)], axis=-1)
-    if w_opt is not None:
-        w_scale = pow2_divisor(jnp.max(jnp.abs(w_opt)))
-        sqrt_w = safe_root(w_opt / w_scale)[..., None]
-        p_cat = p_cat * sqrt_w
-        t_cat = t_cat * sqrt_w
-    return relative_l2_norm_ratio(p_cat.reshape(batch, -1), t_cat.reshape(batch, -1), axis=1)
+    if w_opt is None:
+        return relative_l2_norm_ratio(p_cat.reshape(batch, -1), t_cat.reshape(batch, -1), axis=1)
+    dtype = p_cat.dtype
+    half = dtype.type(0.5)
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    two = dtype.type(2.0)
+    e_half = half * p_cat - half * t_cat
+    d_e = pow2_divisor(jnp.max(jnp.abs(e_half), axis=(1, 2)))
+    d_t = pow2_divisor(jnp.max(jnp.abs(t_cat), axis=(1, 2)))
+    d_w = pow2_divisor(jnp.max(jnp.abs(w_opt), axis=1))
+    e_unit = e_half / d_e[:, None, None]
+    t_unit = t_cat / d_t[:, None, None]
+    w_unit = w_opt / d_w[:, None]
+    se = jnp.sum(w_unit * jnp.sum(jnp.square(e_unit), axis=-1), axis=1)
+    st = jnp.sum(w_unit * jnp.sum(jnp.square(t_unit), axis=-1), axis=1)
+    valid = (st > zero) & (se >= zero)
+    safe_se = jnp.where(valid, se, zero)
+    safe_st = jnp.where(valid, st, one)
+    safe_de = jnp.where(valid & (se > zero), d_e, d_t)
+    ratio = two * (safe_root(safe_se) / safe_root(safe_st)) * (safe_de / d_t)
+    return nan_when_false(valid, ratio)
 
 
 def h1_error(  # noqa: DOC502  # raised by _h1_squares

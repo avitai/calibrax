@@ -54,10 +54,12 @@ and uses semantic versioning while the public API stabilizes.
     (or `(log scale_b - log scale_a) I`), avoiding absolute `eps` clamping across
     asymmetric factor pairs `(1e-9, 1)`, `(1, 1e9)`, and `(1e-30, 1e30)` with finite
     gradients.
-  - `per_sample_relative_h1` and `relative_h1_error`: delegate to `relative_l2_norm_ratio`
-    on the concatenated (optionally quadrature-weighted) field and gradient vector so
-    `1e-30..1e30` scales stay accurate, tiny targets (`1e-25`) do not underflow to `0.0`,
-    and zero targets return `NaN` with exact zero gradient (matching `per_sample_relative_l2`).
+  - `per_sample_relative_h1` and `relative_h1_error`: delegate uniform weights to
+    `relative_l2_norm_ratio` on the concatenated field and gradient vector and keep explicit
+    quadrature weights (including signed rules with negative weights) inside
+    `pow2_divisor`-rescaled quadratic sums so `1e-30..1e30` scales stay accurate, tiny
+    targets (`1e-25`) do not underflow to `0.0`, and zero or non-positive target integrals
+    return `NaN` with exact zero gradient (matching `per_sample_relative_l2`).
   - `frechet_feature_distance`: subtract `mean(real)` from both matrices before two-pass
     mean/QR computation so offsets up to `1e6` preserve both value and gradient accuracy.
   - `relative_absolute_error` and `macro_relative_absolute_error`: apply a second
