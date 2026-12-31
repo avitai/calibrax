@@ -18,6 +18,7 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
+from substrax.math import scaled_norm
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
@@ -151,7 +152,7 @@ def euclidean_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:  # noqa: DOC502
     """
 
     def _single(x: jax.Array, y: jax.Array) -> jax.Array:
-        return safe_norm(x - y)
+        return scaled_norm(x - y)
 
     return _batch_or_single(a, b, _single)
 
@@ -267,8 +268,17 @@ def mahalanobis_distance(  # noqa: DOC502  # raised by _prepare_arrays
     def _single(x: jax.Array, y: jax.Array, *, prec: jax.Array | None = None) -> jax.Array:
         diff = x - y
         if prec is None:
-            return safe_norm(diff)
-        return safe_root(jnp.dot(diff, jnp.dot(prec, diff)))
+            return scaled_norm(diff)
+        d_scale = pow2_divisor(jnp.max(jnp.abs(diff)))
+        p_scale = pow2_divisor(jnp.max(jnp.abs(prec)))
+        d_unit = diff / d_scale
+        p_unit = prec / p_scale
+        quad = jnp.dot(
+            d_unit,
+            jnp.dot(p_unit, d_unit, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        return safe_root(quad) * (d_scale * safe_root(p_scale))
 
     # The shared helper, rather than a second copy of its dispatch: it takes the keyword
     # through, and with it comes the shape check every other distance here gets.
@@ -332,7 +342,11 @@ def minkowski_distance(a: ArrayLike, b: ArrayLike, *, p: float = 2.0) -> jax.Arr
     """
 
     def _single(x: jax.Array, y: jax.Array, *, p: float = 2.0) -> jax.Array:
-        return safe_root(jnp.sum(jnp.abs(x - y) ** p), order=p)
+        diff = x - y
+        if p == 2.0:  # noqa: PLR2004
+            return scaled_norm(diff)
+        scale = pow2_divisor(jnp.max(jnp.abs(diff)))
+        return safe_root(jnp.sum((jnp.abs(diff) / scale) ** p), order=p) * scale
 
     return _batch_or_single(a, b, _single, p=p)
 
@@ -551,13 +565,13 @@ def randers_distance(
         msg = f"magnitude must lie in [0, 1) for a positive Randers distance, got {magnitude}"
         raise ValueError(msg)
     direction_arr = jnp.asarray(direction)
-    norm = safe_norm(direction_arr)
+    norm = scaled_norm(direction_arr)
     has_direction = norm > 0.0
     unit = jnp.where(has_direction, direction_arr / jnp.where(has_direction, norm, 1.0), 0.0)
     drift = magnitude * unit
 
     def _single(x: jax.Array, y: jax.Array) -> jax.Array:
         diff = y - x
-        return safe_norm(diff) + jnp.dot(drift, diff)
+        return scaled_norm(diff) + jnp.dot(drift, diff, precision=jax.lax.Precision.HIGHEST)
 
     return _batch_or_single(a, b, _single)

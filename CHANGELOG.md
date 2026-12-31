@@ -20,6 +20,18 @@ and uses semantic versioning while the public API stabilizes.
   symmetric, scale-invariant, and differentiable at identical frames (registered under
   `domain="audio"` with `is_symmetric=True`) (#160).
 
+### Fixed
+
+- `calibrax.metrics`: scaled norm-type metrics by `substrax.math.pow2_divisor` /
+  `substrax.math.scaled_norm` so float32 values and gradients remain accurate across
+  `1e-30..1e30` without underflowing to `0` or overflowing to `inf` (`rmse`,
+  `per_sample_h1_error`, `h1_error`, `euclidean_distance`, `minkowski_distance`,
+  `mahalanobis_distance`, `randers_distance`, `spectral_distance`, `stiefel_distance`,
+  `earth_movers_distance`, and `sliced_wasserstein`), documented that
+  `chi_squared_divergence` requires discrete probability distributions summing to 1, and
+  added registry-wide degree-1 scale-homogeneity conformance tests in
+  `tests/metrics/test_registry_conformance.py` (#167).
+
 ### Breaking
 
 - `calibrax.metrics.functional.graph.resistance_distance`: replaced the Laplacian

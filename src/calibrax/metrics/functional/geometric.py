@@ -19,7 +19,12 @@ import numpy as np
 from jax.typing import ArrayLike
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
-from substrax.math import as_bool_mask, safe_norm, sanitize_masked_nonfinite, scaled_norm
+from substrax.math import (
+    as_bool_mask,
+    pow2_divisor,
+    sanitize_masked_nonfinite,
+    scaled_norm,
+)
 
 from calibrax.metrics._utils import (
     _promote_working_float,
@@ -152,19 +157,24 @@ def earth_movers_distance(x: ArrayLike, y: ArrayLike, *, p: float = 2.0) -> jax.
     if x_arr.ndim != _POINT_SET_NDIM or x_arr.shape != y_arr.shape:
         msg = f"point sets must share one (n_points, n_features) shape, got {x_arr.shape} and {y_arr.shape}"
         raise ValueError(msg)
+    scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(x_arr)), jnp.max(jnp.abs(y_arr))))
+    x_scaled = x_arr / scale
+    y_scaled = y_arr / scale
     columns = jax.pure_callback(
         functools.partial(_optimal_matching, p=p),
         jax.ShapeDtypeStruct(x_arr.shape[:1], jnp.int32),
-        jax.lax.stop_gradient(x_arr),
-        jax.lax.stop_gradient(y_arr),
+        jax.lax.stop_gradient(x_scaled),
+        jax.lax.stop_gradient(y_scaled),
         vmap_method="broadcast_all",
     )
-    difference = x_arr - y_arr[columns]
+    difference = x_scaled - y_scaled[columns]
+    d_scale = pow2_divisor(jnp.max(jnp.abs(difference)))
+    d_unit = difference / d_scale
     if p == _SQUARED_ORDER:
-        cost = jnp.sum(jnp.square(difference), axis=-1)
+        cost = jnp.sum(jnp.square(d_unit), axis=-1)
     else:
-        cost = safe_norm(difference, axis=-1) ** jnp.asarray(p, dtype=x_arr.dtype)
-    return safe_root(jnp.mean(cost), order=p)
+        cost = scaled_norm(d_unit, axis=-1) ** jnp.asarray(p, dtype=x_arr.dtype)
+    return safe_root(jnp.mean(cost), order=p) * (d_scale * scale)
 
 
 def directed_hausdorff(set_a: ArrayLike, set_b: ArrayLike) -> jax.Array:

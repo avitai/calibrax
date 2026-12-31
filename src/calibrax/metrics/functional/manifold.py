@@ -32,10 +32,23 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from substrax.math import matrix_inv_sqrtm, matrix_log_spd, pow2_divisor, working_float_dtype
+from substrax.math import (
+    matrix_inv_sqrtm,
+    matrix_log_spd,
+    pow2_divisor,
+    scaled_norm,
+    working_float_dtype,
+)
 from substrax.solver import nan_when_false
 
-from calibrax.metrics._utils import _EPSILON, _prepare_arrays, safe_asinh, safe_norm, safe_root
+from calibrax.metrics._utils import (
+    _EPSILON,
+    _prepare_arrays,
+    _promote_working_float,
+    safe_asinh,
+    safe_norm,
+    safe_root,
+)
 from calibrax.metrics.functional._hyperboloid import hyperboloid_haversine_distance
 
 
@@ -332,10 +345,9 @@ def stiefel_distance(u: ArrayLike, v: ArrayLike) -> jax.Array:
         >>> stiefel_distance(u, u)
         0.0
     """
-    u = jnp.asarray(u, dtype=jnp.float32)
-    v = jnp.asarray(v, dtype=jnp.float32)
+    u_arr, v_arr = _promote_working_float(jnp.asarray(u), jnp.asarray(v))
 
-    return safe_norm(u - v)
+    return scaled_norm(u_arr - v_arr)
 
 
 def _minkowski_square(v: jax.Array, timelike: int) -> jax.Array:

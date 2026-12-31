@@ -138,6 +138,8 @@ def hellinger_distance(p: ArrayLike, q: ArrayLike) -> jax.Array:
 def chi_squared_divergence(p: ArrayLike, q: ArrayLike) -> jax.Array:
     """Pearson chi-squared divergence: ``sum((p - q)^2 / q)``.
 
+    Defined on discrete probability distributions on the simplex (non-negative
+    vectors summing to 1); unnormalized counts or histograms are not supported.
     NOT symmetric. Sensitive to q near zero.
 
     Note:
@@ -146,8 +148,8 @@ def chi_squared_divergence(p: ArrayLike, q: ArrayLike) -> jax.Array:
         Not symmetric. Uses safe_divide for numerical stability.
 
     Args:
-        p: Observed distribution.
-        q: Expected distribution.
+        p: Observed discrete probability distribution (sums to 1).
+        q: Expected discrete probability distribution (sums to 1).
 
     Returns:
         Chi-squared divergence as a scalar value.
@@ -1661,16 +1663,24 @@ def sliced_wasserstein(
         directions_key, (num_projections, x_arr.shape[1]), dtype=jnp.float32
     ).astype(x_arr.dtype)
     directions = directions / jnp.linalg.norm(directions, axis=1, keepdims=True)
-    origin = x_arr.dtype.type(0.5) * (
-        jnp.mean(x_arr, axis=0, keepdims=True) + jnp.mean(y_arr, axis=0, keepdims=True)
+    half = x_arr.dtype.type(0.5)
+    origin = half * jnp.mean(x_arr, axis=0, keepdims=True) + half * jnp.mean(
+        y_arr, axis=0, keepdims=True
     )
     x_shifted = x_arr - origin
     y_shifted = y_arr - origin
+    scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(x_shifted)), jnp.max(jnp.abs(y_shifted))))
 
     # (n_samples, d) @ (d, num_projections): every projection at once, each column sorted.
-    proj_x = jnp.sort(x_shifted @ directions.T, axis=0)
-    proj_y = jnp.sort(y_shifted @ directions.T, axis=0)
-    return safe_root(jnp.mean(jnp.abs(proj_x - proj_y) ** p), order=p)
+    proj_x = jnp.sort(
+        jnp.matmul(x_shifted / scale, directions.T, precision=jax.lax.Precision.HIGHEST),
+        axis=0,
+    )
+    proj_y = jnp.sort(
+        jnp.matmul(y_shifted / scale, directions.T, precision=jax.lax.Precision.HIGHEST),
+        axis=0,
+    )
+    return safe_root(jnp.mean(jnp.abs(proj_x - proj_y) ** p), order=p) * scale
 
 
 # The registry's fixed projection set: the registry calls metrics as ``fn(predictions,
