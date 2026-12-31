@@ -38,6 +38,8 @@ from calibrax.metrics.functional.divergence import wasserstein_1d
 _POINT_SET_NDIM = 2
 # Order 2 is the squared Euclidean cost, computed without a square root.
 _SQUARED_ORDER = 2.0
+# Stepping the order by 8x per assignment keeps matched costs above float64 underflow.
+_MATCH_ORDER_STEP = 8.0
 
 
 def chamfer_distance(set_a: ArrayLike, set_b: ArrayLike) -> jax.Array:
@@ -92,6 +94,28 @@ def earth_movers_distance_1d(a: ArrayLike, b: ArrayLike) -> jax.Array:
     return wasserstein_1d(a, b)
 
 
+def _match_cost_matrix(dist: np.ndarray, p: float) -> np.ndarray:
+    """Solve minimum-cost assignment for ``dist**p`` without underflowing matched distances.
+
+    Starts from an assignment at ``min(p, 8)`` and raises the order by at most ``8x`` per step,
+    rescaling by the largest *matched* distance of the previous step and capping unmatched ratios
+    at ``(2 * count) ** (1 / order)``. Because the previous matching costs at most ``count`` after
+    scaling by its largest distance, no pair capped at ``2 * count`` can enter the optimum, while
+    the optimal matched cost stays bounded away from float64 underflow.
+    """
+    count = dist.shape[0]
+    rows = np.arange(count)
+    order = min(p, _MATCH_ORDER_STEP)
+    max_dist = float(np.max(dist)) if dist.size > 0 else 0.0
+    columns = linear_sum_assignment((dist / (max_dist or 1.0)) ** order)[1]
+    while order < p:
+        order = min(p, _MATCH_ORDER_STEP * order)
+        largest = float(np.max(dist[rows, columns])) or 1.0
+        ratio = np.minimum(dist / largest, (2.0 * count) ** (1.0 / order))
+        columns = linear_sum_assignment(ratio**order)[1]
+    return columns
+
+
 def _optimal_matching(x: np.ndarray, y: np.ndarray, *, p: float) -> np.ndarray:
     """On the host: for each pair of point sets, the column matched to each row at minimum cost.
 
@@ -108,14 +132,12 @@ def _optimal_matching(x: np.ndarray, y: np.ndarray, *, p: float) -> np.ndarray:
     columns = np.empty((xs.shape[0], count), dtype=np.int32)
     for index, (x_set, y_set) in enumerate(zip(xs, ys, strict=True)):
         cost = cdist(x_set.astype(np.float64), y_set.astype(np.float64), "sqeuclidean")
-        if p != _SQUARED_ORDER:
-            dist = np.sqrt(cost)
-            max_dist = float(np.max(dist)) if dist.size > 0 else 0.0
-            cost = (dist / max_dist) ** p if np.isfinite(max_dist) and max_dist > 0.0 else dist**p
-        if np.all(np.isfinite(cost)):
+        if not np.all(np.isfinite(cost)):
+            columns[index] = np.arange(count)
+        elif p == _SQUARED_ORDER:
             columns[index] = linear_sum_assignment(cost)[1]
         else:
-            columns[index] = np.arange(count)
+            columns[index] = _match_cost_matrix(np.sqrt(cost), p)
     return columns.reshape((*batch, count))
 
 
