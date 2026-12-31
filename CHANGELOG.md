@@ -24,13 +24,14 @@ and uses semantic versioning while the public API stabilizes.
 
 - `calibrax.metrics.functional.graph.resistance_distance`: replaced the Laplacian
   `jnp.linalg.pinv` implementation with star-mesh (Schur complement) elimination on
-  non-negative edge conductances (Alfa, Xue & Ye 2002) followed by anchored direct
-  resistance back-substitution, preserving accuracy on long paths (128+ nodes), cycles,
-  and weakly connected clusters (both globally and intra-cluster), returning `jnp.inf`
-  between disconnected components with finite gradients within components, preserving
-  `float64` via `working_float_dtype`, returning `NaN` with zero gradient for non-finite
-  or negative off-diagonal weights, raising `ValueError` for non-square inputs, and
-  avoiding cuSOLVER `gesvdj` on CUDA (#168).
+  pre-scaled non-negative edge conductances (Alfa, Xue & Ye 2002) followed by anchored
+  direct resistance back-substitution via `substrax.control_flow.segmented_remat_scan`
+  (bounding reverse-mode gradient memory to `O(n^(5/2))`), preserving accuracy on long
+  paths (128+ nodes), cycles, weights across `1e-30..2e38`, and weakly connected clusters
+  (both globally and intra-cluster), returning `jnp.inf` between disconnected components
+  with finite gradients within components, preserving `float64` via `working_float_dtype`,
+  returning `NaN` with zero gradient for non-finite or negative off-diagonal weights,
+  raising `ValueError` for non-square inputs, and avoiding cuSOLVER `gesvdj` on CUDA (#168).
 - `calibrax.metrics`: populated `"scale"` and `"translation"` entries in
   `MetricProperties.invariances` across built-in registrations, added registry-wide
   float32 scale (`1e-30..1e30`) and translation (`1e2..1e6`) conformance and completeness
