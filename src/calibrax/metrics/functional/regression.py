@@ -25,7 +25,7 @@ from typing import Final
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from substrax.math import as_bool_mask, pow2_divisor
+from substrax.math import as_bool_mask, pow2_divisor, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import (
@@ -483,6 +483,25 @@ def relative_error(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # 
     return relative_l2_norm_ratio(p, t)
 
 
+@jax.jit(inline=True)
+def _explained_variance_core(predictions: jax.Array, targets: jax.Array) -> jax.Array:
+    """Compiled explained variance preserving power-of-two two-pass centring."""
+    p, t = _promote_working_float(predictions, targets)
+    dtype = t.dtype
+    one = dtype.type(1.0)
+    t_centered, _, t_divisor, t_const = _scaled_centered(t)
+    inv_divisor = one / t_divisor
+    diff_scaled = t * inv_divisor - p * inv_divisor
+    diff_centered, _, _, _ = _scaled_centered(
+        diff_scaled, divisor=one, is_constant=jnp.bool_(False)
+    )
+    res_var = jnp.mean(jnp.square(diff_centered))
+    tgt_var = jnp.mean(jnp.square(t_centered))
+    valid = (~t_const.reshape(())) & (tgt_var > dtype.type(0.0))
+    safe_tgt_var = jnp.where(valid, tgt_var, one)
+    return nan_when_false(valid, one - res_var / safe_tgt_var)
+
+
 def explained_variance(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
     """Explained variance score.
 
@@ -509,22 +528,10 @@ def explained_variance(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
     Raises:
         ValueError: If shapes do not match.
     """
-    p, t = _promote_working_float(*_prepare_arrays(predictions, targets))
-    dtype = t.dtype
+    p, t = _prepare_arrays(predictions, targets)
     if t.size == 0:
-        return jnp.array(jnp.nan, dtype=dtype)
-    one = dtype.type(1.0)
-    t_centered, _, t_divisor, t_const = _scaled_centered(t)
-    inv_divisor = one / t_divisor
-    diff_scaled = t * inv_divisor - p * inv_divisor
-    diff_centered, _, _, _ = _scaled_centered(
-        diff_scaled, divisor=one, is_constant=jnp.bool_(False)
-    )
-    res_var = jnp.mean(jnp.square(diff_centered))
-    tgt_var = jnp.mean(jnp.square(t_centered))
-    valid = (~t_const.reshape(())) & (tgt_var > dtype.type(0.0))
-    safe_tgt_var = jnp.where(valid, tgt_var, one)
-    return nan_when_false(valid, one - res_var / safe_tgt_var)
+        return jnp.array(jnp.nan, dtype=working_float_dtype(p.dtype, t.dtype))
+    return _explained_variance_core(p, t)
 
 
 def max_error(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays

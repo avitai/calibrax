@@ -22,6 +22,16 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics`: moved the array computation of `r_squared`
+  (`coefficient_of_determination`), `pearson_correlation`, `concordance_correlation`,
+  `explained_variance`, `skewness`, `autocorrelation`, `correlation_preservation`,
+  `seismic_cross_correlation_misfit`, and the clustering internal metrics
+  (`silhouette_score`, `calinski_harabasz_score`, `davies_bouldin_score`) under
+  `@jax.jit(inline=True)` helpers (keeping input conversion, shape checks, empty-input
+  handling, and masked/weighted `substitute_excluded` guards outside), eliminating eager
+  Python-level JAX dispatch overhead while keeping the scale-, offset-, and
+  constant-input-safe two-pass formulas intact and adding a single-dispatch eager cost
+  regression test in `tests/metrics/test_eager_cost.py` (#175).
 - `calibrax.metrics`: scaled norm-type metrics by `substrax.math.pow2_divisor` /
   `substrax.math.scaled_norm` and a shared max-magnitude `scaled_lp_norm` helper so float32
   values and gradients remain accurate across `1e-30..1e30` and high orders `p` without

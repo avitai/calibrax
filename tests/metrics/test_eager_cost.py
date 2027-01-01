@@ -24,6 +24,11 @@ import numpy as np
 import pytest
 from substrax.testing import by_package, counted_calls
 
+from calibrax.metrics.functional.clustering import (
+    calinski_harabasz_score,
+    davies_bouldin_score,
+    silhouette_score,
+)
 from calibrax.metrics.functional.forecasting import (
     energy_score,
     ensemble_ranked_probability_score,
@@ -34,18 +39,24 @@ from calibrax.metrics.functional.forecasting import (
 from calibrax.metrics.functional.regression import (
     charbonnier_loss,
     crps,
+    explained_variance,
     huber_loss,
     mae,
     mean_error,
     mse,
+    per_sample_relative_l2,
     r_squared,
     r_squared_adjusted,
     relative_l2_error,
 )
+from calibrax.metrics.functional.seismic import seismic_cross_correlation_misfit
 from calibrax.metrics.functional.statistical import (
+    autocorrelation,
     concordance_correlation,
+    correlation_preservation,
     kendall_tau,
     pearson_correlation,
+    skewness,
     spearman_rank_correlation,
 )
 from tests.metrics.test_shape_validation import (
@@ -198,3 +209,65 @@ def test_a_mask_alone_runs_no_finiteness_test(
     assert _counts(weighted, isfinite=_isfinite)["isfinite"] > 0, (
         f"{name} with weights no longer guards a non-finite value at a zero weight"
     )
+
+
+def _pjit_calls(callee: object, argument: object) -> int:
+    del argument
+    return int(type(callee).__name__ == "PjitFunction")
+
+
+def _primitive_binds(callee: object, argument: object) -> int:
+    del argument
+    return int(
+        getattr(callee, "__name__", "") == "bind"
+        and "Primitive" in getattr(callee, "__qualname__", "")
+    )
+
+
+_P_JAX = jnp.asarray(_P)
+_T_JAX = jnp.asarray(_T)
+_FIELD_P_JAX = jnp.asarray(_FIELD_P)
+_FIELD_T_JAX = jnp.asarray(_FIELD_T)
+_SERIES_JAX = jnp.asarray(_RNG.normal(size=(4, 16, 3)).astype(np.float32))
+_CLUSTER_LABELS_JAX = jnp.asarray(_RNG.integers(0, 3, size=16, dtype=np.int32))
+
+#: Unweighted metrics whose array work must fuse into one compiled dispatch on eager calls.
+_SINGLE_DISPATCH_UNWEIGHTED: list[tuple[str, Callable[[], object]]] = [
+    ("per_sample_relative_l2", lambda: per_sample_relative_l2(_FIELD_P_JAX, _FIELD_T_JAX)),
+    ("r_squared", lambda: r_squared(_P_JAX, _T_JAX)),
+    ("pearson_correlation", lambda: pearson_correlation(_P_JAX, _T_JAX)),
+    ("concordance_correlation", lambda: concordance_correlation(_P_JAX, _T_JAX)),
+    ("explained_variance", lambda: explained_variance(_P_JAX, _T_JAX)),
+    ("skewness", lambda: skewness(_P_JAX)),
+    ("autocorrelation", lambda: autocorrelation(_SERIES_JAX, max_lag=4)),
+    ("correlation_preservation", lambda: correlation_preservation(_FIELD_P_JAX, _FIELD_T_JAX)),
+    (
+        "seismic_cross_correlation_misfit",
+        lambda: seismic_cross_correlation_misfit(_P_JAX, _T_JAX),
+    ),
+    (
+        "silhouette_score",
+        lambda: silhouette_score(_FIELD_P_JAX, _CLUSTER_LABELS_JAX, num_clusters=3),
+    ),
+    (
+        "calinski_harabasz_score",
+        lambda: calinski_harabasz_score(_FIELD_P_JAX, _CLUSTER_LABELS_JAX, num_clusters=3),
+    ),
+    (
+        "davies_bouldin_score",
+        lambda: davies_bouldin_score(_FIELD_P_JAX, _CLUSTER_LABELS_JAX, num_clusters=3),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "call"),
+    _SINGLE_DISPATCH_UNWEIGHTED,
+    ids=[case[0] for case in _SINGLE_DISPATCH_UNWEIGHTED],
+)
+def test_unweighted_eager_call_dispatches_one_compiled_kernel(
+    name: str, call: Callable[[], object]
+) -> None:
+    """An unweighted eager call dispatches one compiled function and zero bare primitives."""
+    found = _counts(call, pjit=_pjit_calls, prim_bind=_primitive_binds)
+    assert found == {"pjit": 1, "prim_bind": 0}, f"{name}: {found}"

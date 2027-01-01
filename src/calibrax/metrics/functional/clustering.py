@@ -19,6 +19,8 @@ Registered with ``domain="clustering"`` and ``signature=MetricSignature.FEATURES
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax.scipy.special import betaln
@@ -358,6 +360,37 @@ def _scale_features(features: ArrayLike) -> tuple[jax.Array, jax.Array]:
     return centered, all_finite
 
 
+@jax.jit(inline=True)
+def _silhouette_from_masks(features: jax.Array, masks: jax.Array, sizes: jax.Array) -> jax.Array:
+    """Compiled silhouette score from raw features and precomputed cluster masks."""
+    feats, all_finite = _scale_features(features)
+    dtype = feats.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    masks_f = masks.astype(dtype)
+    sizes_f = sizes.astype(dtype)
+    own = masks_f.T  # (n, k)
+    to_cluster = _pairwise_distances(feats) @ own  # summed distance to each cluster, (n, k)
+
+    own_size = own @ sizes_f
+    alone = own_size <= one
+    a = jnp.sum(to_cluster * own, axis=1) / jnp.where(alone, one, own_size - one)
+    other = (own == zero) & (sizes_f[None, :] > zero)
+    mean_to_other = to_cluster / jnp.where(sizes_f > zero, sizes_f, one)[None, :]
+    b = jnp.min(jnp.where(other, mean_to_other, jnp.asarray(jnp.inf, dtype=dtype)), axis=1)
+    spread = jnp.maximum(a, b)
+    is_zero = spread == zero
+    silhouettes = jnp.where(alone | is_zero, zero, (b - a) / jnp.where(is_zero, one, spread))
+    return nan_when_false(all_finite, jnp.mean(silhouettes))
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("num_clusters",))
+def _silhouette_compiled(features: jax.Array, labels: jax.Array, num_clusters: int) -> jax.Array:
+    """Compiled silhouette score when ``num_clusters`` is statically known."""
+    masks, sizes = label_masks(labels, num_clusters)
+    return _silhouette_from_masks(features, masks, sizes)
+
+
 def silhouette_score(
     features: ArrayLike, labels: ArrayLike, *, num_clusters: int | None = None
 ) -> jax.Array:
@@ -384,26 +417,12 @@ def silhouette_score(
         >>> silhouette_score(features, labels)  # Close to 1.0
         ...
     """
-    feats, all_finite = _scale_features(features)
-    dtype = feats.dtype
-    zero = dtype.type(0.0)
-    one = dtype.type(1.0)
-    masks, sizes = label_masks(labels, num_clusters)
-    masks = masks.astype(dtype)
-    sizes = sizes.astype(dtype)
-    own = masks.T  # (n, k)
-    to_cluster = _pairwise_distances(feats) @ own  # summed distance to each cluster, (n, k)
-
-    own_size = own @ sizes
-    alone = own_size <= one
-    a = jnp.sum(to_cluster * own, axis=1) / jnp.where(alone, one, own_size - one)
-    other = (own == zero) & (sizes[None, :] > zero)
-    mean_to_other = to_cluster / jnp.where(sizes > zero, sizes, one)[None, :]
-    b = jnp.min(jnp.where(other, mean_to_other, jnp.asarray(jnp.inf, dtype=dtype)), axis=1)
-    spread = jnp.maximum(a, b)
-    is_zero = spread == zero
-    silhouettes = jnp.where(alone | is_zero, zero, (b - a) / jnp.where(is_zero, one, spread))
-    return nan_when_false(all_finite, jnp.mean(silhouettes))
+    features_arr = jnp.asarray(features)
+    labels_arr = jnp.asarray(labels)
+    if num_clusters is not None:
+        return _silhouette_compiled(features_arr, labels_arr, num_clusters)
+    masks, sizes = label_masks(labels_arr, None)
+    return _silhouette_from_masks(features_arr, masks, sizes)
 
 
 def _centroids(features: jax.Array, masks: jax.Array, sizes: jax.Array) -> jax.Array:
@@ -411,6 +430,37 @@ def _centroids(features: jax.Array, masks: jax.Array, sizes: jax.Array) -> jax.A
     zero = features.dtype.type(0.0)
     one = features.dtype.type(1.0)
     return (masks @ features) / jnp.where(sizes > zero, sizes, one)[:, None]
+
+
+@jax.jit(inline=True)
+def _calinski_harabasz_from_masks(
+    features: jax.Array, masks: jax.Array, sizes: jax.Array
+) -> jax.Array:
+    """Compiled Calinski-Harabasz index from raw features and precomputed cluster masks."""
+    feats, all_finite = _scale_features(features)
+    dtype = feats.dtype
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    masks_f = masks.astype(dtype)
+    sizes_f = sizes.astype(dtype)
+    n = dtype.type(feats.shape[0])
+    k = jnp.sum(sizes_f > zero).astype(dtype)
+    centroids = _centroids(feats, masks_f, sizes_f)
+    between = jnp.sum(sizes_f * jnp.sum((centroids - jnp.mean(feats, axis=0)) ** 2, axis=1))
+    within = jnp.sum((feats - masks_f.T @ centroids) ** 2)
+    is_zero = within == zero
+    safe_within = jnp.where(is_zero, one, within)
+    score = jnp.where(is_zero, one, between * (n - k) / (safe_within * (k - one)))
+    return nan_when_false(all_finite, score)
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("num_clusters",))
+def _calinski_harabasz_compiled(
+    features: jax.Array, labels: jax.Array, num_clusters: int
+) -> jax.Array:
+    """Compiled Calinski-Harabasz index when ``num_clusters`` is statically known."""
+    masks, sizes = label_masks(labels, num_clusters)
+    return _calinski_harabasz_from_masks(features, masks, sizes)
 
 
 def calinski_harabasz_score(
@@ -439,22 +489,51 @@ def calinski_harabasz_score(
         >>> calinski_harabasz_score(features, labels)  # Large value
         ...
     """
+    features_arr = jnp.asarray(features)
+    labels_arr = jnp.asarray(labels)
+    if num_clusters is not None:
+        return _calinski_harabasz_compiled(features_arr, labels_arr, num_clusters)
+    masks, sizes = label_masks(labels_arr, None)
+    return _calinski_harabasz_from_masks(features_arr, masks, sizes)
+
+
+@jax.jit(inline=True)
+def _davies_bouldin_from_masks(
+    features: jax.Array, masks: jax.Array, sizes: jax.Array
+) -> jax.Array:
+    """Compiled Davies-Bouldin index from raw features and precomputed cluster masks."""
     feats, all_finite = _scale_features(features)
     dtype = feats.dtype
     zero = dtype.type(0.0)
     one = dtype.type(1.0)
+    masks_f = masks.astype(dtype)
+    sizes_f = sizes.astype(dtype)
+    present = sizes_f > zero
+    centroids = _centroids(feats, masks_f, sizes_f)
+    to_own = safe_norm(feats - masks_f.T @ centroids, axis=1)  # each sample to its centroid
+    spread = (masks_f @ to_own) / jnp.where(present, sizes_f, one)
+    separation = _pairwise_distances(centroids)
+
+    # Pairs of distinct non-empty clusters, the diagonal excluded by index: under jit a
+    # centroid's distance to itself need not come out exactly 0.
+    pair = present[:, None] & present[None, :] & ~jnp.eye(present.shape[0], dtype=bool)
+    apart = pair & (separation != zero)  # coinciding centroids add no ratio, as in scikit-learn
+    ratios = jnp.where(
+        apart, (spread[:, None] + spread[None, :]) / jnp.where(apart, separation, one), zero
+    )
+    worst = jnp.max(ratios, axis=1)
+    score = jnp.sum(jnp.where(present, worst, zero)) / jnp.sum(present).astype(dtype)
+    degenerate = jnp.all(jnp.where(present, spread, zero) == zero) | ~jnp.any(apart)
+    return nan_when_false(all_finite, jnp.where(degenerate, zero, score))
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("num_clusters",))
+def _davies_bouldin_compiled(
+    features: jax.Array, labels: jax.Array, num_clusters: int
+) -> jax.Array:
+    """Compiled Davies-Bouldin index when ``num_clusters`` is statically known."""
     masks, sizes = label_masks(labels, num_clusters)
-    masks = masks.astype(dtype)
-    sizes = sizes.astype(dtype)
-    n = dtype.type(feats.shape[0])
-    k = jnp.sum(sizes > zero).astype(dtype)
-    centroids = _centroids(feats, masks, sizes)
-    between = jnp.sum(sizes * jnp.sum((centroids - jnp.mean(feats, axis=0)) ** 2, axis=1))
-    within = jnp.sum((feats - masks.T @ centroids) ** 2)
-    is_zero = within == zero
-    safe_within = jnp.where(is_zero, one, within)
-    score = jnp.where(is_zero, one, between * (n - k) / (safe_within * (k - one)))
-    return nan_when_false(all_finite, score)
+    return _davies_bouldin_from_masks(features, masks, sizes)
 
 
 def davies_bouldin_score(
@@ -483,27 +562,9 @@ def davies_bouldin_score(
         >>> davies_bouldin_score(features, labels)  # Close to 0
         ...
     """
-    feats, all_finite = _scale_features(features)
-    dtype = feats.dtype
-    zero = dtype.type(0.0)
-    one = dtype.type(1.0)
-    masks, sizes = label_masks(labels, num_clusters)
-    masks = masks.astype(dtype)
-    sizes = sizes.astype(dtype)
-    present = sizes > zero
-    centroids = _centroids(feats, masks, sizes)
-    to_own = safe_norm(feats - masks.T @ centroids, axis=1)  # each sample to its centroid
-    spread = (masks @ to_own) / jnp.where(present, sizes, one)
-    separation = _pairwise_distances(centroids)
-
-    # Pairs of distinct non-empty clusters, the diagonal excluded by index: under jit a
-    # centroid's distance to itself need not come out exactly 0.
-    pair = present[:, None] & present[None, :] & ~jnp.eye(present.shape[0], dtype=bool)
-    apart = pair & (separation != zero)  # coinciding centroids add no ratio, as in scikit-learn
-    ratios = jnp.where(
-        apart, (spread[:, None] + spread[None, :]) / jnp.where(apart, separation, one), zero
-    )
-    worst = jnp.max(ratios, axis=1)
-    score = jnp.sum(jnp.where(present, worst, zero)) / jnp.sum(present).astype(dtype)
-    degenerate = jnp.all(jnp.where(present, spread, zero) == zero) | ~jnp.any(apart)
-    return nan_when_false(all_finite, jnp.where(degenerate, zero, score))
+    features_arr = jnp.asarray(features)
+    labels_arr = jnp.asarray(labels)
+    if num_clusters is not None:
+        return _davies_bouldin_compiled(features_arr, labels_arr, num_clusters)
+    masks, sizes = label_masks(labels_arr, None)
+    return _davies_bouldin_from_masks(features_arr, masks, sizes)

@@ -184,6 +184,18 @@ def _ncc_misfit_trace(target: jax.Array, prediction: jax.Array) -> jax.Array:
     return jnp.where(jnp.all(target == prediction), zero, misfit)
 
 
+@jax.jit(inline=True)
+def _ncc_misfit_core(pred_raw: jax.Array, target_raw: jax.Array) -> jax.Array:
+    """Compiled trace-averaged normalized cross-correlation misfit."""
+    work_dtype = working_float_dtype(pred_raw.dtype, target_raw.dtype)
+    pred = pred_raw if pred_raw.dtype == work_dtype else pred_raw.astype(work_dtype)
+    target = target_raw if target_raw.dtype == work_dtype else target_raw.astype(work_dtype)
+    n_time = pred.shape[-1]
+    return jnp.mean(
+        jax.vmap(_ncc_misfit_trace)(target.reshape(-1, n_time), pred.reshape(-1, n_time))
+    )
+
+
 def seismic_cross_correlation_misfit(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:  # noqa: DOC502  # raised by _prepare_arrays
     """Normalized cross-correlation misfit: ``1 - max`` NCC for each trace, then the mean.
 
@@ -217,8 +229,11 @@ def seismic_cross_correlation_misfit(predictions: ArrayLike, targets: ArrayLike)
         >>> float(seismic_cross_correlation_misfit(d, d))
         0.0
     """
-    pred, target = _inexact_traces(predictions, targets)
-    return jnp.mean(jax.vmap(_ncc_misfit_trace)(target, pred))
+    pred, target = _prepare_arrays(predictions, targets)
+    if pred.ndim < 1 or pred.shape[-1] < 1:
+        msg = f"Seismic gathers require at least 1 time sample, got shape {pred.shape}"
+        raise ValueError(msg)
+    return _ncc_misfit_core(pred, target)
 
 
 def seismic_velocity_ssim_misfit(
