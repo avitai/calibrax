@@ -386,6 +386,31 @@ class TestAutocorrelation:
         result = autocorrelation(jnp.ones((2, 16, 3)), max_lag=4)
         assert bool(jnp.all(jnp.isfinite(result)))
 
+    def test_added_lags_do_not_recompute_centred_series(self) -> None:
+        """Each added lag multiplies and sums the already-centred series (~2 FLOPs/element)."""
+        shape = (1, 1000, 10)
+        aval = jax.ShapeDtypeStruct(shape, jnp.float32)
+
+        def compiled_flops(max_lag: int) -> float:
+            analysis = (
+                jax.jit(lambda x: autocorrelation(x, max_lag=max_lag))
+                .lower(aval)
+                .compile()
+                .cost_analysis()
+            )
+            entry = analysis[0] if isinstance(analysis, list) else analysis
+            assert isinstance(entry, dict)
+            return float(entry["flops"])
+
+        flops_4 = compiled_flops(4)
+        flops_8 = compiled_flops(8)
+        added_per_element_per_lag = (flops_8 - flops_4) / (4 * 1000 * 10)
+        # Multiply + add per lag is ~2 FLOPs/element; recomputing two-pass centring costs ~10.
+        assert added_per_element_per_lag < 4.0, (
+            f"Expected < 4 FLOPs/element per added lag, got {added_per_element_per_lag:.2f} "
+            f"(flops_4={flops_4:.0f}, flops_8={flops_8:.0f})"
+        )
+
 
 class TestSkewness:
     """Tests for skewness."""
