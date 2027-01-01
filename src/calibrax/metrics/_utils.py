@@ -88,6 +88,15 @@ def _scaled_centered(
     both ``divisor`` and ``is_constant`` are already known by the caller, no min/max
     pass is performed.
 
+    Keeping both the min/max scaling pass and the second centring pass adds compiled CPU
+    cost over a single-pass unscaled mean (measured on ``r_squared`` with
+    ``compare_calls``, CPU float32 ``jit``: 19.9 us vs 11.9 us at 10,000 elements and
+    1,191 us vs 208 us at 1,000,000 elements), because dropping the second centring pass
+    degrades float32 variance relative error by 267x (1.36e-8 to 3.63e-6) and skewness
+    absolute error by 54,000x (1.05e-7 to 5.70e-3) on ``0.3 + 1e-5 * N(0, 1)`` at
+    1,000,000 elements, while dropping the min/max pass loses overflow/underflow scaling
+    and exact constancy detection.
+
     Args:
         values: Floating-point array (already substituted for excluded elements if
             ``weights`` is provided).
@@ -605,6 +614,41 @@ def nan_when_empty(value: jax.Array, weights: jax.Array) -> jax.Array:
     return nan_when_false(jnp.sum(weights) > 0.0, value)
 
 
+@jax.jit(inline=True)
+def _unweighted_r_squared(predictions: jax.Array, targets: jax.Array) -> jax.Array:
+    """Compiled unweighted coefficient of determination preserving two-pass scaling."""
+    dtype = working_float_dtype(predictions.dtype, targets.dtype)
+    p = predictions if predictions.dtype == dtype else predictions.astype(dtype)
+    t = targets if targets.dtype == dtype else targets.astype(dtype)
+    one = dtype.type(1.0)
+    t_centered, _, t_divisor, t_const = _scaled_centered(t)
+    inv_divisor = one / t_divisor
+    diff_scaled = p * inv_divisor - t * inv_divisor
+    ss_res = jnp.mean(jnp.square(diff_scaled))
+    ss_tot = jnp.mean(jnp.square(t_centered))
+    valid = (~t_const.reshape(())) & (ss_tot > dtype.type(0.0))
+    safe_tot = jnp.where(valid, ss_tot, one)
+    return nan_when_false(valid, one - ss_res / safe_tot)
+
+
+@jax.jit(inline=True)
+def _weighted_r_squared(p: jax.Array, t: jax.Array, w: jax.Array) -> jax.Array:
+    """Compiled weighted coefficient of determination after excluded substitution."""
+    dtype = t.dtype
+    one = dtype.type(1.0)
+    w_s, w_sum, has_weight = _normalize_weights(w)
+    t_centered, _, t_divisor, t_const = _scaled_centered(
+        t, weights=w_s, weight_sum=w_sum, has_weight=has_weight
+    )
+    inv_divisor = one / t_divisor
+    diff_scaled = p * inv_divisor - t * inv_divisor
+    ss_res = jnp.sum(w_s * jnp.square(diff_scaled))
+    ss_tot = jnp.sum(w_s * jnp.square(t_centered))
+    valid = has_weight & (~t_const.reshape(())) & (ss_tot > dtype.type(0.0))
+    safe_tot = jnp.where(valid, ss_tot, one)
+    return nan_when_false(valid, one - ss_res / safe_tot)
+
+
 def coefficient_of_determination(
     predictions: jax.Array,
     targets: jax.Array,
@@ -667,37 +711,19 @@ def coefficient_of_determination(
     Returns:
         The coefficient of determination as a scalar array.
     """
+    if mask is None and weights is None:
+        if targets.size == 0:
+            return jnp.array(jnp.nan, dtype=working_float_dtype(predictions.dtype, targets.dtype))
+        return _unweighted_r_squared(predictions, targets)
     dtype = working_float_dtype(predictions.dtype, targets.dtype)
     p = predictions if predictions.dtype == dtype else predictions.astype(dtype)
     t = targets if targets.dtype == dtype else targets.astype(dtype)
-    one = dtype.type(1.0)
-    if mask is None and weights is None:
-        if t.size == 0:
-            return jnp.array(jnp.nan, dtype=dtype)
-        t_centered, _, t_divisor, t_const = _scaled_centered(t)
-        inv_divisor = one / t_divisor
-        diff_scaled = p * inv_divisor - t * inv_divisor
-        ss_res = jnp.mean(jnp.square(diff_scaled))
-        ss_tot = jnp.mean(jnp.square(t_centered))
-        valid = (~t_const.reshape(())) & (ss_tot > dtype.type(0.0))
-        safe_tot = jnp.where(valid, ss_tot, one)
-        return nan_when_false(valid, one - ss_res / safe_tot)
     w = sample_weights(mask, weights, t.shape, dtype=dtype)
     keep = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), t.shape)
     given = None if weights is None else w
     p = substitute_excluded(p, keep, given)
     t = substitute_excluded(t, keep, given)
-    w_s, w_sum, has_weight = _normalize_weights(w)
-    t_centered, _, t_divisor, t_const = _scaled_centered(
-        t, weights=w_s, weight_sum=w_sum, has_weight=has_weight
-    )
-    inv_divisor = one / t_divisor
-    diff_scaled = p * inv_divisor - t * inv_divisor
-    ss_res = jnp.sum(w_s * jnp.square(diff_scaled))
-    ss_tot = jnp.sum(w_s * jnp.square(t_centered))
-    valid = has_weight & (~t_const.reshape(())) & (ss_tot > dtype.type(0.0))
-    safe_tot = jnp.where(valid, ss_tot, one)
-    return nan_when_false(valid, one - ss_res / safe_tot)
+    return _weighted_r_squared(p, t, w)
 
 
 def substitute_excluded(

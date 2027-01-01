@@ -16,6 +16,8 @@ its implementation with ``r_squared``, so both live in
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax.scipy.stats import rankdata
@@ -37,6 +39,26 @@ from calibrax.metrics._utils import (
     substitute_excluded,
 )
 from calibrax.statistics.ranks import midranks
+
+
+@jax.jit(inline=True)
+def _unweighted_pearson(a_raw: jax.Array, b_raw: jax.Array) -> jax.Array:
+    """Compiled unweighted Pearson r preserving power-of-two two-pass centring."""
+    out_dtype = working_float_dtype(a_raw.dtype, b_raw.dtype)
+    a_flat = a_raw.ravel()
+    b_flat = b_raw.ravel()
+    a_arr = a_flat if a_flat.dtype == out_dtype else a_flat.astype(out_dtype)
+    b_arr = b_flat if b_flat.dtype == out_dtype else b_flat.astype(out_dtype)
+    a_centered, _, _, a_const = _scaled_centered(a_arr)
+    b_centered, _, _, b_const = _scaled_centered(b_arr)
+    ss_a = jnp.sum(jnp.square(a_centered))
+    ss_b = jnp.sum(jnp.square(b_centered))
+    cov = jnp.sum(a_centered * b_centered)
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    valid = (~a_const.reshape(())) & (~b_const.reshape(())) & (ss_a > zero) & (ss_b > zero)
+    safe_denom = jnp.where(valid, safe_root(ss_a) * safe_root(ss_b), one)
+    return nan_when_false(valid, cov / safe_denom)
 
 
 def pearson_correlation(
@@ -86,27 +108,18 @@ def pearson_correlation(
     """
     a_raw = jnp.asarray(a)
     b_raw = jnp.asarray(b)
+    if a_raw.size != b_raw.size:
+        raise ValueError(f"Shape mismatch: a has {a_raw.size} elements, b has {b_raw.size}")
+    if mask is None and weights is None:
+        if a_raw.size == 0:
+            return jnp.array(jnp.nan, dtype=working_float_dtype(a_raw.dtype, b_raw.dtype))
+        return _unweighted_pearson(a_raw, b_raw)
+
     out_dtype = working_float_dtype(a_raw.dtype, b_raw.dtype)
     a_flat = a_raw.ravel()
     b_flat = b_raw.ravel()
     a_arr = a_flat if a_flat.dtype == out_dtype else a_flat.astype(out_dtype)
     b_arr = b_flat if b_flat.dtype == out_dtype else b_flat.astype(out_dtype)
-    if a_arr.size != b_arr.size:
-        raise ValueError(f"Shape mismatch: a has {a_arr.size} elements, b has {b_arr.size}")
-    if mask is None and weights is None:
-        if a_arr.size == 0:
-            return jnp.array(jnp.nan, dtype=out_dtype)
-        a_centered, _, _, a_const = _scaled_centered(a_arr)
-        b_centered, _, _, b_const = _scaled_centered(b_arr)
-        ss_a = jnp.sum(jnp.square(a_centered))
-        ss_b = jnp.sum(jnp.square(b_centered))
-        cov = jnp.sum(a_centered * b_centered)
-        zero = out_dtype.type(0.0)
-        one = out_dtype.type(1.0)
-        valid = (~a_const.reshape(())) & (~b_const.reshape(())) & (ss_a > zero) & (ss_b > zero)
-        safe_denom = jnp.where(valid, safe_root(ss_a) * safe_root(ss_b), one)
-        return nan_when_false(valid, cov / safe_denom)
-
     # Fold the mask and weights at the input's own shape, then flatten alongside the data.
     # Broadcasting against the raveled shape instead would refuse a mask shaped like a
     # multi-dimensional input, which is the shape a caller naturally has.
@@ -120,6 +133,7 @@ def pearson_correlation(
     return _weighted_pearson(a_arr, b_arr, w)
 
 
+@jax.jit(inline=True)
 def _weighted_pearson(a: jax.Array, b: jax.Array, w: jax.Array) -> jax.Array:
     """The weighted Pearson r of two flat series whose excluded elements are already replaced.
 
@@ -371,6 +385,95 @@ def kendall_tau(
     return nan_when_false(valid, concordant_minus_discordant / safe_untied)
 
 
+@jax.jit(inline=True)
+def _unweighted_concordance(a_raw: jax.Array, b_raw: jax.Array) -> jax.Array:
+    """Compiled unweighted Lin's concordance correlation using a shared power-of-two scale."""
+    out_dtype = working_float_dtype(a_raw.dtype, b_raw.dtype)
+    a_flat = a_raw.ravel()
+    b_flat = b_raw.ravel()
+    a_arr = a_flat if a_flat.dtype == out_dtype else a_flat.astype(out_dtype)
+    b_arr = b_flat if b_flat.dtype == out_dtype else b_flat.astype(out_dtype)
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    two = out_dtype.type(2.0)
+    hi_a, lo_a = jnp.max(a_arr), jnp.min(a_arr)
+    hi_b, lo_b = jnp.max(b_arr), jnp.min(b_arr)
+    max_abs = jnp.maximum(
+        jnp.maximum(jnp.abs(hi_a), jnp.abs(lo_a)),
+        jnp.maximum(jnp.abs(hi_b), jnp.abs(lo_b)),
+    )
+    joint_divisor = pow2_divisor(max_abs)
+    inv_joint = one / joint_divisor
+    a_const = (hi_a * inv_joint) - (lo_a * inv_joint) == zero
+    b_const = (hi_b * inv_joint) - (lo_b * inv_joint) == zero
+    a_centered, mean_a_s, _, _ = _scaled_centered(a_arr, divisor=joint_divisor, is_constant=a_const)
+    b_centered, mean_b_s, _, _ = _scaled_centered(b_arr, divisor=joint_divisor, is_constant=b_const)
+    var_a = jnp.where(a_const, zero, jnp.mean(jnp.square(a_centered)))
+    var_b = jnp.where(b_const, zero, jnp.mean(jnp.square(b_centered)))
+    cov = jnp.where(a_const | b_const, zero, jnp.mean(a_centered * b_centered))
+    # Difference computed directly on scaled inputs so large offsets cancel cleanly.
+    mean_diff = jnp.mean(a_arr * inv_joint - b_arr * inv_joint)
+    denom = var_a + var_b + jnp.square(mean_diff)
+    both_same_const = a_const & b_const & (mean_a_s.reshape(()) == mean_b_s.reshape(()))
+    valid = (~both_same_const) & (denom != zero)
+    safe_denom = jnp.where(valid, denom, one)
+    return nan_when_false(valid, two * cov / safe_denom)
+
+
+@jax.jit(inline=True)
+def _weighted_concordance_core(a_sub: jax.Array, b_sub: jax.Array, w: jax.Array) -> jax.Array:
+    """Compiled weighted Lin's concordance correlation after excluded substitution."""
+    out_dtype = a_sub.dtype
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    two = out_dtype.type(2.0)
+    w_s, w_sum, has_weight = _normalize_weights(w)
+    active = w_s > zero
+    inf = jnp.asarray(jnp.inf, dtype=out_dtype)
+    hi_a = jnp.max(jnp.where(active, a_sub, -inf))
+    lo_a = jnp.min(jnp.where(active, a_sub, inf))
+    hi_b = jnp.max(jnp.where(active, b_sub, -inf))
+    lo_b = jnp.min(jnp.where(active, b_sub, inf))
+    max_abs = jnp.where(
+        has_weight,
+        jnp.maximum(
+            jnp.maximum(jnp.abs(hi_a), jnp.abs(lo_a)),
+            jnp.maximum(jnp.abs(hi_b), jnp.abs(lo_b)),
+        ),
+        zero,
+    )
+    joint_divisor = pow2_divisor(max_abs)
+    inv_joint = one / joint_divisor
+    a_const = has_weight & ((hi_a * inv_joint) - (lo_a * inv_joint) == zero)
+    b_const = has_weight & ((hi_b * inv_joint) - (lo_b * inv_joint) == zero)
+    a_centered, mean_a_s, _, _ = _scaled_centered(
+        a_sub,
+        weights=w_s,
+        weight_sum=w_sum,
+        has_weight=has_weight,
+        divisor=joint_divisor,
+        is_constant=a_const,
+    )
+    b_centered, mean_b_s, _, _ = _scaled_centered(
+        b_sub,
+        weights=w_s,
+        weight_sum=w_sum,
+        has_weight=has_weight,
+        divisor=joint_divisor,
+        is_constant=b_const,
+    )
+    safe_w_sum = jnp.where(has_weight, w_sum, one)
+    var_a = jnp.where(a_const, zero, jnp.sum(w_s * jnp.square(a_centered)) / safe_w_sum)
+    var_b = jnp.where(b_const, zero, jnp.sum(w_s * jnp.square(b_centered)) / safe_w_sum)
+    cov = jnp.where(a_const | b_const, zero, jnp.sum(w_s * a_centered * b_centered) / safe_w_sum)
+    mean_diff = jnp.sum(w_s * (a_sub * inv_joint - b_sub * inv_joint)) / safe_w_sum
+    denom = var_a + var_b + jnp.square(mean_diff)
+    both_same_const = a_const & b_const & (mean_a_s.reshape(()) == mean_b_s.reshape(()))
+    valid = has_weight & (~both_same_const) & (denom != zero)
+    safe_denom = jnp.where(valid, denom, one)
+    return nan_when_false(valid, two * cov / safe_denom)
+
+
 def concordance_correlation(
     a: ArrayLike,
     b: ArrayLike,
@@ -422,46 +525,18 @@ def concordance_correlation(
     """
     a_raw = jnp.asarray(a)
     b_raw = jnp.asarray(b)
+    if a_raw.size != b_raw.size:
+        raise ValueError(f"Shape mismatch: a has {a_raw.size} elements, b has {b_raw.size}")
+    if mask is None and weights is None:
+        if a_raw.size == 0:
+            return jnp.array(jnp.nan, dtype=working_float_dtype(a_raw.dtype, b_raw.dtype))
+        return _unweighted_concordance(a_raw, b_raw)
+
     out_dtype = working_float_dtype(a_raw.dtype, b_raw.dtype)
     a_flat = a_raw.ravel()
     b_flat = b_raw.ravel()
     a_arr = a_flat if a_flat.dtype == out_dtype else a_flat.astype(out_dtype)
     b_arr = b_flat if b_flat.dtype == out_dtype else b_flat.astype(out_dtype)
-    if a_arr.size != b_arr.size:
-        raise ValueError(f"Shape mismatch: a has {a_arr.size} elements, b has {b_arr.size}")
-    zero = out_dtype.type(0.0)
-    one = out_dtype.type(1.0)
-    two = out_dtype.type(2.0)
-    if mask is None and weights is None:
-        if a_arr.size == 0:
-            return jnp.array(jnp.nan, dtype=out_dtype)
-        hi_a, lo_a = jnp.max(a_arr), jnp.min(a_arr)
-        hi_b, lo_b = jnp.max(b_arr), jnp.min(b_arr)
-        max_abs = jnp.maximum(
-            jnp.maximum(jnp.abs(hi_a), jnp.abs(lo_a)),
-            jnp.maximum(jnp.abs(hi_b), jnp.abs(lo_b)),
-        )
-        joint_divisor = pow2_divisor(max_abs)
-        inv_joint = one / joint_divisor
-        a_const = (hi_a * inv_joint) - (lo_a * inv_joint) == zero
-        b_const = (hi_b * inv_joint) - (lo_b * inv_joint) == zero
-        a_centered, mean_a_s, _, _ = _scaled_centered(
-            a_arr, divisor=joint_divisor, is_constant=a_const
-        )
-        b_centered, mean_b_s, _, _ = _scaled_centered(
-            b_arr, divisor=joint_divisor, is_constant=b_const
-        )
-        var_a = jnp.where(a_const, zero, jnp.mean(jnp.square(a_centered)))
-        var_b = jnp.where(b_const, zero, jnp.mean(jnp.square(b_centered)))
-        cov = jnp.where(a_const | b_const, zero, jnp.mean(a_centered * b_centered))
-        # Difference computed directly on scaled inputs so large offsets cancel cleanly.
-        mean_diff = jnp.mean(a_arr * inv_joint - b_arr * inv_joint)
-        denom = var_a + var_b + jnp.square(mean_diff)
-        both_same_const = a_const & b_const & (mean_a_s.reshape(()) == mean_b_s.reshape(()))
-        valid = (~both_same_const) & (denom != zero)
-        safe_denom = jnp.where(valid, denom, one)
-        return nan_when_false(valid, two * cov / safe_denom)
-
     return _weighted_concordance(a_arr, b_arr, a_raw.shape, mask, weights)
 
 
@@ -474,59 +549,12 @@ def _weighted_concordance(
 ) -> jax.Array:
     """Weighted/masked Lin's concordance correlation using a shared power-of-two scale."""
     out_dtype = a_arr.dtype
-    zero = out_dtype.type(0.0)
-    one = out_dtype.type(1.0)
-    two = out_dtype.type(2.0)
     w = sample_weights(mask, weights, shape, dtype=out_dtype).ravel()
     flat_mask = None if mask is None else jnp.broadcast_to(as_bool_mask(mask), shape).ravel()
     given = None if weights is None else w
     a_sub = substitute_excluded(a_arr, flat_mask, given)
     b_sub = substitute_excluded(b_arr, flat_mask, given)
-    w_s, w_sum, has_weight = _normalize_weights(w)
-    active = w_s > zero
-    inf = jnp.asarray(jnp.inf, dtype=out_dtype)
-    hi_a = jnp.max(jnp.where(active, a_sub, -inf))
-    lo_a = jnp.min(jnp.where(active, a_sub, inf))
-    hi_b = jnp.max(jnp.where(active, b_sub, -inf))
-    lo_b = jnp.min(jnp.where(active, b_sub, inf))
-    max_abs = jnp.where(
-        has_weight,
-        jnp.maximum(
-            jnp.maximum(jnp.abs(hi_a), jnp.abs(lo_a)),
-            jnp.maximum(jnp.abs(hi_b), jnp.abs(lo_b)),
-        ),
-        zero,
-    )
-    joint_divisor = pow2_divisor(max_abs)
-    inv_joint = one / joint_divisor
-    a_const = has_weight & ((hi_a * inv_joint) - (lo_a * inv_joint) == zero)
-    b_const = has_weight & ((hi_b * inv_joint) - (lo_b * inv_joint) == zero)
-    a_centered, mean_a_s, _, _ = _scaled_centered(
-        a_sub,
-        weights=w_s,
-        weight_sum=w_sum,
-        has_weight=has_weight,
-        divisor=joint_divisor,
-        is_constant=a_const,
-    )
-    b_centered, mean_b_s, _, _ = _scaled_centered(
-        b_sub,
-        weights=w_s,
-        weight_sum=w_sum,
-        has_weight=has_weight,
-        divisor=joint_divisor,
-        is_constant=b_const,
-    )
-    safe_w_sum = jnp.where(has_weight, w_sum, one)
-    var_a = jnp.where(a_const, zero, jnp.sum(w_s * jnp.square(a_centered)) / safe_w_sum)
-    var_b = jnp.where(b_const, zero, jnp.sum(w_s * jnp.square(b_centered)) / safe_w_sum)
-    cov = jnp.where(a_const | b_const, zero, jnp.sum(w_s * a_centered * b_centered) / safe_w_sum)
-    mean_diff = jnp.sum(w_s * (a_sub * inv_joint - b_sub * inv_joint)) / safe_w_sum
-    denom = var_a + var_b + jnp.square(mean_diff)
-    both_same_const = a_const & b_const & (mean_a_s.reshape(()) == mean_b_s.reshape(()))
-    valid = has_weight & (~both_same_const) & (denom != zero)
-    safe_denom = jnp.where(valid, denom, one)
-    return nan_when_false(valid, two * cov / safe_denom)
+    return _weighted_concordance_core(a_sub, b_sub, w)
 
 
 # Minimum sample count for a defined sample Pearson correlation.
@@ -555,6 +583,32 @@ def _pearson_correlation_matrix(matrix: jax.Array) -> tuple[jax.Array, jax.Array
     return corr, valid
 
 
+@jax.jit(inline=True)
+def _correlation_preservation_core(real_raw: jax.Array, generated_raw: jax.Array) -> jax.Array:
+    """Compiled correlation-preservation score over validated 2D feature matrices."""
+    real_matrix, generated_matrix = _promote_working_float(real_raw, generated_raw)
+    out_dtype = real_matrix.dtype
+    n_features = real_matrix.shape[1]
+    real_corr, valid_real = _pearson_correlation_matrix(real_matrix)
+    generated_corr, valid_gen = _pearson_correlation_matrix(generated_matrix)
+
+    off_diagonal = ~jnp.eye(n_features, dtype=jnp.bool_)
+    defined = (
+        off_diagonal
+        & valid_real[:, None]
+        & valid_real[None, :]
+        & valid_gen[:, None]
+        & valid_gen[None, :]
+    )
+    pair_scores = 1.0 - jnp.abs(real_corr - generated_corr) / 2.0
+    weights = defined.astype(out_dtype)
+    total_weight = jnp.sum(weights)
+    safe_total = jnp.where(total_weight > 0.0, total_weight, jnp.ones((), dtype=out_dtype))
+    zero = jnp.zeros((), dtype=out_dtype)
+    mean_score = jnp.sum(jnp.where(defined, pair_scores, zero)) / safe_total
+    return nan_when_empty(mean_score, weights)
+
+
 def correlation_preservation(real: ArrayLike, generated: ArrayLike) -> jax.Array:
     """How closely generated data reproduces the feature correlations of real data.
 
@@ -581,45 +635,50 @@ def correlation_preservation(real: ArrayLike, generated: ArrayLike) -> jax.Array
         ValueError: If either input is not two-dimensional or the feature
             dimensions differ.
     """
-    real_matrix, generated_matrix = _promote_working_float(
-        jnp.asarray(real), jnp.asarray(generated)
-    )
-    if real_matrix.ndim != _FEATURE_MATRIX_NDIM or generated_matrix.ndim != _FEATURE_MATRIX_NDIM:
-        msg = f"records must be 2-dimensional, got {real_matrix.shape} and {generated_matrix.shape}"
+    real_raw = jnp.asarray(real)
+    generated_raw = jnp.asarray(generated)
+    if real_raw.ndim != _FEATURE_MATRIX_NDIM or generated_raw.ndim != _FEATURE_MATRIX_NDIM:
+        msg = f"records must be 2-dimensional, got {real_raw.shape} and {generated_raw.shape}"
         raise ValueError(msg)
-    if real_matrix.shape[1] != generated_matrix.shape[1]:
+    if real_raw.shape[1] != generated_raw.shape[1]:
         msg = (
             "real and generated records must share their feature dimension: "
-            f"{real_matrix.shape[1]} != {generated_matrix.shape[1]}"
+            f"{real_raw.shape[1]} != {generated_raw.shape[1]}"
         )
         raise ValueError(msg)
-    out_dtype = real_matrix.dtype
-    n_features = real_matrix.shape[1]
     if (
-        n_features < _MIN_CORRELATED_FEATURES
-        or real_matrix.shape[0] < _MIN_CORRELATION_SAMPLES
-        or generated_matrix.shape[0] < _MIN_CORRELATION_SAMPLES
+        real_raw.shape[1] < _MIN_CORRELATED_FEATURES
+        or real_raw.shape[0] < _MIN_CORRELATION_SAMPLES
+        or generated_raw.shape[0] < _MIN_CORRELATION_SAMPLES
     ):
-        return jnp.array(jnp.nan, dtype=out_dtype)
+        return jnp.array(jnp.nan, dtype=working_float_dtype(real_raw.dtype, generated_raw.dtype))
+    return _correlation_preservation_core(real_raw, generated_raw)
 
-    real_corr, valid_real = _pearson_correlation_matrix(real_matrix)
-    generated_corr, valid_gen = _pearson_correlation_matrix(generated_matrix)
 
-    off_diagonal = ~jnp.eye(n_features, dtype=jnp.bool_)
-    defined = (
-        off_diagonal
-        & valid_real[:, None]
-        & valid_real[None, :]
-        & valid_gen[:, None]
-        & valid_gen[None, :]
+@functools.partial(jax.jit, inline=True, static_argnames=("max_lag",))
+def _autocorrelation_core(series_raw: jax.Array, max_lag: int) -> jax.Array:
+    """Compiled batch autocorrelation over validated 3D sequences."""
+    dtype = working_float_dtype(series_raw.dtype)
+    data = series_raw if series_raw.dtype == dtype else series_raw.astype(dtype)
+    # One shared power-of-two scale across the batch preserves relative sequence weights while
+    # two-pass centring per sequence removes constant offsets without rounding drift.
+    zero = dtype.type(0.0)
+    one = dtype.type(1.0)
+    hi = jnp.max(data, axis=1, keepdims=True)
+    lo = jnp.min(data, axis=1, keepdims=True)
+    batch_divisor = pow2_divisor(jnp.max(jnp.maximum(jnp.abs(hi), jnp.abs(lo))))
+    inv_batch = one / batch_divisor
+    is_const = (hi * inv_batch) - (lo * inv_batch) == zero
+    centred, _, _, _ = _scaled_centered(
+        data, divisor=batch_divisor, is_constant=is_const, axis=1, zero_constant=True
     )
-    pair_scores = 1.0 - jnp.abs(real_corr - generated_corr) / 2.0
-    weights = defined.astype(out_dtype)
-    total_weight = jnp.sum(weights)
-    safe_total = jnp.where(total_weight > 0.0, total_weight, jnp.ones((), dtype=out_dtype))
-    zero = jnp.zeros((), dtype=out_dtype)
-    mean_score = jnp.sum(jnp.where(defined, pair_scores, zero)) / safe_total
-    return nan_when_empty(mean_score, weights)
+    values = [jnp.mean(jnp.square(centred))]
+    values.extend(jnp.mean(centred[:, :-lag, :] * centred[:, lag:, :]) for lag in range(1, max_lag))
+    function = jnp.stack(values)
+    # Test != 0 rather than > 0 so NaN/Inf propagate as NaN instead of taking the zero branch.
+    nonzero = function[0] != zero
+    safe_f0 = jnp.where(nonzero, function[0], one)
+    return jnp.where(nonzero, function / safe_f0, jnp.zeros_like(function))
 
 
 def autocorrelation(series: ArrayLike, *, max_lag: int) -> jax.Array:
@@ -640,39 +699,36 @@ def autocorrelation(series: ArrayLike, *, max_lag: int) -> jax.Array:
         ValueError: If ``max_lag`` exceeds the sequence length or is not positive.
     """
     data_raw = jnp.asarray(series)
-    dtype = working_float_dtype(data_raw.dtype)
-    data = data_raw if data_raw.dtype == dtype else data_raw.astype(dtype)
-    if data.ndim != _SERIES_NDIM:
-        msg = f"series must have shape (batch, sequence, features), got {data.shape}"
+    if data_raw.ndim != _SERIES_NDIM:
+        msg = f"series must have shape (batch, sequence, features), got {data_raw.shape}"
         raise ValueError(msg)
-    sequence_length = data.shape[1]
+    sequence_length = data_raw.shape[1]
     valid_max_lag = validate_positive_int(max_lag, "max_lag")
     if valid_max_lag > sequence_length:
         msg = (
             f"max_lag must be between 1 and the sequence length ({sequence_length}), got {max_lag}"
         )
         raise ValueError(msg)
-    # One shared power-of-two scale across the batch preserves relative sequence weights while
-    # two-pass centring per sequence removes constant offsets without rounding drift.
-    zero = dtype.type(0.0)
-    one = dtype.type(1.0)
-    hi = jnp.max(data, axis=1, keepdims=True)
-    lo = jnp.min(data, axis=1, keepdims=True)
-    batch_divisor = pow2_divisor(jnp.max(jnp.maximum(jnp.abs(hi), jnp.abs(lo))))
-    inv_batch = one / batch_divisor
-    is_const = (hi * inv_batch) - (lo * inv_batch) == zero
-    centred, _, _, _ = _scaled_centered(
-        data, divisor=batch_divisor, is_constant=is_const, axis=1, zero_constant=True
-    )
-    values = [jnp.mean(jnp.square(centred))]
-    values.extend(
-        jnp.mean(centred[:, :-lag, :] * centred[:, lag:, :]) for lag in range(1, valid_max_lag)
-    )
-    function = jnp.stack(values)
-    # Test != 0 rather than > 0 so NaN/Inf propagate as NaN instead of taking the zero branch.
-    nonzero = function[0] != zero
-    safe_f0 = jnp.where(nonzero, function[0], one)
-    return jnp.where(nonzero, function / safe_f0, jnp.zeros_like(function))
+    return _autocorrelation_core(data_raw, valid_max_lag)
+
+
+@jax.jit(inline=True)
+def _skewness_core(data_raw: jax.Array) -> jax.Array:
+    """Compiled third standardised moment preserving two-pass scaling."""
+    values_raw = data_raw.ravel()
+    out_dtype = working_float_dtype(values_raw.dtype)
+    values = values_raw if values_raw.dtype == out_dtype else values_raw.astype(out_dtype)
+    zero = out_dtype.type(0.0)
+    one = out_dtype.type(1.0)
+    centered, _, _, is_const = _scaled_centered(values)
+    res_scale = pow2_divisor(jnp.max(jnp.abs(centered)))
+    res = centered / res_scale
+    m2 = jnp.mean(jnp.square(res))
+    m3 = jnp.mean(res * jnp.square(res))
+    valid = (~is_const.reshape(())) & (m2 != zero)
+    safe_m2 = jnp.where(valid, m2, one)
+    denom = safe_m2 * safe_root(safe_m2)
+    return nan_when_false(valid, m3 / denom)
 
 
 def skewness(data: ArrayLike) -> jax.Array:
@@ -693,19 +749,7 @@ def skewness(data: ArrayLike) -> jax.Array:
     Returns:
         Scalar skewness as a JAX array; ``NaN`` for a constant or empty sample.
     """
-    values_raw = jnp.asarray(data).ravel()
-    out_dtype = working_float_dtype(values_raw.dtype)
-    values = values_raw if values_raw.dtype == out_dtype else values_raw.astype(out_dtype)
-    if values.size == 0:
-        return jnp.array(jnp.nan, dtype=out_dtype)
-    zero = out_dtype.type(0.0)
-    one = out_dtype.type(1.0)
-    centered, _, _, is_const = _scaled_centered(values)
-    res_scale = pow2_divisor(jnp.max(jnp.abs(centered)))
-    res = centered / res_scale
-    m2 = jnp.mean(jnp.square(res))
-    m3 = jnp.mean(res * jnp.square(res))
-    valid = (~is_const.reshape(())) & (m2 != zero)
-    safe_m2 = jnp.where(valid, m2, one)
-    denom = safe_m2 * safe_root(safe_m2)
-    return nan_when_false(valid, m3 / denom)
+    data_raw = jnp.asarray(data)
+    if data_raw.size == 0:
+        return jnp.array(jnp.nan, dtype=working_float_dtype(data_raw.dtype))
+    return _skewness_core(data_raw)
