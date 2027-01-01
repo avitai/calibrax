@@ -49,12 +49,17 @@ def _inexact_pair(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array
     return _prepare_arrays(p_arr, t_arr, dtype=work_dtype)
 
 
-def _inexact_traces(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
-    """Prepare ``(n_traces, n_time)`` gathers preserving float64 when provided."""
-    pred, target = _inexact_pair(predictions, targets)
+def _validate_time_axis(pred: jax.Array) -> None:
+    """Ensure seismic gathers have at least one trailing time sample."""
     if pred.ndim < 1 or pred.shape[-1] < 1:
         msg = f"Seismic gathers require at least 1 time sample, got shape {pred.shape}"
         raise ValueError(msg)
+
+
+def _inexact_traces(predictions: ArrayLike, targets: ArrayLike) -> tuple[jax.Array, jax.Array]:
+    """Prepare ``(n_traces, n_time)`` gathers preserving float64 when provided."""
+    pred, target = _inexact_pair(predictions, targets)
+    _validate_time_axis(pred)
     return pred.reshape(-1, pred.shape[-1]), target.reshape(-1, target.shape[-1])
 
 
@@ -230,9 +235,7 @@ def seismic_cross_correlation_misfit(predictions: ArrayLike, targets: ArrayLike)
         0.0
     """
     pred, target = _prepare_arrays(predictions, targets)
-    if pred.ndim < 1 or pred.shape[-1] < 1:
-        msg = f"Seismic gathers require at least 1 time sample, got shape {pred.shape}"
-        raise ValueError(msg)
+    _validate_time_axis(pred)
     return _ncc_misfit_core(pred, target)
 
 
