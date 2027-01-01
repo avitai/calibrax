@@ -104,19 +104,6 @@ def _two_clusters_weak_edge(cluster_size: int, bridge_weight: float) -> np.ndarr
     return adj
 
 
-def _exact_grounded_resistance_f64(adj: np.ndarray) -> np.ndarray:
-    """Exact connected-graph resistance distance via grounded Laplacian in float64."""
-    n = adj.shape[0]
-    w = 0.5 * (adj + adj.T)
-    np.fill_diagonal(w, 0.0)
-    lap = np.diag(w.sum(axis=1)) - w
-    p_sub = np.linalg.inv(lap[:-1, :-1])
-    p = np.zeros((n, n), dtype=np.float64)
-    p[:-1, :-1] = p_sub
-    diag = np.diag(p)
-    return np.maximum(diag[:, None] + diag[None, :] - 2.0 * p, 0.0)
-
-
 class TestResistanceDistance:
     """Tests for resistance_distance."""
 
@@ -152,28 +139,59 @@ class TestResistanceDistance:
 
     @pytest.mark.parametrize("bridge_weight", [1e-4, 1e-5])
     def test_two_clusters_weak_edge_global_and_intra_cluster(self, bridge_weight: float) -> None:
-        """Weakly connected clusters remain accurate both globally and within each cluster."""
-        adj64 = _two_clusters_weak_edge(12, bridge_weight)
-        with jax.enable_x64(True):
-            ref = np.asarray(resistance_distance(jnp.asarray(adj64, jnp.float64)), dtype=np.float64)
-        # Cross-check the float64 reference against grounded Laplacian solve in float64.
-        grounded_ref = _exact_grounded_resistance_f64(adj64)
-        np.testing.assert_allclose(ref, grounded_ref, rtol=1e-9, atol=1e-12)
+        """Weakly connected clusters match the closed-form solution in float32 and float64."""
+        c = 12
+        adj64 = _two_clusters_weak_edge(c, bridge_weight)
+        # Two complete graphs K_c joined by one bridge of conductance w: series-parallel
+        # rules give 2/c inside each cluster, and 1/w plus 2/c for each non-bridge endpoint
+        # across the bridge.
+        side = np.arange(2 * c) // c
+        to_bridge = np.full(2 * c, 2.0 / c, dtype=np.float64)
+        to_bridge[[c - 1, c]] = 0.0
+        across = 1.0 / bridge_weight + to_bridge[:, None] + to_bridge[None, :]
+        expected = np.where(side[:, None] == side[None, :], 2.0 / c, across)
+        np.fill_diagonal(expected, 0.0)
 
-        got = jax.jit(resistance_distance)(jnp.asarray(adj64, jnp.float32))
-        assert_forward_error(got, ref, condition=1.0, what=f"two_clusters({bridge_weight}) global")
+        with jax.enable_x64(True):
+            got64 = jax.jit(resistance_distance)(jnp.asarray(adj64, jnp.float64))
+            assert_forward_error(
+                got64,
+                expected,
+                condition=1.0,
+                what=f"two_clusters({bridge_weight}) float64 global",
+            )
+            assert_forward_error(
+                got64[:c, :c],
+                expected[:c, :c],
+                condition=1.0,
+                what=f"two_clusters({bridge_weight}) float64 intra-cluster A",
+            )
+            assert_forward_error(
+                got64[c:, c:],
+                expected[c:, c:],
+                condition=1.0,
+                what=f"two_clusters({bridge_weight}) float64 intra-cluster B",
+            )
+
+        got32 = jax.jit(resistance_distance)(jnp.asarray(adj64, jnp.float32))
+        assert_forward_error(
+            got32,
+            expected,
+            condition=1.0,
+            what=f"two_clusters({bridge_weight}) float32 global",
+        )
         # Intra-cluster resistances stay accurate relative to their own O(1) scale.
         assert_forward_error(
-            got[:12, :12],
-            ref[:12, :12],
+            got32[:c, :c],
+            expected[:c, :c],
             condition=1.0,
-            what=f"two_clusters({bridge_weight}) intra-cluster A",
+            what=f"two_clusters({bridge_weight}) float32 intra-cluster A",
         )
         assert_forward_error(
-            got[12:, 12:],
-            ref[12:, 12:],
+            got32[c:, c:],
+            expected[c:, c:],
             condition=1.0,
-            what=f"two_clusters({bridge_weight}) intra-cluster B",
+            what=f"two_clusters({bridge_weight}) float32 intra-cluster B",
         )
 
     def test_disconnected_graph_and_gradients(self) -> None:
