@@ -11,12 +11,15 @@ from abc import abstractmethod
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-
-from calibrax.metrics._utils import _EPSILON
+from substrax.math import masked_mean, scaled_norm
 
 
 def _pairwise_distances(embeddings: jax.Array) -> jax.Array:
     """Compute pairwise Euclidean distances between all embedding pairs.
+
+    Uses :func:`substrax.math.scaled_norm` so extreme embedding scales avoid
+    squaring overflow or underflow and coincident points have distance zero with
+    zero gradient.
 
     Args:
         embeddings: (n, dim) embedding matrix.
@@ -25,7 +28,7 @@ def _pairwise_distances(embeddings: jax.Array) -> jax.Array:
         (n, n) symmetric distance matrix.
     """
     diff = embeddings[:, None, :] - embeddings[None, :, :]
-    return jnp.sqrt(jnp.sum(diff**2, axis=-1) + _EPSILON)
+    return scaled_norm(diff, axis=-1)
 
 
 class Reducer:
@@ -44,15 +47,22 @@ class Reducer:
             raise ValueError(f"reduction must be 'mean' or 'sum', got '{reduction}'")
         self._reduction = reduction
 
-    def __call__(self, losses: jax.Array) -> jax.Array:
+    def __call__(self, losses: jax.Array, *, mask: jax.Array | None = None) -> jax.Array:
         """Apply reduction to per-element losses.
 
         Args:
             losses: Array of per-element loss values.
+            mask: Optional boolean mask selecting active elements. When provided,
+                ``"mean"`` averages only over active elements (returning ``0.0``
+                when none are active) and ``"sum"`` sums only over active elements.
 
         Returns:
             Reduced scalar loss.
         """
+        if mask is not None:
+            if self._reduction == "mean":
+                return masked_mean(losses, mask)
+            return jnp.sum(jnp.where(mask, losses, jnp.zeros((), dtype=losses.dtype)))
         if self._reduction == "mean":
             return jnp.mean(losses)
         return jnp.sum(losses)

@@ -22,6 +22,28 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics.learning`: fixed five numerical accuracy and overflow defects across the
+  metric learning losses (#179):
+  - `NTXentLoss`: replaced the manual self-inclusive row maximum and additive-epsilon logarithm
+    with `jax.nn.logsumexp(sim_matrix, axis=1, where=not_self)` so low temperatures down to `0.01`
+    stay accurate in value and gradient without `jnp.max` in the backward graph; excluded anchors
+    without a positive pair from `"mean"` and `"sum"` reductions (returning `0.0` with zero
+    gradient when no positive pairs exist or `batch_size <= 1`) via masked `Reducer`.
+  - `ProxyAnchorLoss`: replaced `log(1 + sum(exp(...)) + 1e-8)` with overflow-free
+    `softplus(logsumexp(...))` guarded for empty class rows so values and gradients stay finite
+    and accurate up to `scale=1000` (including embeddings opposite to their proxies and
+    unrepresented or single-class batches).
+  - `ContrastiveLoss`, `TripletMarginLoss`, and `ProxyNCALoss`: replaced the `+ 1e-8` Euclidean
+    distance floor with `substrax.math.scaled_norm` (and power-of-two distance scaling before
+    squaring in `ContrastiveLoss`), eliminating bias at small scales (`1e-6`), overflow at large
+    scales (`1e18` to `1e20`), and non-zero distances at coincident points.
+  - `NTXentLoss`, `ArcFaceLoss`, `CosFaceLoss`, and `ProxyAnchorLoss`: stated
+    `precision=jax.lax.Precision.HIGHEST` on every matrix product and matched `one_hot` dtypes to
+    the working dtype.
+  - Added float64 accuracy, missing-positive/empty-row, jaxpr product-precision, and JAX/NNX
+    transform (`jit`, `vmap`, `scan`, `checkpoint`, `nnx.jit`, and gradients) conformance tests
+    in `tests/metrics/learning/test_learning_conformance.py`, and updated the metric learning
+    guide and example.
 - `calibrax.metrics`: adopted `substrax.math.singular_values` in `frechet_feature_distance` and
   `grassmann_distance` (`_principal_angles`, `_column_rank`, and the singular-value cosine step of
   `_ye_lim_distance`) so CUDA and ROCm exports avoid cuSOLVER `gesvdj`, and routed
