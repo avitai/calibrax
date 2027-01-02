@@ -22,6 +22,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics.functional.classification`: prevented `int32` sample-count
+  overflow with `x64` disabled in `cohen_kappa` (dividing each marginal by `n`
+  before multiplying, `sum((row_sums / n) * (col_sums / n))`, avoiding `n * n`
+  raising `OverflowError` above `46,340` samples) and in `matthews_corrcoef`
+  (converting confusion-matrix counts to working floating-point dtype before
+  multiplying, avoiding `int32` product overflow above `2**31` around `150,000`
+  samples) (#177).
 - `calibrax.metrics`: resolved working floating-point dtypes via
   `_promote_working_float` across 15 registered metrics
   (`grassmann_distance`, `ultrahyperbolic_distance`, `demographic_parity_ratio`,

@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from sklearn.metrics import average_precision_score, fbeta_score as sk_fbeta, roc_auc_score
+from substrax.testing.accuracy import assert_forward_error
 
 from calibrax.metrics.functional.classification import (
     accuracy,
@@ -292,6 +293,28 @@ class TestMatthewsCorrcoef:
         result = matthews_corrcoef(predictions, targets)
         assert -1.0 <= result <= 1.0
 
+    def test_large_sample_count_avoids_int32_overflow(self) -> None:
+        """At 200,000 samples with x64 disabled, MCC matches exact Python integer counts."""
+        rng = np.random.default_rng(177)
+        n = 200_000
+        targets_np = rng.integers(0, 2, size=n, dtype=np.int32)
+        flip = rng.random(size=n) < 0.25
+        preds_np = np.where(flip, 1 - targets_np, targets_np).astype(np.int32)
+
+        tp = int(np.sum((preds_np == 1) & (targets_np == 1)))
+        fp = int(np.sum((preds_np == 1) & (targets_np == 0)))
+        fn = int(np.sum((preds_np == 0) & (targets_np == 1)))
+        tn = int(np.sum((preds_np == 0) & (targets_np == 0)))
+        exact = (tp * tn - fp * fn) / math.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+
+        with jax.enable_x64(False):
+            preds = jnp.asarray(preds_np, dtype=jnp.int32)
+            targets = jnp.asarray(targets_np, dtype=jnp.int32)
+            got = matthews_corrcoef(preds, targets)
+            got_jit = jax.jit(matthews_corrcoef)(preds, targets)
+        assert_forward_error(got, np.float64(exact), condition=1.0, what="mcc 200k eager")
+        assert_forward_error(got_jit, np.float64(exact), condition=1.0, what="mcc 200k jit")
+
 
 class TestCohenKappa:
     """Tests for Cohen's kappa."""
@@ -307,6 +330,30 @@ class TestCohenKappa:
         result = cohen_kappa(jnp.array([0, 1]), jnp.array([0, 1]))
         assert hasattr(result, "shape")
         assert result.shape == ()
+
+    @pytest.mark.parametrize("n", [46_341, 200_000])
+    def test_large_sample_count_avoids_int32_overflow(self, n: int) -> None:
+        """Above 46,340 samples with x64 disabled, kappa avoids n*n int32 overflow."""
+        rng = np.random.default_rng(177)
+        targets_np = rng.integers(0, 2, size=n, dtype=np.int32)
+        flip = rng.random(size=n) < 0.25
+        preds_np = np.where(flip, 1 - targets_np, targets_np).astype(np.int32)
+
+        tp = int(np.sum((preds_np == 1) & (targets_np == 1)))
+        fp = int(np.sum((preds_np == 1) & (targets_np == 0)))
+        fn = int(np.sum((preds_np == 0) & (targets_np == 1)))
+        tn = int(np.sum((preds_np == 0) & (targets_np == 0)))
+        p_o = (tp + tn) / n
+        p_e = ((tp + fn) * (tp + fp) + (tn + fp) * (tn + fn)) / (n * n)
+        exact = (p_o - p_e) / (1.0 - p_e)
+
+        with jax.enable_x64(False):
+            preds = jnp.asarray(preds_np, dtype=jnp.int32)
+            targets = jnp.asarray(targets_np, dtype=jnp.int32)
+            got = cohen_kappa(preds, targets, num_classes=2)
+            got_jit = jax.jit(lambda a, b: cohen_kappa(a, b, num_classes=2))(preds, targets)
+        assert_forward_error(got, np.float64(exact), condition=1.0, what=f"kappa {n} eager")
+        assert_forward_error(got_jit, np.float64(exact), condition=1.0, what=f"kappa {n} jit")
 
 
 class TestConfusionMatrix:

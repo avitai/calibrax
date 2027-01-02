@@ -578,9 +578,9 @@ def cohen_kappa(
     cm = confusion_matrix(p, t, num_classes=num_classes)
     observed_accuracy = jnp.trace(cm) / n
 
-    row_sums = jnp.sum(cm, axis=1).astype(jnp.float32)
-    col_sums = jnp.sum(cm, axis=0).astype(jnp.float32)
-    expected_accuracy = jnp.sum(row_sums * col_sums) / (n * n)
+    row_sums = jnp.sum(cm, axis=1).astype(observed_accuracy.dtype)
+    col_sums = jnp.sum(cm, axis=0).astype(observed_accuracy.dtype)
+    expected_accuracy = jnp.sum((row_sums / n) * (col_sums / n))
 
     return safe_divide(
         jnp.array(observed_accuracy - expected_accuracy),
