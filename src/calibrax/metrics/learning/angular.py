@@ -9,8 +9,9 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from substrax.math import safe_atan2, scaled_norm
 
-from calibrax.metrics._utils import _EPSILON_CLIP, normalize_l2
+from calibrax.metrics._utils import normalize_l2
 
 
 class ArcFaceLoss(nnx.Module):
@@ -62,17 +63,23 @@ class ArcFaceLoss(nnx.Module):
         emb_norm = normalize_l2(embeddings, axis=-1)
         w_norm = normalize_l2(self._weight[...], axis=0)
 
-        # Cosine similarity
+        # Cosine similarity for all classes
         cos_theta = jnp.matmul(emb_norm, w_norm, precision=jax.lax.Precision.HIGHEST)
-        cos_theta = jnp.clip(cos_theta, -1.0 + _EPSILON_CLIP, 1.0 - _EPSILON_CLIP)
 
-        # ArcFace: cos(theta + m) for target class
-        theta = jnp.arccos(cos_theta)
-        one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1], dtype=cos_theta.dtype)
-        target_logits = jnp.cos(theta + self._margin * one_hot)
+        # Kahan's unit-vector angle for the target class only:
+        # theta = 2 * atan2(||e - w_y||, ||e + w_y||) stays accurate near theta = 0.
+        target_w = w_norm.T[labels]
+        theta_target = emb_norm.dtype.type(2.0) * safe_atan2(
+            scaled_norm(emb_norm - target_w, axis=-1),
+            scaled_norm(emb_norm + target_w, axis=-1),
+        )
+        target_cos = jnp.cos(theta_target + self._margin)
+        is_target = labels[:, None] == jnp.arange(cos_theta.shape[-1])[None, :]
+        target_logits = jnp.where(is_target, target_cos[:, None], cos_theta)
 
         # Scale and cross-entropy
         logits = target_logits * self._scale
+        one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1], dtype=logits.dtype)
         return jnp.mean(-jnp.sum(one_hot * jax.nn.log_softmax(logits, axis=-1), axis=-1))
 
 

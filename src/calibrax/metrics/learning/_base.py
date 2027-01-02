@@ -11,24 +11,45 @@ from abc import abstractmethod
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
-from substrax.math import masked_mean, scaled_norm
+from substrax.control_flow import map_in_chunks
+from substrax.math import masked_mean, scaled_norm, working_float_dtype
 
 
-def _pairwise_distances(embeddings: jax.Array) -> jax.Array:
-    """Compute pairwise Euclidean distances between all embedding pairs.
+_DISTANCE_CHUNK_SIZE = 16
 
-    Uses :func:`substrax.math.scaled_norm` so extreme embedding scales avoid
-    squaring overflow or underflow and coincident points have distance zero with
-    zero gradient.
+
+def _pairwise_distances(
+    x: jax.Array,
+    y: jax.Array | None = None,
+    *,
+    chunk_size: int = _DISTANCE_CHUNK_SIZE,
+) -> jax.Array:
+    """Compute pairwise Euclidean distances over row chunks via :func:`substrax.math.scaled_norm`.
+
+    Chunks along the leading axis of ``x`` with :func:`substrax.control_flow.map_in_chunks`
+    so temporary memory scales with ``chunk_size * y.shape[0] * dim`` rather than
+    materializing the full ``(x.shape[0], y.shape[0], dim)`` difference tensor. Extreme
+    embedding scales avoid squaring overflow or underflow and coincident points have
+    distance zero with zero gradient.
 
     Args:
-        embeddings: (n, dim) embedding matrix.
+        x: (n, dim) embedding matrix.
+        y: Optional (m, dim) target embedding matrix. Defaults to ``x``.
+        chunk_size: Number of rows of ``x`` processed per chunk.
 
     Returns:
-        (n, n) symmetric distance matrix.
+        (n, m) matrix of Euclidean distances.
     """
-    diff = embeddings[:, None, :] - embeddings[None, :, :]
-    return scaled_norm(diff, axis=-1)
+    other = x if y is None else y
+    out_dtype = working_float_dtype(x.dtype, other.dtype)
+    if x.shape[0] == 0 or other.shape[0] == 0:
+        return jnp.empty((x.shape[0], other.shape[0]), dtype=out_dtype)
+    return map_in_chunks(
+        lambda row, others: scaled_norm(row - others, axis=-1),
+        x,
+        min(chunk_size, x.shape[0]),
+        shared=other,
+    )
 
 
 class Reducer:
@@ -93,6 +114,10 @@ class MetricLearningLoss:
     def __call__(self, embeddings: ArrayLike, labels: ArrayLike) -> jax.Array:
         """Compute the metric learning loss.
 
+        Promotes narrow floating inputs (such as ``bfloat16`` or ``float16``) to
+        :func:`substrax.math.working_float_dtype` (at least ``float32``) before
+        computing element losses and applying the configured reduction.
+
         Args:
             embeddings: Batch of embedding vectors (batch_size, embedding_dim).
             labels: Integer class labels (batch_size,).
@@ -100,18 +125,41 @@ class MetricLearningLoss:
         Returns:
             Scalar loss value as a differentiable JAX array.
         """
-        per_element = self._compute_loss(jnp.asarray(embeddings), jnp.asarray(labels))
-        return self._reducer(per_element)
+        emb = jnp.asarray(embeddings)
+        work_dtype = working_float_dtype(emb.dtype)
+        if emb.dtype != work_dtype:
+            emb = emb.astype(work_dtype)
+        return self._compute_and_reduce(emb, jnp.asarray(labels))
+
+    def _compute_and_reduce(self, embeddings: jax.Array, labels: jax.Array) -> jax.Array:
+        """Compute per-element losses and apply the configured reduction.
+
+        Args:
+            embeddings: Promoted embedding vectors (batch_size, embedding_dim).
+            labels: Integer class labels (batch_size,).
+
+        Returns:
+            Reduced scalar loss.
+        """
+        result = self._compute_loss(embeddings, labels)
+        if isinstance(result, tuple):
+            per_element, mask = result
+            return self._reducer(per_element, mask=mask)
+        return self._reducer(result)
 
     @abstractmethod
-    def _compute_loss(self, embeddings: jax.Array, labels: jax.Array) -> jax.Array:
-        """Compute per-element losses before reduction.
+    def _compute_loss(
+        self,
+        embeddings: jax.Array,
+        labels: jax.Array,
+    ) -> jax.Array | tuple[jax.Array, jax.Array]:
+        """Compute per-element losses (and optional active mask) before reduction.
 
         Args:
             embeddings: Batch of embedding vectors.
             labels: Integer class labels.
 
         Returns:
-            Per-element loss array.
+            Per-element loss array, or ``(losses, mask)`` tuple for masked reduction.
         """
         ...

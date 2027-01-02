@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import jax
@@ -9,10 +10,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
-from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
+from substrax.testing.accuracy import (
+    assert_forward_error,
+    forward_error_ratio,
+    mixed_condition_number,
+)
 
-from calibrax.metrics._utils import _EPSILON_CLIP
-from calibrax.metrics.learning._base import MetricLearningLoss
+from calibrax.metrics.learning._base import _pairwise_distances, MetricLearningLoss
 from calibrax.metrics.learning.angular import ArcFaceLoss, CosFaceLoss
 from calibrax.metrics.learning.contrastive import (
     ContrastiveLoss,
@@ -59,29 +63,59 @@ def _ref_contrastive(
     embeddings: jax.Array,
     labels: jax.Array,
     margin: float,
+    *,
+    reduction: str = "mean",
 ) -> jax.Array:
-    distances = _ref_pairwise_distances(embeddings)
+    """Direct float64 loop over unique unordered pairs (i < j)."""
     n = embeddings.shape[0]
-    same = labels[:, None] == labels[None, :]
-    mask = jnp.triu(jnp.ones((n, n), dtype=bool), k=1)
-    pos_loss = jnp.where(same, distances * distances, 0.0)
-    neg_loss = jnp.where(~same, jnp.maximum(margin - distances, 0.0) ** 2, 0.0)
-    return jnp.sum(jnp.where(mask, pos_loss + neg_loss, 0.0)) / jnp.sum(mask)
+    labels_np = np.asarray(labels)
+    total = jnp.zeros((), dtype=embeddings.dtype)
+    count = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            diff = embeddings[i] - embeddings[j]
+            scale = jnp.max(jnp.abs(diff))
+            safe_scale = jnp.where(scale > 0.0, scale, 1.0)
+            scaled = diff / safe_scale
+            sq = jnp.sum(scaled * scaled)
+            nonzero = sq > 0.0
+            dist = jnp.where(nonzero, jnp.sqrt(jnp.where(nonzero, sq, 1.0)) * safe_scale, 0.0)
+            if int(labels_np[i]) == int(labels_np[j]):
+                total = total + dist * dist
+            else:
+                gap = jnp.maximum(margin - dist, 0.0)
+                total = total + gap * gap
+            count += 1
+    if count == 0:
+        return total
+    return total if reduction == "sum" else total / count
 
 
 def _ref_triplet(
     embeddings: jax.Array,
     labels: jax.Array,
     margin: float,
+    *,
+    reduction: str = "mean",
 ) -> jax.Array:
+    """Direct float64 loop over all valid (anchor, positive, negative) triplets."""
     distances = _ref_pairwise_distances(embeddings)
     n = embeddings.shape[0]
-    same = labels[:, None] == labels[None, :]
-    ap_mask = same & ~jnp.eye(n, dtype=bool)
-    an_mask = ~same
-    valid = ap_mask[:, :, None] & an_mask[:, None, :]
-    losses = jnp.maximum(distances[:, :, None] - distances[:, None, :] + margin, 0.0)
-    return jnp.sum(jnp.where(valid, losses, 0.0)) / jnp.sum(valid)
+    labels_np = np.asarray(labels)
+    total = jnp.zeros((), dtype=embeddings.dtype)
+    count = 0
+    for a in range(n):
+        for p in range(n):
+            if p == a or int(labels_np[p]) != int(labels_np[a]):
+                continue
+            for neg in range(n):
+                if int(labels_np[neg]) == int(labels_np[a]):
+                    continue
+                total = total + jnp.maximum(distances[a, p] - distances[a, neg] + margin, 0.0)
+                count += 1
+    if count == 0:
+        return total
+    return total if reduction == "sum" else total / count
 
 
 def _ref_ntxent(
@@ -119,10 +153,18 @@ def _ref_arcface(
 ) -> jax.Array:
     en = _ref_normalize(embeddings, axis=-1)
     wn = _ref_normalize(weight, axis=0)
-    cos_theta = jnp.clip(en @ wn, -1.0 + _EPSILON_CLIP, 1.0 - _EPSILON_CLIP)
-    theta = jnp.arccos(cos_theta)
-    one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1], dtype=cos_theta.dtype)
-    logits = jnp.cos(theta + margin * one_hot) * scale
+    cos_theta = en @ wn
+    target_w = wn.T[labels]
+    diff = en - target_w
+    summ = en + target_w
+    norm_diff = jnp.sqrt(jnp.sum(diff * diff, axis=-1))
+    norm_sum = jnp.sqrt(jnp.sum(summ * summ, axis=-1))
+    theta_target = 2.0 * jnp.arctan2(norm_diff, norm_sum)
+    target_cos = jnp.cos(theta_target + margin)
+    is_target = labels[:, None] == jnp.arange(cos_theta.shape[-1])[None, :]
+    target_logits = jnp.where(is_target, target_cos[:, None], cos_theta)
+    logits = target_logits * scale
+    one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1], dtype=logits.dtype)
     return jnp.mean(-jnp.sum(one_hot * jax.nn.log_softmax(logits, axis=-1), axis=-1))
 
 
@@ -157,6 +199,21 @@ def _ref_proxynca(
     return jnp.mean(-jnp.sum(one_hot * log_probs, axis=-1))
 
 
+def _ref_log1p_sum_exp(terms: list[jax.Array], dtype: jnp.dtype) -> jax.Array:
+    """Compute ``log(1 + sum(exp(t)))`` directly in float64 without softplus or logsumexp."""
+    if not terms:
+        return jnp.zeros((), dtype=dtype)
+    stacked = jnp.stack(terms)
+    max_term = jax.lax.stop_gradient(jnp.max(stacked))
+    shift = jax.lax.stop_gradient(jnp.maximum(max_term, jnp.zeros((), dtype=dtype)))
+    shifted_sum = sum((jnp.exp(t - shift) for t in terms), jnp.zeros((), dtype=dtype))
+    return jnp.where(
+        max_term <= 0.0,
+        jnp.log1p(shifted_sum),
+        shift + jnp.log(jnp.exp(-shift) + shifted_sum),
+    )
+
+
 def _ref_proxy_anchor(
     embeddings: jax.Array,
     proxies: jax.Array,
@@ -164,30 +221,32 @@ def _ref_proxy_anchor(
     margin: float,
     scale: float,
 ) -> jax.Array:
+    """Direct float64 loop over proxies and samples (independent of softplus/logsumexp)."""
     num_classes = proxies.shape[0]
+    batch_size = embeddings.shape[0]
+    labels_np = np.asarray(labels)
     en = _ref_normalize(embeddings, axis=-1)
     pn = _ref_normalize(proxies, axis=-1)
     sim = pn @ en.T
-    pos_mask = labels[None, :] == jnp.arange(num_classes)[:, None]
-    neg_mask = ~pos_mask
 
-    def _sp_lse(vals: jax.Array, mask: jax.Array) -> jax.Array:
-        has = jnp.any(mask, axis=1)
-        first_col = jnp.arange(vals.shape[1]) == 0
-        safe_mask = mask | ((~has[:, None]) & first_col[None, :])
-        safe_vals = jnp.where(mask, vals, 0.0)
-        lse = jax.nn.logsumexp(safe_vals, axis=1, where=safe_mask)
-        return jnp.where(has, jax.nn.softplus(lse), 0.0)
-
-    pos_loss = _sp_lse(-scale * (sim - margin), pos_mask)
-    neg_loss = _sp_lse(scale * (sim + margin), neg_mask)
-    has_pos = jnp.any(pos_mask, axis=1)
-    num_valid = jnp.sum(has_pos)
-    return jnp.where(
-        num_valid > 0,
-        jnp.sum(jnp.where(has_pos, pos_loss + neg_loss, 0.0)) / jnp.maximum(num_valid, 1.0),
-        0.0,
-    )
+    total = jnp.zeros((), dtype=embeddings.dtype)
+    active_classes = 0
+    for c in range(num_classes):
+        pos_terms: list[jax.Array] = []
+        neg_terms: list[jax.Array] = []
+        for i in range(batch_size):
+            if int(labels_np[i]) == c:
+                pos_terms.append(-scale * (sim[c, i] - margin))
+            else:
+                neg_terms.append(scale * (sim[c, i] + margin))
+        if not pos_terms:
+            continue
+        total = total + _ref_log1p_sum_exp(pos_terms, embeddings.dtype)
+        total = total + _ref_log1p_sum_exp(neg_terms, embeddings.dtype)
+        active_classes += 1
+    if active_classes == 0:
+        return total
+    return total / active_classes
 
 
 def _sample_batch(
@@ -387,18 +446,22 @@ class TestFloat64Accuracy:
         )
 
     def test_proxynca_coincident_embedding_has_no_epsilon_floor(self) -> None:
-        """When an embedding aligns exactly with its proxy, distance is 0 with zero-floor bias."""
-        pnca = ProxyNCALoss(num_classes=3, embedding_dim=4, rngs=nnx.Rngs(16))
-        proxies = pnca._proxies[...]
+        """When embeddings match orthogonal unit proxies, value and gradient match closed form."""
+        pnca = ProxyNCALoss(num_classes=3, embedding_dim=3, rngs=nnx.Rngs(16))
+        pnca._proxies[...] = jnp.eye(3, dtype=jnp.float32)
         labels = jnp.array([0, 1, 2], dtype=jnp.int32)
-        emb = proxies.copy()
+        emb = jnp.eye(3, dtype=jnp.float32)
         val32, grad32 = jax.value_and_grad(lambda e: pnca(e, labels))(emb)
-        with jax.enable_x64(True):
-            e64, p64 = emb.astype(jnp.float64), proxies.astype(jnp.float64)
-            val64 = _ref_proxynca(e64, p64, labels)
-            cond = mixed_condition_number(lambda e, p: _ref_proxynca(e, p, labels), e64, p64)
-        assert_forward_error(val32, val64, condition=cond, what="ProxyNCALoss coincident value")
-        assert bool(jnp.all(jnp.isfinite(grad32)))
+
+        exp_neg_sqrt2 = math.exp(-math.sqrt(2.0))
+        expected_val = np.float64(math.log(1.0 + 2.0 * exp_neg_sqrt2))
+        q_off = exp_neg_sqrt2 / (1.0 + 2.0 * exp_neg_sqrt2)
+        expected_grad = (q_off / (3.0 * math.sqrt(2.0))) * (np.ones((3, 3)) - np.eye(3))
+
+        assert_forward_error(val32, expected_val, condition=2.0, what="ProxyNCALoss coincident val")
+        assert_forward_error(
+            grad32, expected_grad, condition=4.0, what="ProxyNCALoss coincident grad"
+        )
 
     @pytest.mark.parametrize("emb_scale", [1e-6, 1e-4, 1.0, 1e18])
     def test_contrastive_embedding_scales(self, emb_scale: float) -> None:
@@ -435,14 +498,245 @@ class TestFloat64Accuracy:
         )
 
     def test_triplet_coincident_anchor_positive_zero_ap_gradient(self) -> None:
-        """Coincident anchor and positive have distance 0 and finite gradient."""
+        """Coincident anchor and positive have distance 0 and exact expected gradient."""
         emb = jnp.array([[0.0, 0.0], [0.0, 0.0], [0.5, 0.0]], dtype=jnp.float32)
         labels = jnp.array([0, 0, 1], dtype=jnp.int32)
         loss_fn = TripletMarginLoss(margin=1.0)
         val, grad = jax.value_and_grad(lambda e: loss_fn(e, labels))(emb)
-        # d(a, p) = 0, d(a, n) = 0.5 -> loss = 0.5; d/d(d_ap) = 0 at coincident points.
+        # d(a, p) = 0 (grad 0), d(a, n) = 0.5 -> loss = 0.5, exact analytic gradient below.
+        expected_grad = np.array([[0.5, 0.0], [0.5, 0.0], [-1.0, 0.0]], dtype=np.float64)
         assert_forward_error(val, np.float64(0.5), condition=2.0, what="Triplet coincident value")
-        assert bool(jnp.all(jnp.isfinite(grad)))
+        assert_forward_error(grad, expected_grad, condition=2.0, what="Triplet coincident grad")
+
+    @pytest.mark.parametrize("angle", [1e-2, 1e-3, 3e-4, 1e-4])
+    def test_arcface_gradient_near_class_centre(self, angle: float) -> None:
+        """ArcFace embedding gradient stays accurate when embeddings approach class centres."""
+        rng = np.random.default_rng(42)
+        num_classes, dim, batch = 8, 128, 16
+        w64 = rng.standard_normal((dim, num_classes))
+        w64 /= np.linalg.norm(w64, axis=0, keepdims=True)
+        w32 = jnp.asarray(w64.astype(np.float32))
+        labels = jnp.asarray(np.arange(batch) % num_classes, dtype=jnp.int32)
+
+        t_true = w64[:, np.asarray(labels)].T
+        perp = rng.standard_normal((batch, dim))
+        perp = perp - np.sum(perp * t_true, axis=-1, keepdims=True) * t_true
+        perp /= np.linalg.norm(perp, axis=-1, keepdims=True)
+        emb32 = jnp.asarray((np.cos(angle) * t_true + np.sin(angle) * perp).astype(np.float32))
+
+        arc = ArcFaceLoss(
+            num_classes=num_classes, embedding_dim=dim, margin=0.5, scale=8.0, rngs=nnx.Rngs(42)
+        )
+        arc._weight[...] = w32
+        val32, grad32 = jax.value_and_grad(lambda e: arc(e, labels))(emb32)
+        with jax.enable_x64(True):
+            e64, w64_j = emb32.astype(jnp.float64), w32.astype(jnp.float64)
+            val64, grad64 = jax.value_and_grad(
+                lambda e: _ref_arcface(e, w64_j, labels, margin=0.5, scale=8.0)
+            )(e64)
+            cond_val = float(
+                mixed_condition_number(
+                    lambda e: _ref_arcface(e, w64_j, labels, margin=0.5, scale=8.0), e64
+                )
+            )
+            cond_grad = float(
+                mixed_condition_number(
+                    jax.grad(lambda x: _ref_arcface(x, w64_j, labels, margin=0.5, scale=8.0)),
+                    e64,
+                )
+            )
+        assert_forward_error(val32, val64, condition=cond_val, what=f"ArcFace angle={angle} val")
+        assert_forward_error(
+            grad32, grad64, condition=cond_grad, what=f"ArcFace angle={angle} grad"
+        )
+
+    @pytest.mark.parametrize("angle", [0.0, math.pi])
+    def test_arcface_exact_zero_and_pi_angles_finite(self, angle: float) -> None:
+        """Embeddings equal or opposite to their class centre produce finite gradients."""
+        rng = np.random.default_rng(43)
+        num_classes, dim, batch = 8, 32, 8
+        w64 = rng.standard_normal((dim, num_classes))
+        w64 /= np.linalg.norm(w64, axis=0, keepdims=True)
+        w32 = jnp.asarray(w64.astype(np.float32))
+        labels = jnp.arange(batch, dtype=jnp.int32)
+        sign = 1.0 if angle == 0.0 else -1.0
+        emb32 = jnp.asarray((sign * w64[:, np.asarray(labels)].T).astype(np.float32))
+
+        arc = ArcFaceLoss(
+            num_classes=num_classes, embedding_dim=dim, margin=0.5, scale=8.0, rngs=nnx.Rngs(43)
+        )
+        arc._weight[...] = w32
+        graphdef, state = nnx.split(arc)
+
+        with jax.debug_nans(True):
+            val, (grad_e, grad_s) = jax.value_and_grad(
+                lambda e, s: nnx.merge(graphdef, s)(e, labels), argnums=(0, 1)
+            )(emb32, state)
+        assert bool(jnp.isfinite(val))
+        assert bool(jnp.all(jnp.isfinite(grad_e)))
+        assert bool(jnp.all(jnp.isfinite(jax.tree.leaves(grad_s)[0])))
+
+
+class TestReductionAndNarrowDtypes:
+    """Tests for reduction='sum', bfloat16 promotion, and chunked pairwise distances."""
+
+    @pytest.mark.parametrize("loss_name", ["ContrastiveLoss", "TripletMarginLoss", "NTXentLoss"])
+    def test_sum_reduction_equals_mean_times_count(self, loss_name: str) -> None:
+        """reduction='sum' matches reduction='mean' times counted elements and float64 loop."""
+        rng = np.random.default_rng(186)
+        emb = jnp.asarray(rng.standard_normal((10, 16)).astype(np.float32))
+        # Includes two singleton anchors (labels 4, 5) to verify masked count in NTXentLoss.
+        labels = jnp.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 5], dtype=jnp.int32)
+        labels_np = np.asarray(labels)
+
+        if loss_name == "ContrastiveLoss":
+            loss_mean = ContrastiveLoss(margin=5.0, reduction="mean")
+            loss_sum = ContrastiveLoss(margin=5.0, reduction="sum")
+
+            def ref_mean(e: jax.Array) -> jax.Array:
+                return _ref_contrastive(e, labels, 5.0, reduction="mean")
+
+            def ref_sum(e: jax.Array) -> jax.Array:
+                return _ref_contrastive(e, labels, 5.0, reduction="sum")
+
+            count = 10 * 9 // 2
+        elif loss_name == "TripletMarginLoss":
+            loss_mean = TripletMarginLoss(margin=2.0, reduction="mean")
+            loss_sum = TripletMarginLoss(margin=2.0, reduction="sum")
+
+            def ref_mean(e: jax.Array) -> jax.Array:
+                return _ref_triplet(e, labels, 2.0, reduction="mean")
+
+            def ref_sum(e: jax.Array) -> jax.Array:
+                return _ref_triplet(e, labels, 2.0, reduction="sum")
+
+            count = sum(
+                1
+                for a in range(10)
+                for p in range(10)
+                if p != a and labels_np[p] == labels_np[a]
+                for neg in range(10)
+                if labels_np[neg] != labels_np[a]
+            )
+        else:
+            loss_mean = NTXentLoss(temperature=0.07, reduction="mean")
+            loss_sum = NTXentLoss(temperature=0.07, reduction="sum")
+
+            def ref_mean(e: jax.Array) -> jax.Array:
+                return _ref_ntxent(e, labels, 0.07, reduction="mean")
+
+            def ref_sum(e: jax.Array) -> jax.Array:
+                return _ref_ntxent(e, labels, 0.07, reduction="sum")
+
+            count = 8
+
+        _assert_val_and_grad_match(
+            lambda e: loss_mean(e, labels), ref_mean, emb, what=f"{loss_name} mean"
+        )
+        _assert_val_and_grad_match(
+            lambda e: loss_sum(e, labels), ref_sum, emb, what=f"{loss_name} sum"
+        )
+        val_mean = loss_mean(emb, labels)
+        val_sum = loss_sum(emb, labels)
+        assert_forward_error(
+            val_sum,
+            np.float64(float(val_mean) * count),
+            condition=2.0,
+            what=f"{loss_name} sum == mean * count ({count})",
+        )
+
+    @pytest.mark.parametrize(
+        ("loss_name", "loss_fn", "ref_fn"),
+        [
+            (
+                "ContrastiveLoss",
+                ContrastiveLoss(margin=5.0),
+                lambda e, lbl: _ref_contrastive(e, lbl, 5.0),
+            ),
+            (
+                "TripletMarginLoss",
+                TripletMarginLoss(margin=2.0),
+                lambda e, lbl: _ref_triplet(e, lbl, 2.0),
+            ),
+            (
+                "NTXentLoss",
+                NTXentLoss(temperature=0.07),
+                lambda e, lbl: _ref_ntxent(e, lbl, 0.07),
+            ),
+        ],
+    )
+    def test_bfloat16_promotes_to_float32_working_dtype(
+        self,
+        loss_name: str,
+        loss_fn: MetricLearningLoss,
+        ref_fn: Callable[[jax.Array, jax.Array], jax.Array],
+    ) -> None:
+        """Stateless losses promote bfloat16 inputs to float32 for accurate gradients."""
+        rng = np.random.default_rng(187)
+        emb_bf16 = jnp.asarray(rng.standard_normal((12, 32)), dtype=jnp.bfloat16)
+        labels = jnp.asarray(np.arange(12) % 4, dtype=jnp.int32)
+
+        val_bf, grad_bf = jax.value_and_grad(lambda e: loss_fn(e, labels))(emb_bf16)
+        assert val_bf.dtype == jnp.float32
+        with jax.enable_x64(True):
+            val64, grad64 = jax.value_and_grad(lambda e: ref_fn(e, labels))(
+                emb_bf16.astype(jnp.float64)
+            )
+            cond_val = float(
+                mixed_condition_number(lambda e: ref_fn(e, labels), emb_bf16.astype(jnp.float64))
+            )
+        assert_forward_error(val_bf, val64, condition=cond_val, what=f"{loss_name} bfloat16 val")
+        # Computing in float32 leaves only final rounding to bfloat16 (ratio < 1.0 of u_bf16).
+        grad_ratio = forward_error_ratio(grad_bf, grad64, condition=1.0)
+        assert grad_ratio < 1.0, (
+            f"{loss_name} bfloat16 grad ratio {grad_ratio:.3f} >= 1.0 (expected float32 internal math)"
+        )
+
+    def test_chunked_pairwise_distance_memory_and_empty_inputs(self) -> None:
+        """Shared chunked _pairwise_distances bounds HLO temp memory and handles empty arrays."""
+        empty = jnp.empty((0, 8), dtype=jnp.float32)
+        non_empty = jnp.ones((4, 8), dtype=jnp.float32)
+        assert _pairwise_distances(empty).shape == (0, 0)
+        assert _pairwise_distances(empty, non_empty).shape == (0, 4)
+        assert _pairwise_distances(non_empty, empty).shape == (4, 0)
+
+        rng = np.random.default_rng(188)
+        emb_big = jnp.asarray(rng.standard_normal((256, 512)).astype(np.float32))
+        labels_big = jnp.asarray(np.arange(256) % 1000, dtype=jnp.int32)
+        pnca = ProxyNCALoss(num_classes=1000, embedding_dim=512, rngs=nnx.Rngs(188))
+        graphdef, state = nnx.split(pnca)
+
+        val_compiled = (
+            jax.jit(lambda e, s: nnx.merge(graphdef, s)(e, labels_big))
+            .lower(emb_big, state)
+            .compile()
+        )
+        vg_compiled = (
+            jax.jit(
+                jax.value_and_grad(
+                    lambda e, s: nnx.merge(graphdef, s)(e, labels_big), argnums=(0, 1)
+                )
+            )
+            .lower(emb_big, state)
+            .compile()
+        )
+        # Unchunked broadcast requires ~503 MiB (val) and ~1005 MiB (val+grad).
+        limit_bytes = 64 * 1024 * 1024
+        val_mem = val_compiled.memory_analysis()
+        vg_mem = vg_compiled.memory_analysis()
+        assert val_mem is not None
+        assert vg_mem is not None
+        assert int(val_mem.temp_size_in_bytes) < limit_bytes
+        assert int(vg_mem.temp_size_in_bytes) < limit_bytes
+
+        emb64 = jnp.asarray(rng.standard_normal((64, 128)).astype(np.float32))
+        labels64 = jnp.asarray(np.arange(64) % 8, dtype=jnp.int32)
+        c_loss = ContrastiveLoss(margin=1.0)
+        c_vg = jax.jit(jax.value_and_grad(lambda e: c_loss(e, labels64))).lower(emb64).compile()
+        # Unchunked broadcast requires ~4.24 MB (val+grad).
+        c_mem = c_vg.memory_analysis()
+        assert c_mem is not None
+        assert int(c_mem.temp_size_in_bytes) < 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -670,7 +964,7 @@ def _check_stateless_transforms(
         return ref_fn(e, lbl0)
 
     def ref_batched(es: jax.Array) -> jax.Array:
-        return jnp.sum(jax.vmap(ref_fn)(es, lbl_batches))
+        return jnp.sum(jax.vmap(lambda e_b: ref_fn(e_b, lbl0))(es))
 
     single_ref = _compute_ref_and_conditions(ref_single, emb0)
     batched_ref = _compute_ref_and_conditions(ref_batched, emb_batches)
@@ -726,7 +1020,7 @@ def _check_nnx_transforms(
         return ref_fn(e, p, lbl0)
 
     def ref_batched_nnx(es: jax.Array, p: jax.Array) -> jax.Array:
-        return jnp.sum(jax.vmap(lambda e_b, l_b: ref_fn(e_b, p, l_b))(es, lbl_batches))
+        return jnp.sum(jax.vmap(lambda e_b: ref_fn(e_b, p, lbl0))(es))
 
     single_ref = _compute_ref_and_conditions(ref_single_nnx, emb0, param0)
     batched_ref = _compute_ref_and_conditions(ref_batched_nnx, emb_batches, param0)
