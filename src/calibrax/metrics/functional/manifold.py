@@ -36,6 +36,7 @@ from substrax.math import (
     matrix_inv_sqrtm,
     matrix_log_spd,
     pow2_divisor,
+    qr,
     scaled_norm,
     working_float_dtype,
 )
@@ -324,11 +325,8 @@ def grassmann_distance(
     full_rank = (_column_rank(u) == u.shape[1]) & (_column_rank(v) == v.shape[1])
     # A rank-deficient matrix's QR divides by zero in its gradient; it reads a full-rank stand-in
     # instead (inner where), its result discarded below.
-    # JAX's qr_jvp_rule leaves its internal matrix products at default precision;
-    # scope highest precision around qr so reverse-mode gradients keep full precision on GPU.
-    with jax.default_matmul_precision("highest"):
-        basis_u, _ = jnp.linalg.qr(jnp.where(full_rank, u, jnp.eye(*u.shape, dtype=u.dtype)))
-        basis_v, _ = jnp.linalg.qr(jnp.where(full_rank, v, jnp.eye(*v.shape, dtype=v.dtype)))
+    basis_u, _ = qr(jnp.where(full_rank, u, jnp.eye(*u.shape, dtype=u.dtype)))
+    basis_v, _ = qr(jnp.where(full_rank, v, jnp.eye(*v.shape, dtype=v.dtype)))
     angles = _principal_angles(basis_u, basis_v)
     missing = abs(u.shape[1] - v.shape[1]) * (jnp.pi / 2) ** 2
     distance = safe_root(jnp.sum(angles**2) + missing)

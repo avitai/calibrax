@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.control_flow import check_batch_size
-from substrax.math import as_bool_mask, matrix_sqrtm, pow2_divisor
+from substrax.math import as_bool_mask, matrix_sqrtm, pow2_divisor, qr
 from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
@@ -761,11 +761,8 @@ def frechet_feature_distance(real: ArrayLike, generated: ArrayLike) -> jax.Array
     generated_shifted = generated_features - origin
     real_mean = jnp.mean(real_shifted, axis=0)
     generated_mean = jnp.mean(generated_shifted, axis=0)
-    # JAX's qr_jvp_rule leaves its internal matrix products at default precision;
-    # scope highest precision around qr so reverse-mode gradients keep full precision on GPU.
-    with jax.default_matmul_precision("highest"):
-        real_factor = jnp.linalg.qr(real_shifted - real_mean, mode="r")
-        generated_factor = jnp.linalg.qr(generated_shifted - generated_mean, mode="r")
+    _, real_factor = qr(real_shifted - real_mean)
+    _, generated_factor = qr(generated_shifted - generated_mean)
     real_dof, generated_dof = n_real - 1, n_generated - 1
     cross = jnp.sum(
         jnp.linalg.svd(
