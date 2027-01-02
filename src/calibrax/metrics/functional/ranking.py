@@ -261,14 +261,14 @@ def recall_at_k(scores: ArrayLike, relevance: ArrayLike, *, k: int) -> jax.Array
         Recall@k as a scalar value.
     """
     hits, _ = _expected_hits(scores, relevance, k)
-    n_relevant = jnp.sum(jnp.asarray(relevance).ravel().astype(jnp.float32))
+    n_relevant = jnp.sum(jnp.asarray(relevance, dtype=hits.dtype))
     return jnp.where(n_relevant == 0, 0.0, hits / jnp.maximum(n_relevant, 1.0))
 
 
 def _first_relevant_at(ranking: _TiedRanking) -> jax.Array:
     """The chance that each position holds the first relevant item, over the tied orderings."""
     irrelevant = _irrelevant_given_earlier(ranking)
-    none_yet = jnp.cumprod(jnp.concatenate([jnp.ones(1, jnp.float32), irrelevant[:-1]]))
+    none_yet = jnp.cumprod(jnp.concatenate([jnp.ones(1, irrelevant.dtype), irrelevant[:-1]]))
     return none_yet * (1.0 - irrelevant)
 
 

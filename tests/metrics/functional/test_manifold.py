@@ -467,6 +467,39 @@ class TestGrassmannDistance:
         assert "gesvdj" not in val_mlir
         assert "gesvdj" not in grad_mlir
 
+    def test_float64_close_subspaces_match_scipy_subspace_angles(self) -> None:
+        """Two 8D subspaces in R^64 separated by ~1e-9 keep float64 precision against SciPy."""
+        rng = np.random.default_rng(177)
+        u_np = np.linalg.qr(rng.normal(size=(64, 8)))[0]
+        v_np = np.linalg.qr(u_np + 1e-9 * rng.normal(size=(64, 8)))[0]
+        expected = np.float64(np.linalg.norm(subspace_angles(u_np, v_np)))
+
+        with jax.enable_x64(True):
+            u64 = jnp.asarray(u_np, dtype=jnp.float64)
+            v64 = jnp.asarray(v_np, dtype=jnp.float64)
+            got = grassmann_distance(u64, v64)
+            assert got.dtype == jnp.float64
+            cond = mixed_condition_number(grassmann_distance, u64, v64)
+            assert_forward_error(
+                got,
+                expected,
+                condition=cond,
+                what="grassmann_distance float64 8-in-64 1e-9",
+            )
+            # float32, narrow floats, and integers stay float32 under x64.
+            assert grassmann_distance(u64.astype(jnp.float32), v64.astype(jnp.float32)).dtype == (
+                jnp.float32
+            )
+            assert grassmann_distance(u64.astype(jnp.float16), v64.astype(jnp.float16)).dtype == (
+                jnp.float32
+            )
+            assert grassmann_distance(
+                jnp.eye(4, 2, dtype=jnp.int32), jnp.eye(4, 2, dtype=jnp.int32)
+            ).dtype == (jnp.float32)
+            assert grassmann_distance(
+                jnp.eye(4, 2, dtype=jnp.int64), jnp.eye(4, 2, dtype=jnp.int64)
+            ).dtype == (jnp.float32)
+
 
 class TestStiefelDistance:
     """Tests for stiefel_distance."""

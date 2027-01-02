@@ -7,7 +7,12 @@ import jax.numpy as jnp
 import pytest
 from substrax.math import working_float_dtype
 
-from calibrax.metrics._utils import coefficient_of_determination, sample_weights, weighted_mean
+from calibrax.metrics._utils import (
+    _promote_working_float,
+    coefficient_of_determination,
+    sample_weights,
+    weighted_mean,
+)
 from calibrax.metrics.functional.calibration import (
     classwise_ece,
     empirical_power,
@@ -274,3 +279,58 @@ class TestStrictDtypePromotionCompliance:
                 ):
                     assert jnp.isfinite(out64)
                     assert out64.dtype == jnp.float64
+
+
+class TestPromoteWorkingFloat:
+    """Direct unit tests for ``_promote_working_float`` under ``jax.enable_x64(True)``."""
+
+    @pytest.mark.parametrize(
+        ("in_dtype", "expected_dtype"),
+        [
+            (jnp.float64, jnp.float64),
+            (jnp.float32, jnp.float32),
+            (jnp.float16, jnp.float32),
+            (jnp.bfloat16, jnp.float32),
+            (jnp.int8, jnp.float32),
+            (jnp.int32, jnp.float32),
+            (jnp.int64, jnp.float32),
+            (jnp.bool_, jnp.float32),
+        ],
+        ids=["float64", "float32", "float16", "bfloat16", "int8", "int32", "int64", "bool"],
+    )
+    def test_single_input_dtype_under_x64(
+        self, in_dtype: jnp.dtype, expected_dtype: jnp.dtype
+    ) -> None:
+        """Only ``float64`` stays ``float64``; narrow floats, ints, and bools give ``float32``."""
+        with jax.enable_x64(True):
+            arr = jnp.array([0, 1], dtype=in_dtype)
+            (promoted,) = _promote_working_float(arr)
+        assert promoted.dtype == expected_dtype
+
+    @pytest.mark.parametrize(
+        ("dtype_a", "dtype_b", "expected_dtype"),
+        [
+            (jnp.float64, jnp.int32, jnp.float64),
+            (jnp.float64, jnp.float32, jnp.float64),
+            (jnp.float32, jnp.int64, jnp.float32),
+            (jnp.int32, jnp.bool_, jnp.float32),
+            (jnp.float16, jnp.int64, jnp.float32),
+        ],
+        ids=[
+            "float64+int32",
+            "float64+float32",
+            "float32+int64",
+            "int32+bool",
+            "float16+int64",
+        ],
+    )
+    def test_mixed_input_dtypes_under_x64(
+        self, dtype_a: jnp.dtype, dtype_b: jnp.dtype, expected_dtype: jnp.dtype
+    ) -> None:
+        """Mixed inputs promote to ``float64`` only when an input is ``float64``."""
+        with jax.enable_x64(True):
+            a = jnp.array([0, 1], dtype=dtype_a)
+            b = jnp.array([1, 0], dtype=dtype_b)
+            pa, pb = _promote_working_float(a, b)
+        assert pa.dtype == expected_dtype
+        assert pb.dtype == expected_dtype

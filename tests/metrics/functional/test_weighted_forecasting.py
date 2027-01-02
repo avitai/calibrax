@@ -985,14 +985,14 @@ class TestAtomicSampleRowSanitizationShapesAndNnx:
             int_mv = jnp.array([[[1, 2], [3, 4]], [[5, 6], [7, 8]]], dtype=jnp.int32)
             int_mv_t = jnp.array([[0, 0], [1, 1]], dtype=jnp.int32)
             int_th = jnp.array([1, 3, 5], dtype=jnp.int32)
-            assert fair_crps(int_ens, int_tgt).dtype == jnp.float64
-            assert crps(int_ens, int_tgt).dtype == jnp.float64
-            assert energy_score(int_mv, int_mv_t).dtype == jnp.float64
-            assert spread_skill_ratio(int_ens, int_tgt).dtype == jnp.float64
-            assert ranked_probability_score(int_ens[:, :2], int_tgt > 0).dtype == jnp.float64
+            assert fair_crps(int_ens, int_tgt).dtype == jnp.float32
+            assert crps(int_ens, int_tgt).dtype == jnp.float32
+            assert energy_score(int_mv, int_mv_t).dtype == jnp.float32
+            assert spread_skill_ratio(int_ens, int_tgt).dtype == jnp.float32
+            assert ranked_probability_score(int_ens[:, :2], int_tgt > 0).dtype == jnp.float32
             assert (
                 ensemble_ranked_probability_score(int_ens, int_tgt, thresholds=int_th).dtype
-                == jnp.float64
+                == jnp.float32
             )
 
     def test_spread_skill_ratio_zero_variance_gradient_matches_weighted_path(self) -> None:
@@ -1330,10 +1330,12 @@ class TestAtomicSampleRowSanitizationShapesAndNnx:
         expected_unmasked = float(np.mean(expected_ps))
         expected_weighted = float((1.0 * expected_ps[0] + 2.0 * expected_ps[1]) / 3.0)
         with jax.enable_x64(True):
-            assert per_sample_relative_l2(pred_i, target_i).dtype == jnp.float64
-            assert relative_l2_error(pred_i, target_i).dtype == jnp.float64
+            assert per_sample_relative_l2(pred_i, target_i).dtype == jnp.float32
+            assert relative_l2_error(pred_i, target_i).dtype == jnp.float32
             p64 = pred_i.astype(jnp.float64)
             t64 = target_i.astype(jnp.float64)
+            assert per_sample_relative_l2(p64, t64).dtype == jnp.float64
+            assert relative_l2_error(p64, t64).dtype == jnp.float64
             k_ps = mixed_condition_number(per_sample_relative_l2, p64, t64)
             k_unmasked = mixed_condition_number(relative_l2_error, p64, t64)
             k_weighted = mixed_condition_number(

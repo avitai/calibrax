@@ -31,8 +31,11 @@ from calibrax.metrics import MetricRegistry
 from calibrax.metrics._types import MetricEntry, MetricFn, MetricSignature, MetricTier
 from calibrax.metrics.functional.distance import mahalanobis_distance
 from calibrax.metrics.functional.divergence import sinkhorn_plan, unbalanced_sinkhorn_plan
-from calibrax.metrics.functional.generative import frechet_distance
+from calibrax.metrics.functional.generative import frechet_distance, inception_score_per_split
+from calibrax.metrics.functional.graph import shortest_path_distance
+from calibrax.metrics.functional.image import ms_ssim
 from calibrax.metrics.functional.manifold import grassmann_distance
+from calibrax.metrics.functional.text import perplexity
 from calibrax.metrics.plugins.image import LPIPSMetric
 
 
@@ -1264,3 +1267,339 @@ def test_cuda_export_gesvdj_check_catches_default_svd() -> None:
         jax.export.export(jax.jit(singular_values), platforms=("cuda",))(spec).mlir_module()
     )
     assert "gesvdj" not in safe_mlir
+
+
+def _to_f32(value: object) -> object:
+    return jnp.asarray(value, jnp.float32) if _is_float_array(value) else value
+
+
+def _has_float_inputs(entry: MetricEntry) -> bool:
+    args, kwargs = _call(entry)
+    return any(_is_float_array(a) for a in args) or any(_is_float_array(v) for v in kwargs.values())
+
+
+JIT_FLOAT_ENTRIES = [entry for entry in JIT_ENTRIES if _has_float_inputs(entry)]
+JIT_FLOAT_IDS = [entry.name for entry in JIT_FLOAT_ENTRIES]
+
+# Pre-existing metrics outside #177 that return float64 on float32 inputs under x64
+# (integer confusion counts summed in int64, default float_ one-hot, or rankdata).
+_FLOAT32_X64_UPCAST_EXCLUSIONS: frozenset[str] = frozenset(
+    {
+        "dice_coefficient",
+        "event_reliability",
+        "f1_score",
+        "iou",
+        "precision",
+        "recall",
+        "sensitivity",
+        "spearman_rank_correlation",
+        "specificity",
+    }
+)
+
+
+def _float64_narrowing_casts(jaxpr: jax.extend.core.Jaxpr) -> list[tuple[str, str]]:
+    """Collect every ``convert_element_type`` equation narrowing ``float64`` to ``float32``."""
+    found: list[tuple[str, str]] = []
+
+    def _walk(current: jax.extend.core.Jaxpr) -> None:
+        for eqn in current.eqns:
+            if eqn.primitive.name == "convert_element_type":
+                in_dtype = getattr(getattr(eqn.invars[0], "aval", None), "dtype", None)
+                out_dtype = eqn.params.get("new_dtype")
+                if in_dtype == jnp.float64 and out_dtype == jnp.float32:
+                    found.append((str(in_dtype), str(out_dtype)))
+            for param in eqn.params.values():
+                for child in _iter_nested_jaxprs(param):
+                    _walk(child)
+
+    _walk(jaxpr)
+    return found
+
+
+@pytest.mark.parametrize("entry", JIT_FLOAT_ENTRIES, ids=JIT_FLOAT_IDS)
+def test_float64_inputs_do_not_narrow_to_float32(entry: MetricEntry) -> None:
+    """Under ``jax.enable_x64(True)``, no floating-input metric casts ``float64`` to ``float32``."""
+    args, kwargs = _call(entry)
+    with jax.enable_x64(True):
+        args64 = tuple(_to_f64(a) for a in args)
+        kwargs64 = {k: _to_f64(v) for k, v in kwargs.items()}
+        bound64 = functools.partial(_fn(entry), **kwargs64)
+        value_jaxpr = jax.make_jaxpr(bound64)(*args64).jaxpr
+        offenders = _float64_narrowing_casts(value_jaxpr)
+    assert offenders == [], (
+        f"{entry.name} narrows float64 to float32 in value jaxpr: {len(offenders)} cast(s)"
+    )
+
+
+def test_float64_narrowing_check_catches_float32_cast() -> None:
+    """Positive control: direct and nested ``float64`` -> ``float32`` casts are caught."""
+    with jax.enable_x64(True):
+        x64 = jnp.ones((4,), dtype=jnp.float64)
+        direct = jax.make_jaxpr(lambda x: jnp.asarray(x, dtype=jnp.float32))(x64).jaxpr
+        assert _float64_narrowing_casts(direct) == [("float64", "float32")]
+
+        nested = jax.make_jaxpr(
+            lambda pred, x: jax.lax.cond(
+                pred,
+                lambda a: a,
+                lambda a: jnp.asarray(a, dtype=jnp.float32).astype(jnp.float64),
+                x,
+            )
+        )(jnp.array(True), x64).jaxpr
+        assert _float64_narrowing_casts(nested) == [("float64", "float32")]
+
+        clean = jax.make_jaxpr(lambda x: x * jnp.asarray(2.0, dtype=x.dtype))(x64).jaxpr
+        assert _float64_narrowing_casts(clean) == []
+
+
+def test_frechet_distance_and_non_default_branches_preserve_float64() -> None:
+    """Unregistered ``frechet_distance`` and non-default branches preserve ``float64`` under x64."""
+    rng = np.random.default_rng(177)
+    with jax.enable_x64(True):
+        mu_a = jnp.asarray(rng.normal(size=4), dtype=jnp.float64)
+        mu_b = jnp.asarray(rng.normal(size=4), dtype=jnp.float64)
+        raw_a = rng.normal(size=(4, 4))
+        raw_b = rng.normal(size=(4, 4))
+        cov_a = jnp.asarray(raw_a @ raw_a.T + 4.0 * np.eye(4), dtype=jnp.float64)
+        cov_b = jnp.asarray(raw_b @ raw_b.T + 4.0 * np.eye(4), dtype=jnp.float64)
+
+        fd_jaxpr = jax.make_jaxpr(frechet_distance)(mu_a, cov_a, mu_b, cov_b).jaxpr
+        assert _float64_narrowing_casts(fd_jaxpr) == []
+        assert frechet_distance(mu_a, cov_a, mu_b, cov_b).dtype == jnp.float64
+        assert (
+            frechet_distance(
+                mu_a.astype(jnp.float32),
+                cov_a.astype(jnp.float32),
+                mu_b.astype(jnp.float32),
+                cov_b.astype(jnp.float32),
+            ).dtype
+            == jnp.float32
+        )
+
+        # Non-default branches of affected metrics:
+        sub_u = jnp.asarray(np.linalg.qr(rng.normal(size=(6, 3)))[0], dtype=jnp.float64)
+        sub_v = jnp.asarray(np.linalg.qr(rng.normal(size=(6, 2)))[0], dtype=jnp.float64)
+        ye_lim_fn = functools.partial(grassmann_distance, rank_deficient="ye_lim")
+        assert _float64_narrowing_casts(jax.make_jaxpr(ye_lim_fn)(sub_u, sub_v).jaxpr) == []
+        assert ye_lim_fn(sub_u, sub_v).dtype == jnp.float64
+        assert ye_lim_fn(sub_u.astype(jnp.float32), sub_v.astype(jnp.float32)).dtype == jnp.float32
+
+        adj64 = jnp.asarray(np.triu(rng.uniform(0.2, 1.0, (6, 6)), 1), dtype=jnp.float64)
+        adj64 = adj64 + adj64.T
+        w_sp = functools.partial(shortest_path_distance, weighted=True)
+        assert _float64_narrowing_casts(jax.make_jaxpr(w_sp)(adj64).jaxpr) == []
+        assert w_sp(adj64).dtype == jnp.float64
+        assert w_sp(adj64.astype(jnp.float32)).dtype == jnp.float32
+
+        lp64 = jnp.asarray(-rng.uniform(0.1, 3.0, 16), dtype=jnp.float64)
+        mask_bool = jnp.asarray(rng.random(16) > 0.3)
+        mask64 = mask_bool.astype(jnp.float64)
+        for m in (mask_bool, mask64):
+            assert _float64_narrowing_casts(jax.make_jaxpr(perplexity)(lp64, mask=m).jaxpr) == []
+            assert perplexity(lp64, mask=m).dtype == jnp.float64
+        assert perplexity(lp64.astype(jnp.float32), mask=mask_bool).dtype == jnp.float32
+
+        probs64 = jax.nn.softmax(jnp.asarray(rng.normal(size=(20, 4)), dtype=jnp.float64), axis=-1)
+        is_fn = functools.partial(inception_score_per_split, splits=4)
+        assert _float64_narrowing_casts(jax.make_jaxpr(is_fn)(probs64).jaxpr) == []
+        assert is_fn(probs64).dtype == jnp.float64
+        assert is_fn(probs64.astype(jnp.float32)).dtype == jnp.float32
+
+        img64_a = jnp.asarray(rng.uniform(0.0, 1.0, (48, 48, 3)), dtype=jnp.float64)
+        img64_b = jnp.asarray(rng.uniform(0.0, 1.0, (48, 48, 3)), dtype=jnp.float64)
+        ms_fn = functools.partial(ms_ssim, power_factors=(0.5, 0.5))
+        assert _float64_narrowing_casts(jax.make_jaxpr(ms_fn)(img64_a, img64_b).jaxpr) == []
+        assert ms_fn(img64_a, img64_b).dtype == jnp.float64
+        assert ms_fn(img64_a.astype(jnp.float32), img64_b.astype(jnp.float32)).dtype == jnp.float32
+
+
+FLOAT32_X64_ENTRIES = [
+    entry for entry in JIT_FLOAT_ENTRIES if entry.name not in _FLOAT32_X64_UPCAST_EXCLUSIONS
+]
+FLOAT32_X64_IDS = [entry.name for entry in FLOAT32_X64_ENTRIES]
+
+
+@pytest.mark.parametrize("entry", FLOAT32_X64_ENTRIES, ids=FLOAT32_X64_IDS)
+def test_float32_input_stays_float32_under_x64(entry: MetricEntry) -> None:
+    """Under ``jax.enable_x64(True)``, ``float32`` inputs still return ``float32``."""
+    args, kwargs = _call(entry)
+    with jax.enable_x64(True):
+        args32 = tuple(_to_f32(a) for a in args)
+        kwargs32 = {k: _to_f32(v) for k, v in kwargs.items()}
+        out = jnp.asarray(_fn(entry)(*args32, **kwargs32))
+    assert out.dtype == jnp.float32, f"{entry.name}: float32 input returned {out.dtype} under x64"
+
+
+_FLOAT64_FIXED_NAMES: tuple[str, ...] = (
+    "demographic_parity_ratio",
+    "disparate_impact_ratio",
+    "equal_opportunity_difference",
+    "equalized_odds_difference",
+    "graph_edit_distance_approx",
+    "grassmann_distance",
+    "inception_score",
+    "jaccard_distance",
+    "matthews_corrcoef",
+    "mel_cepstral_distortion",
+    "ms_ssim",
+    "perplexity",
+    "psnr",
+    "recall_at_k",
+    "shortest_path_distance",
+    "ultrahyperbolic_distance",
+)
+
+_FLOAT64_FIXED_ENTRIES = [entry for entry in ENTRIES if entry.name in _FLOAT64_FIXED_NAMES]
+_FLOAT64_FIXED_IDS = [entry.name for entry in _FLOAT64_FIXED_ENTRIES]
+
+
+def _cast_float_value(value: object, dtype: jnp.dtype) -> object:
+    return jnp.asarray(value, dtype=dtype) if _is_float_array(value) else value
+
+
+@pytest.mark.parametrize("entry", _FLOAT64_FIXED_ENTRIES, ids=_FLOAT64_FIXED_IDS)
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
+def test_fixed_metrics_compose_under_transforms_in_float32_and_float64(
+    entry: MetricEntry, dtype: jnp.dtype
+) -> None:
+    """Fixed metrics preserve dtype across jit, vmap, scan, checkpoint, grad, and grad(jit)."""
+    args, kwargs = _call(entry)
+    with jax.enable_x64(True):
+        typed_args = tuple(_cast_float_value(a, dtype) for a in args)
+        typed_kwargs = {k: _cast_float_value(v, dtype) for k, v in kwargs.items()}
+        bound = functools.partial(_fn(entry), **typed_kwargs)
+
+        eager = jnp.asarray(bound(*typed_args))
+        assert eager.dtype == dtype
+        assert bool(jnp.all(jnp.isfinite(eager)))
+
+        jitted = jnp.asarray(jax.jit(bound)(*typed_args))
+        assert jitted.dtype == dtype
+        assert _close(jitted, eager)
+
+        batched_args = tuple(
+            jnp.stack([a, a], axis=0) if isinstance(a, jax.Array) else a for a in typed_args
+        )
+        in_axes = tuple(0 if isinstance(a, jax.Array) else None for a in typed_args)
+        vmapped = jnp.asarray(jax.jit(jax.vmap(bound, in_axes=in_axes))(*batched_args))
+        assert vmapped.dtype == dtype
+        assert _close(vmapped[0], eager)
+
+        def _scan_body(carry: jax.Array, xs: tuple[object, ...]) -> tuple[jax.Array, jax.Array]:
+            val = jnp.asarray(bound(*xs))
+            return carry + jnp.sum(val), val
+
+        _, scanned = jax.jit(lambda xs: jax.lax.scan(_scan_body, jnp.zeros((), dtype=dtype), xs))(
+            batched_args
+        )
+        assert scanned.dtype == dtype
+        assert _close(scanned[0], eager)
+
+        remat_val = jnp.asarray(jax.jit(jax.checkpoint(bound))(*typed_args))
+        assert remat_val.dtype == dtype
+        assert _close(remat_val, eager)
+
+        if entry.properties.is_differentiable:
+            first, rest = typed_args[0], typed_args[1:]
+
+            def _loss(x: jax.Array) -> jax.Array:
+                return jnp.sum(jnp.asarray(bound(x, *rest)))
+
+            for grad_fn in (
+                jax.grad(_loss),
+                jax.grad(jax.jit(_loss)),
+                jax.grad(jax.checkpoint(_loss)),
+            ):
+                grad_val = grad_fn(first)
+                assert grad_val.dtype == dtype
+                assert bool(jnp.all(jnp.isfinite(grad_val)))
+                assert bool(jnp.any(grad_val != 0))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
+def test_frechet_distance_composes_under_transforms_in_float32_and_float64(
+    dtype: jnp.dtype,
+) -> None:
+    """``frechet_distance`` preserves dtype across jit, vmap, scan, checkpoint, grad, grad(jit)."""
+    rng = np.random.default_rng(177)
+    raw_a = rng.normal(size=(4, 4))
+    raw_b = rng.normal(size=(4, 4))
+    with jax.enable_x64(True):
+        args = (
+            jnp.asarray(rng.normal(size=4), dtype=dtype),
+            jnp.asarray(raw_a @ raw_a.T + 4.0 * np.eye(4), dtype=dtype),
+            jnp.asarray(rng.normal(size=4), dtype=dtype),
+            jnp.asarray(raw_b @ raw_b.T + 4.0 * np.eye(4), dtype=dtype),
+        )
+        eager = frechet_distance(*args)
+        assert eager.dtype == dtype
+        assert bool(jnp.isfinite(eager))
+
+        jitted = jax.jit(frechet_distance)(*args)
+        assert jitted.dtype == dtype
+        assert _close(jitted, eager)
+
+        batched = tuple(jnp.stack([a, a], axis=0) for a in args)
+        vmapped = jax.jit(jax.vmap(frechet_distance))(*batched)
+        assert vmapped.dtype == dtype
+        assert _close(vmapped[0], eager)
+
+        _, scanned = jax.jit(
+            lambda xs: jax.lax.scan(
+                lambda carry, x: (carry + frechet_distance(*x), frechet_distance(*x)),
+                jnp.zeros((), dtype=dtype),
+                xs,
+            )
+        )(batched)
+        assert scanned.dtype == dtype
+        assert _close(scanned[0], eager)
+
+        remat_val = jax.jit(jax.checkpoint(frechet_distance))(*args)
+        assert remat_val.dtype == dtype
+        assert _close(remat_val, eager)
+
+        def _loss(mu_a: jax.Array) -> jax.Array:
+            return frechet_distance(mu_a, args[1], args[2], args[3])
+
+        for grad_fn in (jax.grad(_loss), jax.grad(jax.jit(_loss)), jax.grad(jax.checkpoint(_loss))):
+            grad_val = grad_fn(args[0])
+            assert grad_val.dtype == dtype
+            assert bool(jnp.all(jnp.isfinite(grad_val)))
+            assert bool(jnp.any(grad_val != 0))
+
+
+@pytest.mark.parametrize("narrow_dtype", [jnp.float16, jnp.bfloat16], ids=["float16", "bfloat16"])
+def test_fixed_metrics_promote_narrow_floats_to_float32_under_x64(
+    narrow_dtype: jnp.dtype,
+) -> None:
+    """Narrow floating inputs (float16, bfloat16) compute in float32 even under x64."""
+    with jax.enable_x64(True):
+        for entry in _FLOAT64_FIXED_ENTRIES:
+            args, kwargs = _call(entry)
+            narrow_args = tuple(_cast_float_value(a, narrow_dtype) for a in args)
+            narrow_kwargs = {k: _cast_float_value(v, narrow_dtype) for k, v in kwargs.items()}
+            out = jnp.asarray(_fn(entry)(*narrow_args, **narrow_kwargs))
+            assert out.dtype == jnp.float32, (
+                f"{entry.name}: {narrow_dtype} input returned {out.dtype} under x64"
+            )
+
+
+def test_float32_x64_exclusions_still_upcast() -> None:
+    """Every entry in ``_FLOAT32_X64_UPCAST_EXCLUSIONS`` still upcasts ``float32`` under x64."""
+    by_name = {entry.name: entry for entry in JIT_FLOAT_ENTRIES}
+    unknown = sorted(_FLOAT32_X64_UPCAST_EXCLUSIONS - set(by_name))
+    assert unknown == [], f"unknown _FLOAT32_X64_UPCAST_EXCLUSIONS: {unknown}"
+
+    stale: list[str] = []
+    with jax.enable_x64(True):
+        for name in sorted(_FLOAT32_X64_UPCAST_EXCLUSIONS):
+            entry = by_name[name]
+            args, kwargs = _call(entry)
+            args32 = tuple(_to_f32(a) for a in args)
+            kwargs32 = {k: _to_f32(v) for k, v in kwargs.items()}
+            out = jnp.asarray(_fn(entry)(*args32, **kwargs32))
+            if out.dtype == jnp.float32:
+                stale.append(name)
+
+    assert stale == [], f"stale _FLOAT32_X64_UPCAST_EXCLUSIONS (now float32): {stale}"

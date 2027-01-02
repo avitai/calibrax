@@ -311,8 +311,7 @@ def grassmann_distance(
     if rank_deficient not in RANK_DEFICIENT_CHOICES:
         msg = f"rank_deficient must be one of {RANK_DEFICIENT_CHOICES}, got {rank_deficient!r}"
         raise ValueError(msg)
-    u = jnp.asarray(u, dtype=jnp.float32)
-    v = jnp.asarray(v, dtype=jnp.float32)
+    u, v = _promote_working_float(jnp.asarray(u), jnp.asarray(v))
     if u.ndim != _MATRIX_NDIM or v.ndim != _MATRIX_NDIM or u.shape[0] != v.shape[0]:
         msg = f"grassmann_distance takes two (n, p) bases of one R^n, got {u.shape} and {v.shape}"
         raise ValueError(msg)
@@ -482,7 +481,7 @@ def ultrahyperbolic_distance(  # noqa: DOC502  # raised by _prepare_arrays and _
             does not match their size, or ``disconnected`` is not a choice.
     """
     # Two points on one pseudo-hyperboloid; the slicing below assumes a single point.
-    a, b = _prepare_arrays(a, b, dtype=jnp.float32)
+    a, b = _promote_working_float(*_prepare_arrays(a, b))
     _check_ultrahyperbolic_arguments(a.shape[-1], signature, disconnected)
     p, _ = signature
 
@@ -494,8 +493,8 @@ def ultrahyperbolic_distance(  # noqa: DOC502  # raised by _prepare_arrays and _
     if p == 1:
         # The haversine reads the upper sheet: a pair on the lower one is mirrored onto it, and
         # the broken geodesic's second leg, from -a to b, is carried onto b's sheet.
-        sheet_a = jnp.where(a[0] < 0.0, -1.0, 1.0)
-        sheet_b = jnp.where(b[0] < 0.0, -1.0, 1.0)
+        sheet_a = jnp.where(a[0] < 0.0, a.dtype.type(-1.0), 1.0)
+        sheet_b = jnp.where(b[0] < 0.0, b.dtype.type(-1.0), 1.0)
         spacelike = hyperboloid_haversine_distance(sheet_a * a, sheet_a * b)
         across = hyperboloid_haversine_distance(-sheet_b * a, sheet_b * b)
     else:

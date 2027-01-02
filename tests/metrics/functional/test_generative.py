@@ -445,6 +445,54 @@ class TestFrechetDistance:
         assert "gesvdj" not in val_mlir
         assert "gesvdj" not in grad_mlir
 
+    def test_frechet_distance_preserves_float64_and_keeps_float32_under_x64(self) -> None:
+        """``frechet_distance`` keeps float64 precision and stays float32 on float32/int32."""
+        with jax.enable_x64(True):
+            mean_a = jnp.array([0.3, -1.7, 0.9], dtype=jnp.float64)
+            mean_b = jnp.array([1.1, 0.4, -0.5], dtype=jnp.float64)
+            diag_a = jnp.array([1.3, 4.7, 9.2], dtype=jnp.float64)
+            diag_b = jnp.array([3.8, 1.9, 5.4], dtype=jnp.float64)
+            cov_a = jnp.diag(diag_a)
+            cov_b = jnp.diag(diag_b)
+            expected = np.float64(
+                np.sum((np.asarray(mean_a) - np.asarray(mean_b)) ** 2)
+                + np.sum((np.sqrt(np.asarray(diag_a)) - np.sqrt(np.asarray(diag_b))) ** 2)
+            )
+
+            got = frechet_distance(mean_a, cov_a, mean_b, cov_b)
+            assert got.dtype == jnp.float64
+            cond = mixed_condition_number(frechet_distance, mean_a, cov_a, mean_b, cov_b)
+            assert_forward_error(
+                got, expected, condition=cond, what="frechet_distance float64 diagonal"
+            )
+            assert (
+                frechet_distance(
+                    mean_a.astype(jnp.float32),
+                    cov_a.astype(jnp.float32),
+                    mean_b.astype(jnp.float32),
+                    cov_b.astype(jnp.float32),
+                ).dtype
+                == jnp.float32
+            )
+            assert (
+                frechet_distance(
+                    jnp.zeros(2, dtype=jnp.int32),
+                    jnp.eye(2, dtype=jnp.int32),
+                    jnp.ones(2, dtype=jnp.int32),
+                    jnp.eye(2, dtype=jnp.int32),
+                ).dtype
+                == jnp.float32
+            )
+            assert (
+                frechet_distance(
+                    jnp.zeros(2, dtype=jnp.int64),
+                    jnp.eye(2, dtype=jnp.int64),
+                    jnp.ones(2, dtype=jnp.int64),
+                    jnp.eye(2, dtype=jnp.int64),
+                ).dtype
+                == jnp.float32
+            )
+
 
 class TestInceptionScore:
     """Tests for inception_score and inception_score_per_split."""

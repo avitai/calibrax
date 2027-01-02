@@ -373,8 +373,7 @@ def jaccard_distance(a: ArrayLike, b: ArrayLike) -> jax.Array:
         >>> jaccard_distance(jnp.array([1, 1, 0]), jnp.array([1, 0, 1]))
         0.666...
     """
-    a_arr = jnp.asarray(a).ravel().astype(jnp.float32)
-    b_arr = jnp.asarray(b).ravel().astype(jnp.float32)
+    a_arr, b_arr = _promote_working_float(jnp.asarray(a).ravel(), jnp.asarray(b).ravel())
     intersection = jnp.sum(jnp.minimum(a_arr, b_arr))
     union = jnp.sum(jnp.maximum(a_arr, b_arr))
     return 1.0 - safe_divide(intersection, union)

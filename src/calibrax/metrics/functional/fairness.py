@@ -24,6 +24,7 @@ from jax.typing import ArrayLike
 
 from calibrax.metrics._types import MetricFn
 from calibrax.metrics._utils import (
+    _promote_working_float,
     _shape_mismatch_message,
     dense_labels,
     label_masks,
@@ -38,18 +39,17 @@ _MIN_GROUP_SIZE = 2
 
 
 def _group_rates(
-    masks: jax.Array, predictions: ArrayLike, targets: ArrayLike, *, positive: bool
+    masks: jax.Array, predictions: jax.Array, targets: jax.Array, *, positive: bool
 ) -> jax.Array:
     """Each group's rate of positive predictions among its positive (or negative) targets.
 
     The true positive rate with ``positive``, the false positive rate without; a group with no
     such targets has rate 0.
     """
-    predicted = (jnp.asarray(predictions, dtype=jnp.float32) > _POSITIVE_THRESHOLD).astype(
-        jnp.float32
-    )
-    actual = jnp.asarray(targets, dtype=jnp.float32) > _POSITIVE_THRESHOLD
-    among = (actual if positive else ~actual).astype(jnp.float32)
+    dtype = masks.dtype
+    predicted = (predictions > _POSITIVE_THRESHOLD).astype(dtype)
+    actual = targets > _POSITIVE_THRESHOLD
+    among = (actual if positive else ~actual).astype(dtype)
     highest = jax.lax.Precision.HIGHEST
     return safe_divide(
         jnp.matmul(masks, predicted * among, precision=highest),
@@ -97,13 +97,13 @@ def demographic_parity_ratio(
     # One prediction and one group per sample. `disparate_impact_ratio` delegates here,
     # so this covers both ratios. Both inputs are converted once and the check compares the
     # converted arrays.
-    scores = jnp.asarray(predictions, dtype=jnp.float32)
+    (scores,) = _promote_working_float(jnp.asarray(predictions))
     ids, count = dense_labels(protected_attribute, num_groups)
     if scores.shape != ids.shape:
         raise ValueError(_shape_mismatch_message(scores, ids))
-    masks, sizes = label_membership(ids, count)
+    masks, sizes = label_membership(ids, count, dtype=scores.dtype)
     present = sizes > 0
-    selected = (scores > _POSITIVE_THRESHOLD).astype(jnp.float32)
+    selected = (scores > _POSITIVE_THRESHOLD).astype(scores.dtype)
     rates = jnp.matmul(masks, selected, precision=jax.lax.Precision.HIGHEST) / jnp.where(
         present, sizes, 1.0
     )
@@ -140,9 +140,10 @@ def equalized_odds_difference(
         >>> equalized_odds_difference(preds, targets, groups)
         0.0
     """
-    masks, sizes = label_masks(protected_attribute, num_groups)
-    tprs = _group_rates(masks, predictions, targets, positive=True)
-    fprs = _group_rates(masks, predictions, targets, positive=False)
+    pred, tgt = _promote_working_float(jnp.asarray(predictions), jnp.asarray(targets))
+    masks, sizes = label_masks(protected_attribute, num_groups, dtype=pred.dtype)
+    tprs = _group_rates(masks, pred, tgt, positive=True)
+    fprs = _group_rates(masks, pred, tgt, positive=False)
     present = sizes > 0
     return jnp.maximum(_spread(tprs, present), _spread(fprs, present))
 
@@ -175,8 +176,9 @@ def equal_opportunity_difference(
         >>> equal_opportunity_difference(preds, targets, groups)
         0.0
     """
-    masks, sizes = label_masks(protected_attribute, num_groups)
-    return _spread(_group_rates(masks, predictions, targets, positive=True), sizes > 0)
+    pred, tgt = _promote_working_float(jnp.asarray(predictions), jnp.asarray(targets))
+    masks, sizes = label_masks(protected_attribute, num_groups, dtype=pred.dtype)
+    return _spread(_group_rates(masks, pred, tgt, positive=True), sizes > 0)
 
 
 def disparate_impact_ratio(  # noqa: DOC502  # raised by demographic_parity_ratio
@@ -241,8 +243,7 @@ def group_metric_breakdown(
         >>> group_metric_breakdown(mse, preds, targets, groups)
         {'0': 0.0, '1': 0.0}
     """
-    predictions = jnp.asarray(predictions, dtype=jnp.float32)
-    targets = jnp.asarray(targets, dtype=jnp.float32)
+    predictions, targets = _promote_working_float(jnp.asarray(predictions), jnp.asarray(targets))
     pa = jnp.asarray(protected_attribute)
 
     unique_vals = jnp.unique(pa)

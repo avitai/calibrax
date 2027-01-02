@@ -22,6 +22,23 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics`: resolved working floating-point dtypes via
+  `_promote_working_float` across 15 registered metrics
+  (`grassmann_distance`, `ultrahyperbolic_distance`, `demographic_parity_ratio`,
+  `disparate_impact_ratio`, `equal_opportunity_difference`,
+  `equalized_odds_difference`, `inception_score` / `inception_score_per_split`,
+  `graph_edit_distance_approx`, `shortest_path_distance`, `psnr`, `ms_ssim`,
+  `mel_cepstral_distortion`, `perplexity`, `jaccard_distance`,
+  `matthews_corrcoef`), `frechet_distance`, and `group_metric_breakdown` (plus
+  optional `dtype` on `label_masks` and `label_membership`), delegated
+  `recall_at_k` to `_expected_hits` with matching working dtype, and simplified
+  `_promote_working_float` to call `substrax.math.working_float_dtype(*arrays)`
+  directly so `float64` inputs stay `float64` under `jax.enable_x64(True)` while
+  integer, boolean, `float16`, `bfloat16`, and `float32` inputs compute in
+  `float32` without narrowing casts or silent upcasts; added direct
+  `_promote_working_float` unit tests, registry-wide jaxpr narrowing, `float32`
+  preservation (with stale-exclusion guard), transform composability, and
+  `float64` `grassmann_distance` and `frechet_distance` accuracy tests (#177).
 - `calibrax.metrics.learning`: fixed numerical accuracy, overflow, reduction, memory, and
   product-precision defects across the metric learning losses (#179):
   - `MetricLearningLoss` and `Reducer`: added optional masked reduction to `Reducer`, routed
