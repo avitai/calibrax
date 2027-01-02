@@ -1,6 +1,6 @@
 # Metric Learning Losses
 
-> Ran in 6.8 s on 1 cpu (python 3.12.14, jax 0.12.1, substrax 0.1.57, calibrax 0.1.42), from [`examples/metrics/metric_learning.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.ipynb)). Run it from the repository root:
+> Ran in 11.1 s on 1 cpu (python 3.12.14, jax 0.12.1, substrax 0.1.57, calibrax 0.1.42), from [`examples/metrics/metric_learning.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -101,9 +101,6 @@ def clustered_embeddings(key: jax.Array) -> tuple[jax.Array, jax.Array]:
     noise = jax.random.normal(noise_key, (8, EMBEDDING_DIM)) * NOISE
     return centroids[LABELS] + noise, key
 ```
-
-    An NVIDIA GPU may be present on this machine, but a CUDA-enabled jaxlib is not installed. Falling back to cpu.
-
 
 ### Step 2: Sweep the contrastive margin
 
@@ -388,7 +385,7 @@ if __name__ == "__main__":
       temperature=1.00  loss=1.567968
       temperature=2.00  loss=1.750083
     === ArcFaceLoss (Angular Margin) ===
-      loss                         46.815029
+      loss                         46.815025
       trainable parameters         64
       proxy matrix shape           [16, 4]
     === Gradient Norms ===
@@ -417,4 +414,4 @@ if __name__ == "__main__":
 - [Learning API reference](../../api-reference/metrics/learning.md): every loss and miner's
   signature
 
-<!-- substrax-notebooks: {"page": {"body": "320188ed613bb588c0c8f42d660e21e8afa6017668829170b18c4683d6ef8146", "figures": {}, "record": "b23f9956c97e3f13dba240b902d270bf1e45d67d011b7f0fec01014745f91f8d"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], [], ["text"]], "seconds": 6.8, "sha256": "0bc8493edce5f3cf9242d0d91233402201d7e8155a70e1a92a9ccc8fde70560f", "source": "examples/metrics/metric_learning.py", "versions": {"calibrax": "0.1.42", "jax": "0.12.1", "python": "3.12.14", "substrax": "0.1.57"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "1aae8ee579109be4027d1659c4cc15d91c3f3283dede5cdfcff51a06bdb80854", "figures": {}, "record": "94fe6965b4e5441dc48a3f46dd5b93fcba818923acb970825c5492e388ed4c89"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], [], ["text"]], "seconds": 11.1, "sha256": "0bc8493edce5f3cf9242d0d91233402201d7e8155a70e1a92a9ccc8fde70560f", "source": "examples/metrics/metric_learning.py", "versions": {"calibrax": "0.1.42", "jax": "0.12.1", "python": "3.12.14", "substrax": "0.1.57"}}} -->

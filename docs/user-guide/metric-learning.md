@@ -77,7 +77,12 @@ weight matrices*. They are `nnx.Module` subclasses with trainable parameters.
 
 ### ArcFaceLoss
 
-Additive angular margin: $\cos(\theta + m)$ for the target class.
+Additive angular margin: $\cos(\theta + m)$ for the target class, keeping
+$\cos(\theta)$ untouched for other classes. The target-class angle is computed
+with Kahan's unit-vector formula
+$\theta = 2 \operatorname{atan2}(\|e - w_y\|_2, \|e + w_y\|_2)$ so gradients
+stay accurate even as embeddings approach their class centres and remain finite
+at exact alignment ($\theta = 0$) or opposition ($\theta = \pi$).
 
 ```python
 import jax
@@ -124,8 +129,9 @@ practical for large class counts.
 ### ProxyNCALoss
 
 Pushes each sample toward its class proxy and away from other proxies using
-exact unit-normalized Euclidean distances (`substrax.math.scaled_norm`, with
-no additive epsilon floor):
+chunked scale-invariant Euclidean distances (`substrax.math.scaled_norm` over
+row chunks via `substrax.control_flow.map_in_chunks`, with no additive epsilon
+floor):
 
 ```python
 from calibrax.metrics.learning import ProxyNCALoss
@@ -231,14 +237,17 @@ def train_step(encoder, arcface, optimizer, batch_x, batch_labels):
 
 Where $N$ = batch size, $C$ = number of classes, $M$ = number of proxies.
 
-!!! tip "Reduction and Precision"
+!!! tip "Reduction, Working Precision, and Matmul Precision"
 
     All `MetricLearningLoss` subclasses accept a `reduction` parameter
-    (`"mean"` or `"sum"`). Default is `"mean"` (for `NTXentLoss`, averaged
-    only over anchors that have at least one positive pair). Angular margin
-    and proxy losses handle reduction internally. Every matrix product across
-    the learning losses states `jax.lax.Precision.HIGHEST` so float32
-    gradients preserve full precision on GPU and TPU backends.
+    (`"mean"` or `"sum"`) applied over active elements (upper-triangle pairs in
+    `ContrastiveLoss`, valid triplets in `TripletMarginLoss`, and anchors with
+    at least one positive pair in `NTXentLoss`). Default is `"mean"`. Narrow
+    floating inputs (`bfloat16`, `float16`) are promoted to `float32` via
+    `substrax.math.working_float_dtype` before computing element losses.
+    Angular margin and proxy losses handle reduction internally. Every matrix
+    product across the learning losses states `jax.lax.Precision.HIGHEST` so
+    float32 gradients preserve full precision on GPU and TPU backends.
 
 ## Next Steps
 
