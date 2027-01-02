@@ -39,19 +39,24 @@ loss = loss_fn(embeddings, labels)
 
 ### TripletMarginLoss
 
-Mines all valid (anchor, positive, negative) triplets from the batch using
+Evaluates `(anchor, positive, negative)` triplets from the batch using
 chunked whole-batch power-of-two scaled Euclidean distances
-(`substrax.math.pow2_divisor` with `substrax.math.safe_norm`).
+(`substrax.math.pow2_divisor` with `substrax.math.safe_norm`), either over
+all valid triplets given `labels` or over a pre-mined `MinedIndices` pytree.
 
 $$
 L = \max(0,\, d(a, p) - d(a, n) + m)
 $$
 
 ```python
-from calibrax.metrics.learning import TripletMarginLoss
+from calibrax.metrics.learning import HardNegativeMiner, TripletMarginLoss
 
 loss_fn = TripletMarginLoss(margin=0.2)
 loss = loss_fn(embeddings, labels)
+
+# Or evaluate only mined triplets inside a compiled step
+mined = HardNegativeMiner().mine(embeddings, labels)
+mined_loss = loss_fn(embeddings, mined=mined)
 ```
 
 ### NTXentLoss (InfoNCE)
@@ -171,45 +176,68 @@ loss = loss_fn(embeddings, labels)
 ## Miners
 
 Miners identify informative triplets from a batch before passing them to a
-loss function. This improves training efficiency by focusing on hard examples.
+loss function. Both miners compute chunked stop-gradient pairwise Euclidean distances via
+the shared whole-batch power-of-two scaled helper
+(`substrax.math.pow2_divisor` with `substrax.math.safe_norm` over 64-row
+chunks via `substrax.control_flow.map_in_chunks`, promoting narrow floating
+inputs via `substrax.math.working_float_dtype`) and return a fixed-shape
+`MinedIndices` pytree so selection composes with `jax.jit`, `jax.vmap`,
+`jax.lax.scan`, and `nnx.jit`. `SemiHardMiner` keeps pairs with non-finite distances valid so
+downstream losses report `NaN` rather than hiding corrupt embeddings.
 
 ```python
-from calibrax.metrics.learning import HardNegativeMiner, SemiHardMiner
+import jax
+from calibrax.metrics.learning import (
+    HardNegativeMiner,
+    SemiHardMiner,
+    TripletMarginLoss,
+)
 
 # Hard negatives: closest sample from a different class
-miner = HardNegativeMiner()
-indices = miner.mine(embeddings, labels)
-# indices.anchors, indices.positives, indices.negatives
+hard_miner = HardNegativeMiner()
+indices = jax.jit(hard_miner.mine)(embeddings, labels)
+# indices.anchors, indices.positives, indices.negatives, indices.valid
 
-# Semi-hard: farther than positive but within margin
-miner = SemiHardMiner(margin=1.0)
-indices = miner.mine(embeddings, labels)
+# Semi-hard: farther than positive but within margin (O(N^2 log N) time, O(N^2) memory)
+semi_hard_miner = SemiHardMiner(margin=1.0)
+indices = jax.jit(semi_hard_miner.mine)(embeddings, labels)
+
+# Pass mined triplets directly to TripletMarginLoss
+loss = TripletMarginLoss(margin=0.2)(embeddings, mined=indices)
 ```
 
-`MinedIndices` is a frozen dataclass with `anchors`, `positives`, and
-`negatives` arrays of matching length.
+`MinedIndices` is a frozen dataclass registered as a JAX pytree and Flax NNX
+data type with `anchors`, `positives`, `negatives`, and boolean `valid` arrays
+of fixed length `n * n` (one slot per `(anchor, positive)` pair in row-major
+order). Slots where `valid` is `False` hold placeholder indices and are masked
+out by `TripletMarginLoss`.
 
 ## Training Loop Integration
 
-All Tier 3 losses return differentiable JAX arrays. Use `nnx.grad()` for
-end-to-end training:
+All Tier 3 losses return differentiable JAX arrays. Use `nnx.jit` and
+`nnx.value_and_grad()` to compile mining and optimization into a single step:
 
 ```python
 import flax.nnx as nnx
 import optax
-from calibrax.metrics.learning import TripletMarginLoss
+from calibrax.metrics.learning import HardNegativeMiner, TripletMarginLoss
 
 # Simple encoder: Linear layer projecting to embedding space
 encoder = nnx.Linear(128, 32, rngs=nnx.Rngs(0))
+miner = HardNegativeMiner()
 loss_fn = TripletMarginLoss(margin=0.2)
 optimizer = nnx.Optimizer(encoder, optax.adam(1e-3), wrt=nnx.Param)
 
+@nnx.jit
 def train_step(encoder, optimizer, batch_x, batch_labels):
     def loss(encoder):
-        return loss_fn(encoder(batch_x), batch_labels)
+        embeddings = encoder(batch_x)
+        mined = miner.mine(embeddings, batch_labels)
+        return loss_fn(embeddings, mined=mined)
 
-    grads = nnx.grad(loss, wrt=nnx.Param)(encoder)
-    optimizer.update(grads)
+    value, grads = nnx.value_and_grad(loss, wrt=nnx.Param)(encoder)
+    optimizer.update(encoder, grads)
+    return value
 ```
 
 For losses with trainable parameters (ArcFace, CosFace, ProxyNCA,

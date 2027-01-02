@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from substrax.math import masked_mean, pow2_divisor
+from jax.typing import ArrayLike
+from substrax.math import masked_mean, pow2_divisor, working_float_dtype
 
 from calibrax.metrics._utils import normalize_l2
 from calibrax.metrics.learning._base import _pairwise_distances, MetricLearningLoss
+from calibrax.metrics.learning.miners import MinedIndices
 
 
 _MIN_PAIR_BATCH = 2
@@ -117,11 +119,15 @@ class TripletMarginLoss(MetricLearningLoss):
 
     L = max(0, d(anchor, positive) - d(anchor, negative) + margin)
 
-    Mines all valid triplets from the batch.
+    Accepts either ``(embeddings, labels)`` to evaluate all valid triplets in
+    the batch, or ``(embeddings, mined=mined)`` to evaluate a fixed-shape
+    ``MinedIndices`` selection produced by a triplet miner.
 
     Examples:
         >>> loss_fn = TripletMarginLoss(margin=0.2)
         >>> loss = loss_fn(embeddings, labels)
+        >>> mined = HardNegativeMiner().mine(embeddings, labels)
+        >>> loss = loss_fn(embeddings, mined=mined)
     """
 
     def __init__(self, margin: float = 0.2, *, reduction: str = "mean") -> None:
@@ -133,6 +139,71 @@ class TripletMarginLoss(MetricLearningLoss):
         """
         super().__init__(reduction=reduction)
         self._margin = margin
+
+    def __call__(
+        self,
+        embeddings: ArrayLike,
+        labels: ArrayLike | None = None,
+        *,
+        mined: MinedIndices | None = None,
+    ) -> jax.Array:
+        """Compute triplet margin loss from class labels or mined triplets.
+
+        Promotes narrow floating inputs (such as ``bfloat16`` or ``float16``) to
+        :func:`substrax.math.working_float_dtype` (at least ``float32``) before
+        computing distances and reducing over valid triplets.
+
+        Args:
+            embeddings: Batch of embedding vectors ``(batch_size, embedding_dim)``.
+            labels: Integer class labels ``(batch_size,)`` for all-triplets mode.
+                Mutually exclusive with ``mined``.
+            mined: Fixed-shape ``MinedIndices`` from a triplet miner. Mutually
+                exclusive with ``labels``.
+
+        Returns:
+            Scalar loss value as a differentiable JAX array.
+
+        Raises:
+            ValueError: If neither or both of ``labels`` and ``mined`` are provided.
+        """
+        if mined is not None:
+            if labels is not None:
+                raise ValueError("Pass either labels or mined, not both.")
+            emb = jnp.asarray(embeddings)
+            work_dtype = working_float_dtype(emb.dtype)
+            if emb.dtype != work_dtype:
+                emb = emb.astype(work_dtype)
+            return self._compute_mined_loss(emb, mined)
+        if labels is None:
+            raise ValueError("Either labels or mined must be provided.")
+        return super().__call__(embeddings, labels)
+
+    def _compute_mined_loss(
+        self,
+        embeddings: jax.Array,
+        mined: MinedIndices,
+    ) -> jax.Array:
+        """Compute triplet margin loss on fixed-shape mined triplets.
+
+        Computes the chunked pairwise distance matrix once via
+        :func:`_pairwise_distances` and gathers anchor-positive and
+        anchor-negative distances by index, avoiding ``O(n^2 * dim)`` per-slot
+        row copies.
+
+        Args:
+            embeddings: ``(batch_size, dim)`` embedding vectors in working dtype.
+            mined: Fixed-shape mined triplet indices and validity mask.
+
+        Returns:
+            Reduced scalar loss over valid mined triplets, or ``0.0`` with zero
+            gradient when no valid triplets exist.
+        """
+        distances = _pairwise_distances(embeddings)
+        ap_dist = distances[mined.anchors, mined.positives]
+        an_dist = distances[mined.anchors, mined.negatives]
+        zero = jnp.zeros((), dtype=distances.dtype)
+        per_triplet = jnp.maximum(ap_dist - an_dist + self._margin, zero)
+        return self._reducer(per_triplet, mask=jnp.asarray(mined.valid, dtype=bool))
 
     def _compute_loss(
         self,
