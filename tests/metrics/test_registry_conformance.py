@@ -1019,13 +1019,20 @@ def test_product_precision_is_highest(entry: MetricEntry) -> None:
 
     if entry.properties.is_differentiable:
         first, rest = args[0], args[1:]
-        grad_fn = jax.grad(lambda x: jnp.sum(jnp.asarray(bound(x, *rest), jnp.float32)))
-        grad_jaxpr = jax.make_jaxpr(grad_fn)(first).jaxpr
-        grad_offenders = _non_highest_products(grad_jaxpr)
-        assert grad_offenders == [], (
-            f"{entry.name} (grad) has inexact product(s) without Precision.HIGHEST: "
-            f"{grad_offenders}"
-        )
+
+        def scalar_loss(x: jax.Array) -> jax.Array:
+            return jnp.sum(jnp.asarray(bound(x, *rest), jnp.float32))
+
+        for label, grad_fn in (
+            ("grad", jax.grad(scalar_loss)),
+            ("grad(jit)", jax.grad(jax.jit(scalar_loss))),
+        ):
+            grad_jaxpr = jax.make_jaxpr(grad_fn)(first).jaxpr
+            grad_offenders = _non_highest_products(grad_jaxpr)
+            assert grad_offenders == [], (
+                f"{entry.name} ({label}) has inexact product(s) without Precision.HIGHEST: "
+                f"{grad_offenders}"
+            )
 
 
 def test_product_precision_check_catches_default_precision() -> None:
