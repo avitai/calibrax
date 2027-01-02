@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from jax.typing import ArrayLike
 from substrax.math import masked_mean, pow2_divisor
 
 from calibrax.metrics._utils import normalize_l2
@@ -40,23 +39,26 @@ class ContrastiveLoss(MetricLearningLoss):
         super().__init__(reduction=reduction)
         self._margin = margin
 
-    def _compute_loss(
+    def _scaled_pair_losses(
         self,
         embeddings: jax.Array,
         labels: jax.Array,
-    ) -> jax.Array:
-        """Compute contrastive loss for all pairs.
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Compute power-of-two scaled per-pair losses, active mask, and scale factor.
 
         Args:
             embeddings: (batch_size, dim) embedding vectors.
             labels: (batch_size,) class labels.
 
         Returns:
-            Per-pair loss array.
+            Tuple ``(pair_losses_scaled, mask, scale)``.
         """
         n = embeddings.shape[0]
+        zero = jnp.zeros((), dtype=embeddings.dtype)
+        one = jnp.ones((), dtype=embeddings.dtype)
         if n < _MIN_PAIR_BATCH:
-            return jnp.zeros((1,), dtype=embeddings.dtype)
+            return jnp.zeros((n, n), dtype=embeddings.dtype), jnp.zeros((n, n), dtype=bool), one
+
         distances = _pairwise_distances(embeddings)
 
         # Positive/negative masks
@@ -64,12 +66,10 @@ class ContrastiveLoss(MetricLearningLoss):
         # Upper triangle only (avoid duplicates and self-pairs)
         mask = jnp.triu(jnp.ones((n, n), dtype=bool), k=1)
 
-        zero = distances.dtype.type(0.0)
-        one = distances.dtype.type(1.0)
         margin = distances.dtype.type(self._margin)
 
-        # Scale distances by a power of two before squaring and summing so large
-        # batch sizes near 1e18 do not overflow the pair sum before averaging.
+        # Scale distances by a power of two before squaring and reducing so large
+        # batch sizes near 1e18 do not overflow intermediate pair sums.
         max_val = jnp.maximum(jnp.max(jnp.where(mask, distances, zero)), jnp.abs(margin))
         scale = pow2_divisor(max_val)
         inv_scale = one / scale
@@ -78,9 +78,38 @@ class ContrastiveLoss(MetricLearningLoss):
         neg_gap_scaled = jnp.maximum(margin - distances, zero) * inv_scale
         pos_loss = jnp.where(same_class, jnp.square(d_scaled), zero)
         neg_loss = jnp.where(~same_class, jnp.square(neg_gap_scaled), zero)
+        return pos_loss + neg_loss, mask, scale
 
-        mean_scaled = masked_mean(pos_loss + neg_loss, mask)
-        return ((mean_scaled * scale) * scale)[None]
+    def _compute_loss(
+        self,
+        embeddings: jax.Array,
+        labels: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Compute per-pair contrastive losses and the upper-triangle pair mask.
+
+        Args:
+            embeddings: (batch_size, dim) embedding vectors.
+            labels: (batch_size,) class labels.
+
+        Returns:
+            Tuple ``(pair_losses, mask)`` of shape ``(batch_size, batch_size)``.
+        """
+        pair_losses_scaled, mask, scale = self._scaled_pair_losses(embeddings, labels)
+        return (pair_losses_scaled * scale) * scale, mask
+
+    def _compute_and_reduce(self, embeddings: jax.Array, labels: jax.Array) -> jax.Array:
+        """Reduce scaled per-pair losses and restore the squared power-of-two scale.
+
+        Args:
+            embeddings: (batch_size, dim) embedding vectors.
+            labels: (batch_size,) class labels.
+
+        Returns:
+            Reduced scalar contrastive loss.
+        """
+        pair_losses_scaled, mask, scale = self._scaled_pair_losses(embeddings, labels)
+        reduced_scaled = self._reducer(pair_losses_scaled, mask=mask)
+        return (reduced_scaled * scale) * scale
 
 
 class TripletMarginLoss(MetricLearningLoss):
@@ -109,15 +138,15 @@ class TripletMarginLoss(MetricLearningLoss):
         self,
         embeddings: jax.Array,
         labels: jax.Array,
-    ) -> jax.Array:
-        """Compute triplet loss for all valid triplets.
+    ) -> tuple[jax.Array, jax.Array]:
+        """Compute per-triplet losses and the valid-triplet mask.
 
         Args:
             embeddings: (batch_size, dim) embedding vectors.
             labels: (batch_size,) class labels.
 
         Returns:
-            Per-triplet loss array (reduced to scalar via batch mean).
+            Tuple ``(triplet_loss, valid_mask)`` of shape ``(batch_size, batch_size, batch_size)``.
         """
         distances = _pairwise_distances(embeddings)
 
@@ -138,7 +167,7 @@ class TripletMarginLoss(MetricLearningLoss):
 
         # Valid triplet mask: anchor-positive pair AND anchor-negative pair
         valid_mask = ap_mask[:, :, None] & an_mask[:, None, :]
-        return masked_mean(triplet_loss, valid_mask)[None]
+        return triplet_loss, valid_mask
 
 
 class NTXentLoss(MetricLearningLoss):
@@ -168,12 +197,12 @@ class NTXentLoss(MetricLearningLoss):
         super().__init__(reduction=reduction)
         self._temperature = temperature
 
-    def _anchor_losses(
+    def _compute_loss(
         self,
         embeddings: jax.Array,
         labels: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        """Compute per-anchor losses and the mask of anchors with positives.
+        """Compute per-anchor NT-Xent losses and the mask of anchors with positives.
 
         Args:
             embeddings: (batch_size, dim) embedding vectors.
@@ -202,34 +231,3 @@ class NTXentLoss(MetricLearningLoss):
         zero = jnp.zeros((), dtype=sim_matrix.dtype)
         anchor_losses = jnp.where(has_pos, -log_num + log_denom, zero)
         return anchor_losses, has_pos
-
-    def _compute_loss(
-        self,
-        embeddings: jax.Array,
-        labels: jax.Array,
-    ) -> jax.Array:
-        """Compute per-anchor NT-Xent losses.
-
-        Args:
-            embeddings: (batch_size, dim) embedding vectors.
-            labels: (batch_size,) class labels.
-
-        Returns:
-            Per-anchor loss array, zero for anchors without a positive pair.
-        """
-        anchor_losses, _ = self._anchor_losses(embeddings, labels)
-        return anchor_losses
-
-    def __call__(self, embeddings: ArrayLike, labels: ArrayLike) -> jax.Array:
-        """Compute the reduced NT-Xent loss over anchors with positives.
-
-        Args:
-            embeddings: Batch of embedding vectors (batch_size, embedding_dim).
-            labels: Integer class labels (batch_size,).
-
-        Returns:
-            Scalar loss value reduced over anchors that have a positive pair,
-            or ``0.0`` when no positive pairs exist.
-        """
-        anchor_losses, has_pos = self._anchor_losses(jnp.asarray(embeddings), jnp.asarray(labels))
-        return self._reducer(anchor_losses, mask=has_pos)

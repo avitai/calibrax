@@ -10,9 +10,10 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 from flax import nnx
-from substrax.math import masked_mean, scaled_norm
+from substrax.math import masked_mean
 
 from calibrax.metrics._utils import normalize_l2
+from calibrax.metrics.learning._base import _pairwise_distances
 
 
 def _softplus_logsumexp(values: jax.Array, mask: jax.Array) -> jax.Array:
@@ -86,7 +87,7 @@ class ProxyNCALoss(nnx.Module):
         proxy_norm = normalize_l2(self._proxies[...], axis=-1)
 
         # Distances to all proxies (batch_size, num_classes)
-        distances = scaled_norm(emb_norm[:, None, :] - proxy_norm[None, :, :], axis=-1)
+        distances = _pairwise_distances(emb_norm, proxy_norm)
 
         # Negative distances for softmax
         neg_distances = -distances
