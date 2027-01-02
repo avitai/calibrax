@@ -25,7 +25,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.control_flow import segmented_remat_scan
-from substrax.math import pow2_divisor, scaled_norm, working_float_dtype
+from substrax.math import eigh, pow2_divisor, scaled_norm, working_float_dtype
 from substrax.solver import nan_when_false
 
 from calibrax.metrics._utils import _promote_working_float, safe_root
@@ -72,8 +72,8 @@ def spectral_distance(
     laplacian_b = jnp.diag(jnp.sum(b_scaled, axis=1)) - b_scaled
 
     # Eigenvalues (real and sorted for symmetric matrices)
-    eig_a = jnp.linalg.eigvalsh(laplacian_a)
-    eig_b = jnp.linalg.eigvalsh(laplacian_b)
+    eig_a, _ = eigh(laplacian_a)
+    eig_b, _ = eigh(laplacian_b)
 
     # Select subset of eigenvalues if requested
     if num_eigenvalues is not None:
@@ -329,8 +329,8 @@ def graph_edit_distance_approx(adj_a: ArrayLike, adj_b: ArrayLike) -> jax.Array:
     b = jnp.asarray(adj_b, dtype=jnp.float32)
 
     # Eigenvalue decomposition of adjacency matrices
-    eig_a = jnp.linalg.eigvalsh(a)
-    eig_b = jnp.linalg.eigvalsh(b)
+    eig_a, _ = eigh(a)
+    eig_b, _ = eigh(b)
 
     # Eigenvalue difference
     eigenvalue_diff = jnp.sum((eig_a - eig_b) ** 2)

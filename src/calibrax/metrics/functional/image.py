@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 from jax import image as jax_image, lax
 from jax.typing import ArrayLike, DTypeLike
-from substrax.math import pow2_divisor, working_float_dtype
+from substrax.math import eigh, pow2_divisor, working_float_dtype
 
 from calibrax.metrics._utils import _EPSILON, _prepare_arrays
 
@@ -369,7 +369,7 @@ def vendi_score(similarity_matrix: ArrayLike) -> jax.Array:
     zero = dtype.type(0.0)
     one = dtype.type(1.0)
     scale = pow2_divisor(jnp.max(jnp.abs(sim)))
-    eigenvalues = jnp.linalg.eigvalsh(sim * (one / scale))
+    eigenvalues, _ = eigh(sim * (one / scale))
 
     # Normalize eigenvalues; test != 0 rather than > 0 so NaN propagates instead of returning 1.0.
     eigenvalues = jnp.maximum(eigenvalues, zero)

@@ -38,6 +38,7 @@ from substrax.math import (
     pow2_divisor,
     qr,
     scaled_norm,
+    singular_values,
     working_float_dtype,
 )
 from substrax.solver import nan_when_false
@@ -177,13 +178,13 @@ def _principal_angles(u: jax.Array, v: jax.Array) -> jax.Array:
     highest = jax.lax.Precision.HIGHEST
     overlap = jnp.matmul(u.T, v, precision=highest)
     # Cosines in descending order pair with sines in ascending order, angle by angle.
-    cosines = jnp.clip(jnp.linalg.svd(overlap, compute_uv=False), 0.0, 1.0)
+    cosines = jnp.clip(singular_values(overlap), 0.0, 1.0)
     outside = (
         v - jnp.matmul(u, overlap, precision=highest)
         if u.shape[1] >= v.shape[1]
         else u - jnp.matmul(v, overlap.T, precision=highest)
     )
-    sines = jnp.clip(jnp.sort(jnp.linalg.svd(outside, compute_uv=False)), 0.0, 1.0)
+    sines = jnp.clip(jnp.sort(singular_values(outside)), 0.0, 1.0)
     sines = sines[: cosines.shape[0]]
     small = sines < _HALF_SQRT2
     # Each branch evaluated only on values where its derivative is finite (double where).
@@ -209,7 +210,7 @@ def _column_rank(m: jax.Array) -> jax.Array:
         The rank, an integer scalar.
     """
     _, r = jnp.linalg.qr(jax.lax.stop_gradient(m))
-    singular = jnp.linalg.svd(r, compute_uv=False)
+    singular = singular_values(r)
     tolerance = jnp.max(singular, initial=0.0) * max(m.shape) * jnp.finfo(m.dtype).eps
     return jnp.sum(singular > tolerance)
 
@@ -238,8 +239,8 @@ def _ye_lim_distance(u: jax.Array, v: jax.Array) -> jax.Array:
     basis_u = left_u * (jnp.arange(left_u.shape[1]) < rank_u)
     basis_v = left_v * (jnp.arange(left_v.shape[1]) < rank_v)
     cosines = jnp.clip(
-        jnp.linalg.svd(
-            jnp.matmul(basis_u.T, basis_v, precision=jax.lax.Precision.HIGHEST), compute_uv=False
+        singular_values(
+            jnp.matmul(basis_u.T, basis_v, precision=jax.lax.Precision.HIGHEST),
         ),
         0.0,
         1.0,

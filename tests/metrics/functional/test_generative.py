@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hypothesis import given, settings, strategies as st
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics.functional.generative import (
     closest_record_distances,
@@ -360,6 +361,89 @@ class TestFrechetDistance:
         # One sample has no covariance; the distance would otherwise come back as NaN.
         with pytest.raises(ValueError, match="at least two samples"):
             frechet_feature_distance(jnp.ones((n_real, 3)), jnp.ones((n_generated, 3)))
+
+    def test_feature_distance_transforms_and_float64_accuracy(self) -> None:
+        """Values and gradients match float64 under jit, vmap, scan, checkpoint, and grad(jit)."""
+        rng = np.random.default_rng(169)
+        real_np = rng.standard_normal((32, 8)).astype(np.float32)
+        gen_np = (1.3 * rng.standard_normal((32, 8)) + 0.4).astype(np.float32)
+
+        with jax.enable_x64(True):
+            real64 = jnp.asarray(real_np, dtype=jnp.float64)
+            gen64 = jnp.asarray(gen_np, dtype=jnp.float64)
+            ref_val = np.asarray(frechet_feature_distance(real64, gen64), dtype=np.float64)
+            cond_val = float(mixed_condition_number(frechet_feature_distance, real64, gen64))
+            ref_grad = np.asarray(
+                jax.grad(frechet_feature_distance, argnums=0)(real64, gen64), dtype=np.float64
+            )
+            cond_grad = float(
+                mixed_condition_number(jax.grad(frechet_feature_distance, argnums=0), real64, gen64)
+            )
+
+        real32 = jnp.asarray(real_np, dtype=jnp.float32)
+        gen32 = jnp.asarray(gen_np, dtype=jnp.float32)
+
+        assert_forward_error(
+            jax.jit(frechet_feature_distance)(real32, gen32),
+            ref_val,
+            condition=cond_val,
+            what="jit(frechet_feature_distance)",
+        )
+        vmap_vals = jax.jit(jax.vmap(frechet_feature_distance))(
+            jnp.stack([real32, gen32]), jnp.stack([gen32, real32])
+        )
+        assert_forward_error(
+            vmap_vals[0], ref_val, condition=cond_val, what="vmap(frechet_feature_distance)[0]"
+        )
+        assert_forward_error(
+            vmap_vals[1], ref_val, condition=cond_val, what="vmap(frechet_feature_distance)[1]"
+        )
+        _, scan_vals = jax.jit(
+            lambda xs: jax.lax.scan(
+                lambda carry, pair: (carry, frechet_feature_distance(pair[0], pair[1])),
+                jnp.zeros((), dtype=jnp.float32),
+                xs,
+            )
+        )((jnp.stack([real32, gen32]), jnp.stack([gen32, real32])))
+        assert_forward_error(
+            scan_vals[0], ref_val, condition=cond_val, what="scan(frechet_feature_distance)"
+        )
+
+        for label, grad_fn in (
+            ("grad", jax.grad(frechet_feature_distance, argnums=0)),
+            ("grad(jit)", jax.grad(jax.jit(frechet_feature_distance), argnums=0)),
+            ("grad(checkpoint)", jax.grad(jax.checkpoint(frechet_feature_distance), argnums=0)),
+        ):
+            assert_forward_error(
+                grad_fn(real32, gen32),
+                ref_grad,
+                condition=cond_grad,
+                what=f"{label}(frechet_feature_distance)",
+            )
+
+    def test_feature_distance_cuda_export_omits_gesvdj(self) -> None:
+        """CUDA StableHLO export of value and gradient avoids cuSOLVER ``gesvdj``."""
+        spec = jax.ShapeDtypeStruct((32, 8), jnp.float32)
+        val_mlir = "\n".join(
+            line
+            for line in jax.export.export(jax.jit(frechet_feature_distance), platforms=("cuda",))(
+                spec, spec
+            )
+            .mlir_module()
+            .splitlines()
+            if not line.lstrip().startswith("#loc")
+        )
+        grad_mlir = "\n".join(
+            line
+            for line in jax.export.export(
+                jax.jit(jax.grad(frechet_feature_distance, argnums=0)), platforms=("cuda",)
+            )(spec, spec)
+            .mlir_module()
+            .splitlines()
+            if not line.lstrip().startswith("#loc")
+        )
+        assert "gesvdj" not in val_mlir
+        assert "gesvdj" not in grad_mlir
 
 
 class TestInceptionScore:

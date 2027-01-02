@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.control_flow import check_batch_size
-from substrax.math import as_bool_mask, matrix_sqrtm, pow2_divisor, qr
+from substrax.math import as_bool_mask, matrix_sqrtm, pow2_divisor, qr, singular_values
 from substrax.validation import validate_positive_int
 
 from calibrax.metrics._utils import (
@@ -765,9 +765,8 @@ def frechet_feature_distance(real: ArrayLike, generated: ArrayLike) -> jax.Array
     _, generated_factor = qr(generated_shifted - generated_mean)
     real_dof, generated_dof = n_real - 1, n_generated - 1
     cross = jnp.sum(
-        jnp.linalg.svd(
+        singular_values(
             jnp.matmul(real_factor, generated_factor.T, precision=jax.lax.Precision.HIGHEST),
-            compute_uv=False,
         )
     )
     distance = (

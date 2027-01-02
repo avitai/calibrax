@@ -16,6 +16,10 @@ from calibrax.metrics.functional.graph import (
     shortest_path_distance,
     spectral_distance,
 )
+from tests.metrics._eigh_helpers import (
+    eval_with_poison_zero_eigh,
+    poison_gpu_allocator_with_nans,
+)
 
 
 # --- Test fixtures ---
@@ -89,6 +93,53 @@ class TestSpectralDistance:
         adj = _path_graph(3)
         result = spectral_distance(adj, adj)
         assert isinstance(result, jax.Array)
+
+    def test_empty_40_node_graph_is_zero_and_zero_eigh_safe(self) -> None:
+        """Empty 40-node graph returns exact 0.0, finite grads, and never passes zero to eigh."""
+        empty = jnp.zeros((40, 40), dtype=jnp.float32)
+        path = _path_graph(40).astype(jnp.float32)
+
+        # Positive control: bare jnp.linalg.eigvalsh fails the zero-triangle poison check.
+        poison_raw, raw_calls = eval_with_poison_zero_eigh(jnp.linalg.eigvalsh, empty)
+        assert raw_calls == 1
+        assert bool(jnp.all(jnp.isnan(poison_raw)))
+
+        for fn in (spectral_distance, jax.jit(spectral_distance)):
+            assert float(fn(empty, empty)) == 0.0
+            dist = fn(empty, path)
+            assert bool(jnp.isfinite(dist))
+            assert float(dist) > 0.0
+
+        grad_empty = jax.jit(jax.grad(spectral_distance, argnums=0))(empty, empty)
+        assert bool(jnp.all(jnp.isfinite(grad_empty)))
+
+        guarded_same, calls_same = eval_with_poison_zero_eigh(spectral_distance, empty, empty)
+        assert calls_same == 2
+        assert float(guarded_same) == 0.0
+
+        guarded_diff, calls_diff = eval_with_poison_zero_eigh(spectral_distance, empty, path)
+        assert calls_diff == 2
+        assert bool(jnp.isfinite(guarded_diff))
+        assert float(guarded_diff) > 0.0
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(
+        jax.default_backend() != "gpu",
+        reason="cuSOLVER syevd workspace NaN reproduction requires a GPU backend",
+    )
+    def test_empty_40_node_graph_gpu_after_nan_filled_memory(self) -> None:
+        """Empty 40-node graph stays finite on GPU after allocator memory held NaNs."""
+        empty = jnp.zeros((40, 40), dtype=jnp.float32)
+        path = _path_graph(40).astype(jnp.float32)
+        jit_dist = jax.jit(spectral_distance)
+        for _ in range(6):
+            poison_gpu_allocator_with_nans()
+            same = jit_dist(empty, empty).block_until_ready()
+            diff = jit_dist(empty, path).block_until_ready()
+            assert bool(jnp.isfinite(same))
+            assert float(same) == 0.0
+            assert bool(jnp.isfinite(diff))
+            assert float(diff) > 0.0
 
 
 def _two_clusters_weak_edge(cluster_size: int, bridge_weight: float) -> np.ndarray:
@@ -445,3 +496,49 @@ class TestGraphEditDistanceApprox:
         adj = _path_graph(3)
         result = graph_edit_distance_approx(adj, adj)
         assert isinstance(result, jax.Array)
+
+    def test_empty_40_node_graph_is_zero_and_zero_eigh_safe(self) -> None:
+        """Empty 40-node graph returns exact 0.0, finite grads, and never passes zero to eigh."""
+        empty = jnp.zeros((40, 40), dtype=jnp.float32)
+        path = _path_graph(40).astype(jnp.float32)
+
+        for fn in (graph_edit_distance_approx, jax.jit(graph_edit_distance_approx)):
+            assert float(fn(empty, empty)) == 0.0
+            dist = fn(empty, path)
+            assert bool(jnp.isfinite(dist))
+            assert float(dist) > 0.0
+
+        grad_empty = jax.jit(jax.grad(graph_edit_distance_approx, argnums=0))(empty, empty)
+        assert bool(jnp.all(jnp.isfinite(grad_empty)))
+
+        guarded_same, calls_same = eval_with_poison_zero_eigh(
+            graph_edit_distance_approx, empty, empty
+        )
+        assert calls_same == 2
+        assert float(guarded_same) == 0.0
+
+        guarded_diff, calls_diff = eval_with_poison_zero_eigh(
+            graph_edit_distance_approx, empty, path
+        )
+        assert calls_diff == 2
+        assert bool(jnp.isfinite(guarded_diff))
+        assert float(guarded_diff) > 0.0
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(
+        jax.default_backend() != "gpu",
+        reason="cuSOLVER syevd workspace NaN reproduction requires a GPU backend",
+    )
+    def test_empty_40_node_graph_gpu_after_nan_filled_memory(self) -> None:
+        """Empty 40-node graph stays finite on GPU after allocator memory held NaNs."""
+        empty = jnp.zeros((40, 40), dtype=jnp.float32)
+        path = _path_graph(40).astype(jnp.float32)
+        jit_dist = jax.jit(graph_edit_distance_approx)
+        for _ in range(6):
+            poison_gpu_allocator_with_nans()
+            same = jit_dist(empty, empty).block_until_ready()
+            diff = jit_dist(empty, path).block_until_ready()
+            assert bool(jnp.isfinite(same))
+            assert float(same) == 0.0
+            assert bool(jnp.isfinite(diff))
+            assert float(diff) > 0.0
