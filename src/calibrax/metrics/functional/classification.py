@@ -23,6 +23,7 @@ from substrax.solver import nan_when_false
 from calibrax.metrics._utils import (
     _EPSILON,
     _prepare_class_arrays,
+    _promote_working_float,
     reduce_values,
     safe_divide,
     sample_weights,
@@ -535,17 +536,18 @@ def matthews_corrcoef(predictions: ArrayLike, targets: ArrayLike) -> jax.Array:
     Returns:
         MCC as a scalar value.
     """
-    p = _to_class_indices(predictions)
-    p, t = _prepare_class_arrays(p, targets)
+    pred_raw, tgt_raw = _promote_working_float(jnp.asarray(predictions), jnp.asarray(targets))
+    dtype = pred_raw.dtype
+    p = _to_class_indices(pred_raw)
+    p, t = _prepare_class_arrays(p, tgt_raw)
     tp, fp, fn, tn = _binary_confusion_counts(p, t)
 
-    numerator = tp * tn - fp * fn
-    denominator = jnp.sqrt(
-        (tp + fp).astype(jnp.float32)
-        * (tp + fn).astype(jnp.float32)
-        * (tn + fp).astype(jnp.float32)
-        * (tn + fn).astype(jnp.float32)
-    )
+    tp_f = tp.astype(dtype)
+    fp_f = fp.astype(dtype)
+    fn_f = fn.astype(dtype)
+    tn_f = tn.astype(dtype)
+    numerator = tp_f * tn_f - fp_f * fn_f
+    denominator = jnp.sqrt((tp_f + fp_f) * (tp_f + fn_f) * (tn_f + fp_f) * (tn_f + fn_f))
     return safe_divide(numerator, denominator)
 
 

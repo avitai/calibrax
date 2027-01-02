@@ -15,7 +15,6 @@ from substrax.math import (
     as_bool_mask,
     floor_at,
     pow2_divisor,
-    promote_dtypes,
     safe_asinh,
     safe_divide,
     safe_hypot,
@@ -332,7 +331,9 @@ def dense_labels(labels: ArrayLike, num_labels: int | None) -> tuple[jax.Array, 
     return inverse.reshape(ids.shape), int(values.shape[0])
 
 
-def label_masks(labels: ArrayLike, num_labels: int | None) -> tuple[jax.Array, jax.Array]:
+def label_masks(
+    labels: ArrayLike, num_labels: int | None, *, dtype: DTypeLike = jnp.float32
+) -> tuple[jax.Array, jax.Array]:
     """One-hot membership of each label id, ``(k, n)`` as floats, and each id's size ``(k,)``.
 
     Ids come from :func:`dense_labels`: ``num_labels`` given traces, None counts eagerly.
@@ -340,14 +341,17 @@ def label_masks(labels: ArrayLike, num_labels: int | None) -> tuple[jax.Array, j
     Args:
         labels: Integer labels, shape ``(n,)``.
         num_labels: The number of ids, or None to count the distinct labels.
+        dtype: Floating dtype for the returned membership masks and group sizes.
 
     Returns:
         The membership masks and the members per id; an unused id has size 0.
     """
-    return label_membership(*dense_labels(labels, num_labels))
+    return label_membership(*dense_labels(labels, num_labels), dtype=dtype)
 
 
-def label_membership(ids: jax.Array, count: int) -> tuple[jax.Array, jax.Array]:
+def label_membership(
+    ids: jax.Array, count: int, *, dtype: DTypeLike = jnp.float32
+) -> tuple[jax.Array, jax.Array]:
     """One-hot membership of ids already from :func:`dense_labels`, and each id's size.
 
     For a caller that also needs the ids, to check their shape against another input, so the
@@ -356,11 +360,12 @@ def label_membership(ids: jax.Array, count: int) -> tuple[jax.Array, jax.Array]:
     Args:
         ids: Label ids ``0..count-1``, shape ``(n,)``.
         count: The number of ids.
+        dtype: Floating dtype for the returned membership masks and group sizes.
 
     Returns:
         The membership masks ``(count, n)`` as floats and the members per id ``(count,)``.
     """
-    masks = (ids[None, :] == jnp.arange(count)[:, None]).astype(jnp.float32)
+    masks = (ids[None, :] == jnp.arange(count)[:, None]).astype(dtype)
     return masks, jnp.sum(masks, axis=1)
 
 
@@ -406,12 +411,12 @@ _MULTIVARIATE_ENSEMBLE_NDIM = 3
 def _promote_working_float(*arrays: jax.Array) -> tuple[jax.Array, ...]:
     """Promote converted JAX arrays to a common floating dtype of at least ``float32``.
 
-    Delegates to :func:`substrax.math.promote_dtypes` and
-    :func:`substrax.math.working_float_dtype`: narrow floating-point (``float16``,
-    ``bfloat16``) and integer arrays upcast to at least ``float32`` so reductions and
-    pairwise scores do not overflow or lose mantissa precision in half precision, while
-    keeping explicit ``float32`` inputs in ``float32`` and preserving ``float64`` (including
-    weakly typed floats and integers when ``jax.enable_x64(True)`` is active).
+    Delegates to :func:`substrax.math.working_float_dtype`: narrow floating-point
+    (``float16``, ``bfloat16``), integer, and boolean arrays compute in ``float32`` so
+    reductions and pairwise scores avoid half-precision loss without silently widening
+    to ``float64`` under ``jax.enable_x64(True)``, while keeping explicit ``float32``
+    inputs in ``float32`` and preserving ``float64`` when ``jax.enable_x64(True)`` is
+    active.
 
     Args:
         *arrays: One or more converted JAX arrays.
@@ -419,7 +424,7 @@ def _promote_working_float(*arrays: jax.Array) -> tuple[jax.Array, ...]:
     Returns:
         Tuple of JAX arrays cast to their promoted working floating dtype.
     """
-    dtype = working_float_dtype(promote_dtypes(*arrays, 0.0))
+    dtype = working_float_dtype(*arrays)
     return tuple(arr if arr.dtype == dtype else arr.astype(dtype) for arr in arrays)
 
 

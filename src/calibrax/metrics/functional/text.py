@@ -20,7 +20,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
-from calibrax.metrics._utils import substitute_excluded
+from calibrax.metrics._utils import _promote_working_float, substitute_excluded
 
 
 def _tokenize(text: str | Sequence[Hashable]) -> list[Hashable]:
@@ -254,10 +254,11 @@ def perplexity(log_probabilities: ArrayLike, *, mask: ArrayLike | None = None) -
         1.0
         >>> perplexity(jnp.array([-1.0, -9.0]), mask=jnp.array([1, 0]))  # e
     """
-    log_probs = jnp.asarray(log_probabilities, dtype=jnp.float32)
+    log_probs_raw = jnp.asarray(log_probabilities)
     if mask is None:
+        (log_probs,) = _promote_working_float(log_probs_raw)
         return jnp.exp(-jnp.mean(log_probs))
-    weights = jnp.asarray(mask, dtype=jnp.float32)
+    log_probs, weights = _promote_working_float(log_probs_raw, jnp.asarray(mask))
     if weights.shape != log_probs.shape:
         msg = f"mask shape {weights.shape} must match log_probabilities shape {log_probs.shape}"
         raise ValueError(msg)

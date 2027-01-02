@@ -349,7 +349,7 @@ def mel_cepstral_distortion(  # noqa: DOC502  # raised by _prepare_arrays
     """
     # Two signals over the same frames. Without this the mismatch surfaces from inside
     # the mel filterbank, which reports its own shapes rather than the ones passed in.
-    predictions, targets = _prepare_arrays(predictions, targets, dtype=jnp.float32)
+    predictions, targets = _promote_working_float(*_prepare_arrays(predictions, targets))
 
     # Compute magnitude spectra
     spec_pred = jnp.abs(jnp.fft.rfft(predictions))

@@ -704,16 +704,21 @@ def frechet_distance(
     def _symmetrize(matrix: jax.Array) -> jax.Array:
         return 0.5 * (matrix + matrix.T)
 
-    cov_a = _symmetrize(jnp.asarray(cov_a, dtype=jnp.float32))
-    cov_b = _symmetrize(jnp.asarray(cov_b, dtype=jnp.float32))
-    diff = jnp.asarray(mean_a, dtype=jnp.float32) - jnp.asarray(mean_b, dtype=jnp.float32)
+    mean_a_arr, cov_a_arr, mean_b_arr, cov_b_arr = _promote_working_float(
+        jnp.asarray(mean_a), jnp.asarray(cov_a), jnp.asarray(mean_b), jnp.asarray(cov_b)
+    )
+    cov_a_arr = _symmetrize(cov_a_arr)
+    cov_b_arr = _symmetrize(cov_b_arr)
+    diff = mean_a_arr - mean_b_arr
     highest = jax.lax.Precision.HIGHEST
-    sqrt_cov_a = matrix_sqrtm(cov_a)
+    sqrt_cov_a = matrix_sqrtm(cov_a_arr)
     sandwich = jnp.matmul(
-        jnp.matmul(sqrt_cov_a, cov_b, precision=highest), sqrt_cov_a, precision=highest
+        jnp.matmul(sqrt_cov_a, cov_b_arr, precision=highest), sqrt_cov_a, precision=highest
     )
     cross = matrix_sqrtm(_symmetrize(sandwich))
-    distance = jnp.sum(diff**2) + jnp.trace(cov_a) + jnp.trace(cov_b) - 2.0 * jnp.trace(cross)
+    distance = (
+        jnp.sum(diff**2) + jnp.trace(cov_a_arr) + jnp.trace(cov_b_arr) - 2.0 * jnp.trace(cross)
+    )
     return jnp.maximum(distance, 0.0)
 
 
@@ -794,7 +799,7 @@ def inception_score_per_split(probabilities: ArrayLike, *, splits: int = 10) -> 
     Raises:
         ValueError: If ``splits`` is not between 1 and the number of samples.
     """
-    p = jnp.asarray(probabilities, dtype=jnp.float32)
+    (p,) = _promote_working_float(jnp.asarray(probabilities))
     n_samples = p.shape[0]
     valid_splits = validate_positive_int(splits, "splits")
     if valid_splits > n_samples:

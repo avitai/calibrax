@@ -280,10 +280,14 @@ def shortest_path_distance(
         >>> float(dist[0, 2])
         2.0
     """
-    adj = jnp.asarray(adjacency_matrix, dtype=jnp.float32)
+    (adj,) = _promote_working_float(jnp.asarray(adjacency_matrix))
     n = adj.shape[0]
 
-    dist = jnp.where(adj > 0, adj, jnp.inf) if weighted else jnp.where(adj > 0, 1.0, jnp.inf)
+    dist = (
+        jnp.where(adj > 0, adj, jnp.inf)
+        if weighted
+        else jnp.where(adj > 0, adj.dtype.type(1.0), jnp.inf)
+    )
 
     # Zero diagonal
     dist = dist.at[jnp.arange(n), jnp.arange(n)].set(0.0)
@@ -325,8 +329,7 @@ def graph_edit_distance_approx(adj_a: ArrayLike, adj_b: ArrayLike) -> jax.Array:
         >>> graph_edit_distance_approx(adj, adj)
         0.0
     """
-    a = jnp.asarray(adj_a, dtype=jnp.float32)
-    b = jnp.asarray(adj_b, dtype=jnp.float32)
+    a, b = _promote_working_float(jnp.asarray(adj_a), jnp.asarray(adj_b))
 
     # Eigenvalue decomposition of adjacency matrices
     eig_a, _ = eigh(a)

@@ -15,7 +15,7 @@ from jax import image as jax_image, lax
 from jax.typing import ArrayLike, DTypeLike
 from substrax.math import eigh, pow2_divisor, working_float_dtype
 
-from calibrax.metrics._utils import _EPSILON, _prepare_arrays
+from calibrax.metrics._utils import _EPSILON, _prepare_arrays, _promote_working_float
 
 
 # Images are (H, W) for one channel or (H, W, C).
@@ -170,7 +170,7 @@ def psnr(predictions: ArrayLike, targets: ArrayLike, *, max_val: float = 1.0) ->
         ValueError: If ``predictions`` and ``targets`` do not have the same shape.
     """
     # The docstring documents one shape for both images.
-    predictions, targets = _prepare_arrays(predictions, targets, dtype=jnp.float32)
+    predictions, targets = _promote_working_float(*_prepare_arrays(predictions, targets))
     mse_val = jnp.mean((predictions - targets) ** 2)
 
     # Clamp MSE to avoid inf
@@ -280,8 +280,7 @@ def ms_ssim(
     if power_factors is None:
         power_factors = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
 
-    pred_arr = jnp.asarray(predictions, dtype=jnp.float32)
-    tgt_arr = jnp.asarray(targets, dtype=jnp.float32)
+    pred_arr, tgt_arr = _promote_working_float(jnp.asarray(predictions), jnp.asarray(targets))
 
     n_scales = len(power_factors)
     is_multichannel = pred_arr.ndim == _MULTICHANNEL_NDIM
@@ -338,8 +337,8 @@ def ms_ssim(
             cs_values.append(ssim_val)  # Last scale uses full SSIM
 
     # Product of contrast-structure raised to power factors
-    cs_arr = jnp.array(cs_values)
-    pf_arr = jnp.array(power_factors)
+    cs_arr = jnp.asarray(cs_values, dtype=pred_arr.dtype)
+    pf_arr = jnp.asarray(power_factors, dtype=pred_arr.dtype)
     return jnp.prod(jnp.maximum(cs_arr, _EPSILON) ** pf_arr)
 
 
