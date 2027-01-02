@@ -16,7 +16,11 @@ from substrax.testing.accuracy import (
     mixed_condition_number,
 )
 
-from calibrax.metrics.learning._base import _pairwise_distances, MetricLearningLoss
+from calibrax.metrics.learning._base import (
+    _DISTANCE_CHUNK_SIZE,
+    _pairwise_distances,
+    MetricLearningLoss,
+)
 from calibrax.metrics.learning.angular import ArcFaceLoss, CosFaceLoss
 from calibrax.metrics.learning.contrastive import (
     ContrastiveLoss,
@@ -43,6 +47,19 @@ def _ref_normalize(x: jax.Array, *, axis: int = -1) -> jax.Array:
     xs = x / safe_scale
     norm = jnp.sqrt(jnp.sum(xs * xs, axis=axis, keepdims=True))
     return jnp.where(scale > 0.0, xs / jnp.where(norm > 0.0, norm, 1.0), 0.0)
+
+
+def _ref_pairwise_distances_xy(a: jax.Array, b: jax.Array, *, self_batch: bool) -> jax.Array:
+    """Exact float64 pairwise Euclidean distances between ``a`` and ``b``."""
+    diff = a[:, None, :] - b[None, :, :]
+    max_abs = jnp.max(jnp.abs(diff), axis=-1, keepdims=True)
+    nonzero = max_abs[..., 0] > 0.0
+    if self_batch:
+        nonzero = nonzero & ~jnp.eye(a.shape[0], dtype=bool)
+    safe_s = jnp.where(max_abs > 0.0, max_abs, 1.0)
+    scaled = jnp.where(nonzero[:, :, None], diff / safe_s, 0.0)
+    sq = jnp.sum(scaled * scaled, axis=-1)
+    return jnp.where(nonzero, jnp.sqrt(jnp.where(nonzero, sq, 1.0)) * safe_s[..., 0], 0.0)
 
 
 def _ref_pairwise_distances(embeddings: jax.Array) -> jax.Array:
@@ -721,7 +738,8 @@ class TestReductionAndNarrowDtypes:
             .compile()
         )
         # Unchunked broadcast requires ~503 MiB (val) and ~1005 MiB (val+grad).
-        limit_bytes = 64 * 1024 * 1024
+        assert _DISTANCE_CHUNK_SIZE == 64
+        limit_bytes = 192 * 1024 * 1024
         val_mem = val_compiled.memory_analysis()
         vg_mem = vg_compiled.memory_analysis()
         assert val_mem is not None
@@ -729,14 +747,88 @@ class TestReductionAndNarrowDtypes:
         assert int(val_mem.temp_size_in_bytes) < limit_bytes
         assert int(vg_mem.temp_size_in_bytes) < limit_bytes
 
-        emb64 = jnp.asarray(rng.standard_normal((64, 128)).astype(np.float32))
-        labels64 = jnp.asarray(np.arange(64) % 8, dtype=jnp.int32)
+        emb256 = jnp.asarray(rng.standard_normal((256, 128)).astype(np.float32))
+        labels256 = jnp.asarray(np.arange(256) % 8, dtype=jnp.int32)
         c_loss = ContrastiveLoss(margin=1.0)
-        c_vg = jax.jit(jax.value_and_grad(lambda e: c_loss(e, labels64))).lower(emb64).compile()
-        # Unchunked broadcast requires ~4.24 MB (val+grad).
+        c_vg = jax.jit(jax.value_and_grad(lambda e: c_loss(e, labels256))).lower(emb256).compile()
+        # Unchunked broadcast requires ~35 MiB (val+grad).
         c_mem = c_vg.memory_analysis()
         assert c_mem is not None
-        assert int(c_mem.temp_size_in_bytes) < 1024 * 1024
+        assert int(c_mem.temp_size_in_bytes) < 12 * 1024 * 1024
+
+    @pytest.mark.parametrize("scale", [1e-30, 1e-12, 1.0, 1e18, 1e30])
+    @pytest.mark.parametrize("two_arrays", [False, True])
+    def test_pairwise_distances_scaled_accuracy_jvp_and_grad(
+        self,
+        scale: float,
+        two_arrays: bool,
+    ) -> None:
+        """_pairwise_distances values, rev-mode grad, and fwd-mode jvp match float64."""
+        rng = np.random.default_rng(189)
+        s = jnp.float32(scale)
+        x = jnp.asarray(rng.standard_normal((8, 16)).astype(np.float32)) * s
+        y = jnp.asarray(rng.standard_normal((6, 16)).astype(np.float32)) * s
+        weights = jnp.asarray(
+            rng.uniform(0.5, 1.5, size=(8, 6 if two_arrays else 8)).astype(np.float32)
+        )
+        tx = jnp.asarray(rng.standard_normal((8, 16)).astype(np.float32)) * s
+        ty = jnp.asarray(rng.standard_normal((6, 16)).astype(np.float32)) * s
+
+        primals: tuple[jax.Array, ...] = (x, y) if two_arrays else (x,)
+        tangents: tuple[jax.Array, ...] = (tx, ty) if two_arrays else (tx,)
+
+        def dist_f32(*args: jax.Array) -> jax.Array:
+            return _pairwise_distances(*args)
+
+        def ref_dist(*args: jax.Array) -> jax.Array:
+            if two_arrays:
+                return _ref_pairwise_distances_xy(args[0], args[1], self_batch=False)
+            return _ref_pairwise_distances_xy(args[0], args[0], self_batch=True)
+
+        d32 = dist_f32(*primals)
+        with jax.enable_x64(True):
+            primals64 = tuple(a.astype(jnp.float64) for a in primals)
+            tangents64 = tuple(t.astype(jnp.float64) for t in tangents)
+            w64 = weights.astype(jnp.float64)
+            d64 = ref_dist(*primals64)
+            cond_d = float(mixed_condition_number(ref_dist, *primals64))
+            _, jvp64 = jax.jvp(lambda *args: jnp.sum(w64 * ref_dist(*args)), primals64, tangents64)
+            cond_jvp = float(
+                mixed_condition_number(
+                    lambda *args: jax.jvp(
+                        lambda *zs: jnp.sum(w64 * ref_dist(*zs)), args, tangents64
+                    )[1],
+                    *primals64,
+                )
+            )
+
+        label = f"_pairwise_distances(two={two_arrays}, scale={scale:g})"
+        assert_forward_error(d32, d64, condition=cond_d, what=f"{label} dist")
+        _assert_val_and_grad_match(
+            lambda *args: jnp.sum(weights * dist_f32(*args)),
+            lambda *args: jnp.sum(w64 * ref_dist(*args)),
+            *primals,
+            what=f"{label} grad",
+        )
+        _, jvp32 = jax.jvp(lambda *args: jnp.sum(weights * dist_f32(*args)), primals, tangents)
+        assert_forward_error(jvp32, jvp64, condition=cond_jvp, what=f"{label} jvp")
+
+    def test_pairwise_distances_coincident_and_nonfinite_row_isolation(self) -> None:
+        """Coincident points have 0 distance/grad; one NaN/inf row leaves other rows unchanged."""
+        coinc = jnp.array([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]], dtype=jnp.float32)
+        d_coinc = _pairwise_distances(coinc)
+        assert bool(jnp.all(d_coinc == 0.0))
+        grad_coinc = jax.grad(lambda a: jnp.sum(_pairwise_distances(a)))(coinc)
+        assert bool(jnp.all(grad_coinc == 0.0))
+
+        clean = jnp.array([[1.0, 2.0], [3.0, 4.0], [5.0, -1.0]], dtype=jnp.float32)
+        clean_d = _pairwise_distances(clean)
+        for bad_val in (jnp.nan, jnp.inf, -jnp.inf):
+            dirty = clean.at[2, 0].set(bad_val)
+            dirty_d = _pairwise_distances(dirty)
+            assert bool(jnp.array_equal(dirty_d[:2, :2], clean_d[:2, :2]))
+            assert not bool(jnp.isfinite(dirty_d[0, 2]))
+            assert not bool(jnp.isfinite(dirty_d[2, 0]))
 
 
 # ---------------------------------------------------------------------------

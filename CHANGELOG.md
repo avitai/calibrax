@@ -44,12 +44,13 @@ and uses semantic versioning while the public API stabilizes.
     and accurate up to `scale=1000` (including embeddings opposite to their proxies and
     unrepresented or single-class batches).
   - `ContrastiveLoss`, `TripletMarginLoss`, and `ProxyNCALoss`: shared a chunked
-    `_pairwise_distances(x, y=None)` helper in `learning/_base.py` using
-    `substrax.control_flow.map_in_chunks` and `substrax.math.scaled_norm` (with power-of-two
-    scaling before squaring in `ContrastiveLoss`), eliminating the `+ 1e-8` distance floor,
-    bounding temporary memory on large batches/class counts, eliminating bias at small scales
-    (`1e-6`), overflow at large scales (`1e18` to `1e20`), and non-zero distances at coincident
-    points.
+    `_pairwise_distances(x, y=None, *, chunk_size=64)` helper in `learning/_base.py` that scales
+    the batch once with `substrax.math.pow2_divisor` and applies `substrax.math.safe_norm` over
+    row chunks via `substrax.control_flow.map_in_chunks` (with power-of-two scaling before
+    squaring in `ContrastiveLoss`), eliminating the `+ 1e-8` distance floor, bounding temporary
+    memory on large batches/class counts, eliminating bias at small scales (`1e-6`), overflow at
+    large scales (`1e18` to `1e20`), and non-zero distances at coincident points (pairs roughly
+    `1e-22` times closer than the largest entry in the batch flush to `0` on CPU).
   - `NTXentLoss`, `ArcFaceLoss`, `CosFaceLoss`, and `ProxyAnchorLoss`: stated
     `precision=jax.lax.Precision.HIGHEST` on every matrix product and matched `one_hot` dtypes to
     the working dtype.
