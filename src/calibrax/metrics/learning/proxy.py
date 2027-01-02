@@ -10,8 +10,34 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 from flax import nnx
+from substrax.math import masked_mean, scaled_norm
 
-from calibrax.metrics._utils import _EPSILON, normalize_l2
+from calibrax.metrics._utils import normalize_l2
+
+
+def _softplus_logsumexp(values: jax.Array, mask: jax.Array) -> jax.Array:
+    """Compute ``log(1 + sum(exp(values), where=mask))`` along axis 1 without overflow.
+
+    Evaluates ``softplus(logsumexp(values, axis=1, where=mask))`` while supplying a
+    finite dummy entry in column 0 for empty rows so ``logsumexp`` never subtracts
+    ``-inf`` from ``-inf`` and empty rows return ``0.0`` with zero gradient.
+
+    Args:
+        values: (num_classes, batch_size) scaled similarity scores.
+        mask: (num_classes, batch_size) boolean inclusion mask.
+
+    Returns:
+        (num_classes,) per-class aggregated loss terms.
+    """
+    zero = jnp.zeros((), dtype=values.dtype)
+    if values.shape[1] == 0:
+        return jnp.zeros(values.shape[0], dtype=values.dtype)
+    has_entries = jnp.any(mask, axis=1)
+    first_col = jnp.arange(values.shape[1]) == 0
+    safe_mask = mask | ((~has_entries[:, None]) & first_col[None, :])
+    safe_values = jnp.where(mask, values, zero)
+    lse = jax.nn.logsumexp(safe_values, axis=1, where=safe_mask)
+    return jnp.where(has_entries, jax.nn.softplus(lse), zero)
 
 
 class ProxyNCALoss(nnx.Module):
@@ -60,16 +86,14 @@ class ProxyNCALoss(nnx.Module):
         proxy_norm = normalize_l2(self._proxies[...], axis=-1)
 
         # Distances to all proxies (batch_size, num_classes)
-        distances = jnp.sqrt(
-            jnp.sum((emb_norm[:, None, :] - proxy_norm[None, :, :]) ** 2, axis=-1) + _EPSILON
-        )
+        distances = scaled_norm(emb_norm[:, None, :] - proxy_norm[None, :, :], axis=-1)
 
         # Negative distances for softmax
         neg_distances = -distances
 
         # Cross-entropy: push toward positive proxy
         log_probs = jax.nn.log_softmax(neg_distances, axis=-1)
-        one_hot = jax.nn.one_hot(labels, self._proxies[...].shape[0])
+        one_hot = jax.nn.one_hot(labels, self._proxies[...].shape[0], dtype=log_probs.dtype)
         loss = -jnp.sum(one_hot * log_probs, axis=-1)
 
         return jnp.mean(loss)
@@ -127,23 +151,20 @@ class ProxyAnchorLoss(nnx.Module):
         proxy_norm = normalize_l2(self._proxies[...], axis=-1)
 
         # Cosine similarity (num_classes, batch_size)
-        similarity = proxy_norm @ emb_norm.T
+        similarity = jnp.matmul(proxy_norm, emb_norm.T, precision=jax.lax.Precision.HIGHEST)
 
         # For each proxy, compute positive and negative losses
-        one_hot = jax.nn.one_hot(labels, num_classes)  # (batch, num_classes)
-        pos_mask = one_hot.T  # (num_classes, batch)
-        neg_mask = 1.0 - pos_mask
+        pos_mask = labels[None, :] == jnp.arange(num_classes)[:, None]
+        neg_mask = ~pos_mask
 
-        # Positive loss: LogSumExp of -(similarity - margin) for positive samples
+        # Positive loss: log(1 + sum(exp(-scale * (similarity - margin))))
         pos_sim = self._scale * (similarity - self._margin)
-        pos_loss = jnp.log(1.0 + jnp.sum(jnp.exp(-pos_sim) * pos_mask, axis=1) + _EPSILON)
+        pos_loss = _softplus_logsumexp(-pos_sim, pos_mask)
 
-        # Negative loss: LogSumExp of (similarity + margin) for negative samples
+        # Negative loss: log(1 + sum(exp(scale * (similarity + margin))))
         neg_sim = self._scale * (similarity + self._margin)
-        neg_loss = jnp.log(1.0 + jnp.sum(jnp.exp(neg_sim) * neg_mask, axis=1) + _EPSILON)
+        neg_loss = _softplus_logsumexp(neg_sim, neg_mask)
 
         # Average over classes that have at least one positive sample
-        has_positives = jnp.sum(pos_mask, axis=1) > 0
-        num_valid = jnp.maximum(jnp.sum(has_positives), 1.0)
-
-        return jnp.sum((pos_loss + neg_loss) * has_positives) / num_valid
+        has_positives = jnp.any(pos_mask, axis=1)
+        return masked_mean(pos_loss + neg_loss, has_positives)

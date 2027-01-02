@@ -63,12 +63,12 @@ class ArcFaceLoss(nnx.Module):
         w_norm = normalize_l2(self._weight[...], axis=0)
 
         # Cosine similarity
-        cos_theta = emb_norm @ w_norm
+        cos_theta = jnp.matmul(emb_norm, w_norm, precision=jax.lax.Precision.HIGHEST)
         cos_theta = jnp.clip(cos_theta, -1.0 + _EPSILON_CLIP, 1.0 - _EPSILON_CLIP)
 
         # ArcFace: cos(theta + m) for target class
         theta = jnp.arccos(cos_theta)
-        one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1])
+        one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1], dtype=cos_theta.dtype)
         target_logits = jnp.cos(theta + self._margin * one_hot)
 
         # Scale and cross-entropy
@@ -124,8 +124,8 @@ class CosFaceLoss(nnx.Module):
         emb_norm = normalize_l2(embeddings, axis=-1)
         w_norm = normalize_l2(self._weight[...], axis=0)
 
-        cos_theta = emb_norm @ w_norm
-        one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1])
+        cos_theta = jnp.matmul(emb_norm, w_norm, precision=jax.lax.Precision.HIGHEST)
+        one_hot = jax.nn.one_hot(labels, cos_theta.shape[-1], dtype=cos_theta.dtype)
         target_logits = cos_theta - self._margin * one_hot
 
         logits = target_logits * self._scale
