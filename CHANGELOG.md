@@ -22,6 +22,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics`: adopted `substrax.math.singular_values` in `frechet_feature_distance` and
+  `grassmann_distance` (`_principal_angles`, `_column_rank`, and the singular-value cosine step of
+  `_ye_lim_distance`) so CUDA and ROCm exports avoid cuSOLVER `gesvdj`, and routed
+  `spectral_distance`, `graph_edit_distance_approx`, and `vendi_score` through zero-matrix-safe
+  `substrax.math.eigh` so all-zero matrices larger than `32 x 32` cannot read uninitialized
+  cuSOLVER workspace memory on CUDA 12; added a registry-wide CUDA StableHLO export check for
+  `gesvdj` absence (value and gradient) with a positive control, CPU zero-triangle `eigh`
+  poison tests, GPU allocator-poison tests for 40-node empty graphs and 40x40 zero similarity
+  matrices, and `jit`/`vmap`/`scan`/`checkpoint`/`grad(jit)` float64 accuracy tests (#169).
 - `calibrax.metrics.functional.text`: fixed `rouge_l` to return the balanced LCS F1 score
   `2 * P * R / (P + R)` (computed directly as `2 * lcs_len / (m + n)` with exact `0.0` when
   no common subsequence exists and no added epsilon, following Lin 2004 with `beta = 1`) instead

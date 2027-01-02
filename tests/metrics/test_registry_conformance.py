@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
+from substrax.math import singular_values
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 from calibrax.metrics import MetricRegistry
@@ -1183,3 +1184,83 @@ def test_non_default_and_plugin_product_precision_is_highest() -> None:
         feat_a,
         feat_b,
     )
+
+
+_CUDA_EXPORT_HOST_CALLBACK_METRICS: frozenset[str] = frozenset({"earth_movers_distance"})
+
+
+def _jaxpr_has_primitive(jaxpr: jax.extend.core.Jaxpr, primitive_name: str) -> bool:
+    """Return True if ``primitive_name`` appears anywhere in ``jaxpr`` or its nested jaxprs."""
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == primitive_name:
+            return True
+        for param in eqn.params.values():
+            for child in _iter_nested_jaxprs(param):
+                if _jaxpr_has_primitive(child, primitive_name):
+                    return True
+    return False
+
+
+def _mlir_ir_without_locs(mlir: str) -> str:
+    """Drop MLIR ``#loc`` debug definitions so Python function names cannot spoof IR checks."""
+    return "\n".join(line for line in mlir.splitlines() if not line.lstrip().startswith("#loc"))
+
+
+@pytest.mark.parametrize("entry", JIT_ENTRIES, ids=JIT_IDS)
+def test_cuda_export_omits_gesvdj(entry: MetricEntry) -> None:
+    """CUDA StableHLO exports of registered metrics never lower to cuSOLVER ``gesvdj``."""
+    args, kwargs = _call(entry)
+    bound = functools.partial(_fn(entry), **kwargs)
+
+    if entry.name in _CUDA_EXPORT_HOST_CALLBACK_METRICS and jax.default_backend() != "gpu":
+        # Host-callback metrics cannot cross-platform export from CPU to CUDA; verify the
+        # exemption is still live and no ``svd`` primitive appears in value or grad jaxprs.
+        value_jaxpr = jax.make_jaxpr(bound)(*args).jaxpr
+        assert _jaxpr_has_primitive(value_jaxpr, "pure_callback"), (
+            f"{entry.name} no longer uses pure_callback; remove from host-callback exemption"
+        )
+        assert not _jaxpr_has_primitive(value_jaxpr, "svd"), f"{entry.name} (value) uses svd"
+        if entry.properties.is_differentiable:
+            first, rest = args[0], args[1:]
+            grad_fn = jax.grad(lambda x: jnp.sum(jnp.asarray(bound(x, *rest), jnp.float32)))
+            grad_jaxpr = jax.make_jaxpr(grad_fn)(first).jaxpr
+            assert not _jaxpr_has_primitive(grad_jaxpr, "svd"), f"{entry.name} (grad) uses svd"
+        return
+
+    specs = tuple(
+        jax.ShapeDtypeStruct(jnp.asarray(arg).shape, jnp.asarray(arg).dtype) for arg in args
+    )
+    value_mlir = _mlir_ir_without_locs(
+        jax.export.export(jax.jit(bound), platforms=("cuda",))(*specs).mlir_module()
+    )
+    assert "gesvdj" not in value_mlir, f"{entry.name} (value) lowers to cuSOLVER gesvdj on CUDA"
+
+    if entry.properties.is_differentiable:
+        first, rest = args[0], args[1:]
+        first_spec = jax.ShapeDtypeStruct(jnp.asarray(first).shape, jnp.asarray(first).dtype)
+
+        def scalar_loss(x: jax.Array) -> jax.Array:
+            return jnp.sum(jnp.asarray(bound(x, *rest), jnp.float32))
+
+        grad_mlir = _mlir_ir_without_locs(
+            jax.export.export(jax.jit(jax.grad(scalar_loss)), platforms=("cuda",))(
+                first_spec
+            ).mlir_module()
+        )
+        assert "gesvdj" not in grad_mlir, f"{entry.name} (grad) lowers to cuSOLVER gesvdj on CUDA"
+
+
+def test_cuda_export_gesvdj_check_catches_default_svd() -> None:
+    """Positive control: default ``jnp.linalg.svd`` emits ``gesvdj`` on CUDA; shared helper omits it."""
+    spec = jax.ShapeDtypeStruct((6, 4), jnp.float32)
+    default_mlir = _mlir_ir_without_locs(
+        jax.export.export(
+            jax.jit(lambda x: jnp.linalg.svd(x, compute_uv=False)), platforms=("cuda",)
+        )(spec).mlir_module()
+    )
+    assert "gesvdj" in default_mlir
+
+    safe_mlir = _mlir_ir_without_locs(
+        jax.export.export(jax.jit(singular_values), platforms=("cuda",))(spec).mlir_module()
+    )
+    assert "gesvdj" not in safe_mlir

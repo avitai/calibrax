@@ -18,6 +18,10 @@ from calibrax.metrics.functional.image import (
     ssim,
     vendi_score,
 )
+from tests.metrics._eigh_helpers import (
+    eval_with_poison_zero_eigh,
+    poison_gpu_allocator_with_nans,
+)
 
 
 def _windowed_components(
@@ -283,6 +287,35 @@ class TestVendiScore:
         sim = jnp.eye(2)
         result = vendi_score(sim)
         assert result == pytest.approx(2.0, abs=0.1)
+
+    def test_zero_40x40_similarity_matrix_is_one_and_zero_eigh_safe(self) -> None:
+        """All-zero 40x40 similarity matrix returns exact 1.0 and never passes zero to eigh."""
+        zeros = jnp.zeros((40, 40), dtype=jnp.float32)
+
+        for fn in (vendi_score, jax.jit(vendi_score)):
+            assert float(fn(zeros)) == 1.0
+
+        grad_zero = jax.jit(jax.grad(vendi_score))(zeros)
+        assert bool(jnp.all(jnp.isfinite(grad_zero)))
+
+        guarded, eigh_calls = eval_with_poison_zero_eigh(vendi_score, zeros)
+        assert eigh_calls == 1
+        assert float(guarded) == 1.0
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(
+        jax.default_backend() != "gpu",
+        reason="cuSOLVER syevd workspace NaN reproduction requires a GPU backend",
+    )
+    def test_zero_40x40_similarity_matrix_gpu_after_nan_filled_memory(self) -> None:
+        """All-zero 40x40 similarity matrix stays 1.0 on GPU after NaN-filled allocator memory."""
+        zeros = jnp.zeros((40, 40), dtype=jnp.float32)
+        jit_vendi = jax.jit(vendi_score)
+        for _ in range(6):
+            poison_gpu_allocator_with_nans()
+            score = jit_vendi(zeros).block_until_ready()
+            assert bool(jnp.isfinite(score))
+            assert float(score) == 1.0
 
 
 class TestImageMetricRegistration:

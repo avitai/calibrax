@@ -371,6 +371,102 @@ class TestGrassmannDistance:
         tall = [shape for shape in svd_operands(jaxpr.jaxpr) if shape[0] > p]
         assert tall == [(n, p)]
 
+    def test_transforms_and_float64_accuracy(self) -> None:
+        """Values and gradients match float64 under jit, vmap, scan, checkpoint, and grad(jit)."""
+        rng = np.random.default_rng(169)
+        u_np = np.linalg.qr(rng.standard_normal((32, 6)))[0].astype(np.float32)
+        step = np.linalg.qr(rng.standard_normal((32, 6)))[0]
+        v_np = np.linalg.qr(u_np.astype(np.float64) + 0.15 * step)[0].astype(np.float32)
+
+        with jax.enable_x64(True):
+            u64 = jnp.asarray(u_np, dtype=jnp.float64)
+            v64 = jnp.asarray(v_np, dtype=jnp.float64)
+            ref_val = np.asarray(np.linalg.norm(subspace_angles(u64, v64)), dtype=np.float64)
+
+            def _grassmann_f64(a: jax.Array, b: jax.Array) -> jax.Array:
+                qa, _ = jnp.linalg.qr(a)
+                qb, _ = jnp.linalg.qr(b)
+                overlap = qa.T @ qb
+                cosines = jnp.clip(jnp.linalg.svd(overlap, compute_uv=False), 0.0, 1.0)
+                outside = qb - qa @ overlap
+                sines = jnp.clip(jnp.sort(jnp.linalg.svd(outside, compute_uv=False)), 0.0, 1.0)
+                small = sines < (0.5**0.5)
+                angles = jnp.where(
+                    small,
+                    jnp.arcsin(jnp.where(small, sines, 0.0)),
+                    jnp.arccos(jnp.where(small, 0.0, cosines)),
+                )
+                return jnp.sqrt(jnp.sum(angles**2))
+
+            cond_val = float(mixed_condition_number(_grassmann_f64, u64, v64))
+            ref_grad = np.asarray(jax.grad(_grassmann_f64, argnums=0)(u64, v64), dtype=np.float64)
+            cond_grad = float(mixed_condition_number(jax.grad(_grassmann_f64, argnums=0), u64, v64))
+
+        u32 = jnp.asarray(u_np, dtype=jnp.float32)
+        v32 = jnp.asarray(v_np, dtype=jnp.float32)
+
+        assert_forward_error(
+            jax.jit(grassmann_distance)(u32, v32),
+            ref_val,
+            condition=cond_val,
+            what="jit(grassmann_distance)",
+        )
+        vmap_vals = jax.jit(jax.vmap(grassmann_distance))(
+            jnp.stack([u32, v32]), jnp.stack([v32, u32])
+        )
+        assert_forward_error(
+            vmap_vals[0], ref_val, condition=cond_val, what="vmap(grassmann_distance)[0]"
+        )
+        assert_forward_error(
+            vmap_vals[1], ref_val, condition=cond_val, what="vmap(grassmann_distance)[1]"
+        )
+        _, scan_vals = jax.jit(
+            lambda xs: jax.lax.scan(
+                lambda carry, pair: (carry, grassmann_distance(pair[0], pair[1])),
+                jnp.zeros((), dtype=jnp.float32),
+                xs,
+            )
+        )((jnp.stack([u32, v32]), jnp.stack([v32, u32])))
+        assert_forward_error(
+            scan_vals[0], ref_val, condition=cond_val, what="scan(grassmann_distance)"
+        )
+
+        for label, grad_fn in (
+            ("grad", jax.grad(grassmann_distance, argnums=0)),
+            ("grad(jit)", jax.grad(jax.jit(grassmann_distance), argnums=0)),
+            ("grad(checkpoint)", jax.grad(jax.checkpoint(grassmann_distance), argnums=0)),
+        ):
+            assert_forward_error(
+                grad_fn(u32, v32),
+                ref_grad,
+                condition=cond_grad,
+                what=f"{label}(grassmann_distance)",
+            )
+
+    def test_cuda_export_omits_gesvdj(self) -> None:
+        """CUDA StableHLO export of value and gradient avoids cuSOLVER ``gesvdj``."""
+        spec = jax.ShapeDtypeStruct((16, 4), jnp.float32)
+        val_mlir = "\n".join(
+            line
+            for line in jax.export.export(jax.jit(grassmann_distance), platforms=("cuda",))(
+                spec, spec
+            )
+            .mlir_module()
+            .splitlines()
+            if not line.lstrip().startswith("#loc")
+        )
+        grad_mlir = "\n".join(
+            line
+            for line in jax.export.export(
+                jax.jit(jax.grad(grassmann_distance, argnums=0)), platforms=("cuda",)
+            )(spec, spec)
+            .mlir_module()
+            .splitlines()
+            if not line.lstrip().startswith("#loc")
+        )
+        assert "gesvdj" not in val_mlir
+        assert "gesvdj" not in grad_mlir
+
 
 class TestStiefelDistance:
     """Tests for stiefel_distance."""
