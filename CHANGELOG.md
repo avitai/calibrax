@@ -22,6 +22,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `calibrax.metrics.functional.text`: fixed `rouge_l` to return the balanced LCS F1 score
+  `2 * P * R / (P + R)` (computed directly as `2 * lcs_len / (m + n)` with exact `0.0` when
+  no common subsequence exists and no added epsilon, following Lin 2004 with `beta = 1`) instead
+  of weighting by `beta = recall / precision`, updated the `rouge_l` docstring, and widened token
+  sequence annotations across `bleu`, `rouge_n`, `rouge_l`, and `distinct_n` from `list[str]` to
+  `Sequence[Hashable]` so integer token IDs type-check while `bleu` continues to reject a bare
+  string as `references` (#180).
 - `calibrax.metrics`: stated `precision=jax.lax.Precision.HIGHEST` on every inexact matrix
   product, contraction, and convolution across all 23 affected registered metrics, their custom
   differentiation rules (`divergence.py`, `_unbalanced_sinkhorn.py`), non-default branches
