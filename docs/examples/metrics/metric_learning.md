@@ -1,6 +1,6 @@
 # Metric Learning Losses
 
-> Ran in 5.2 s on 1 cpu (python 3.12.14, jax 0.11.1, substrax 0.1.27, calibrax 0.1.17), from [`examples/metrics/metric_learning.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.ipynb)). Run it from the repository root:
+> Ran in 6.8 s on 1 cpu (python 3.12.14, jax 0.12.1, substrax 0.1.57, calibrax 0.1.42), from [`examples/metrics/metric_learning.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -60,8 +60,9 @@ from calibrax.metrics.learning import (
   `L = max(0, d(a, p) - d(a, n) + margin)`.
 - NTXent treats each sample as an anchor and its same-class counterpart as the positive, every
   other sample as a negative, on cosine similarity scaled by a temperature:
-  `L = -log(exp(sim(a, p) / t) / sum_k exp(sim(a, k) / t))`. A lower temperature sharpens the
-  softmax, so hard negatives weigh more.
+  `L = -log(exp(sim(a, p) / t) / sum_{k != a} exp(sim(a, k) / t))`. A lower temperature sharpens
+  the softmax, so hard negatives weigh more. Anchors without a positive pair in the batch are
+  excluded from the mean (a batch with no positive pairs returns `0`).
 - ArcFace adds an angular margin to the target class's logit in cosine space against a learnable
   matrix of class proxies. As an `nnx.Module` it is trained jointly with the embedding network.
 - A hard-negative miner picks each anchor's closest sample of another class; a semi-hard miner
@@ -100,6 +101,9 @@ def clustered_embeddings(key: jax.Array) -> tuple[jax.Array, jax.Array]:
     noise = jax.random.normal(noise_key, (8, EMBEDDING_DIM)) * NOISE
     return centroids[LABELS] + noise, key
 ```
+
+    An NVIDIA GPU may be present on this machine, but a CUDA-enabled jaxlib is not installed. Falling back to cpu.
+
 
 ### Step 2: Sweep the contrastive margin
 
@@ -143,7 +147,7 @@ def triplet_sweep(embeddings: jax.Array) -> dict[float, float]:
 
 
 ```python
-TEMPERATURES = (0.1, 0.5, 1.0, 2.0)
+TEMPERATURES = (0.05, 0.1, 0.5, 1.0, 2.0)
 
 
 def ntxent_sweep(embeddings: jax.Array) -> dict[float, float]:
@@ -325,7 +329,7 @@ def print_sweep(title: str, parameter: str, values: dict[float, float]) -> None:
     """
     print(f"=== {title} ===")
     for value, loss in values.items():
-        print(f"  {parameter}={value:.1f}  loss={loss:.6f}")
+        print(f"  {parameter}={value:.2f}  loss={loss:.6f}")
 
 
 def main() -> dict[str, float | int | bool | list[int] | list[list[int]]]:
@@ -369,28 +373,29 @@ if __name__ == "__main__":
 
     Embeddings (8, 16), labels [0, 0, 1, 1, 2, 2, 3, 3]
     === ContrastiveLoss ===
-      margin=0.5  loss=0.048266
-      margin=1.0  loss=0.073710
-      margin=2.0  loss=1.180608
+      margin=0.50  loss=0.048266
+      margin=1.00  loss=0.073710
+      margin=2.00  loss=1.180608
     === TripletMarginLoss ===
-      margin=0.1  loss=0.000471
-      margin=0.2  loss=0.010976
-      margin=0.5  loss=0.224624
-      margin=1.0  loss=0.724624
+      margin=0.10  loss=0.000471
+      margin=0.20  loss=0.010976
+      margin=0.50  loss=0.224624
+      margin=1.00  loss=0.724624
     === NTXentLoss (InfoNCE) ===
-      temperature=0.1  loss=0.154258
-      temperature=0.5  loss=1.244618
-      temperature=1.0  loss=1.567968
-      temperature=2.0  loss=1.750083
+      temperature=0.05  loss=0.016981
+      temperature=0.10  loss=0.154257
+      temperature=0.50  loss=1.244618
+      temperature=1.00  loss=1.567968
+      temperature=2.00  loss=1.750083
     === ArcFaceLoss (Angular Margin) ===
-      loss                         46.815022
+      loss                         46.815029
       trainable parameters         64
       proxy matrix shape           [16, 4]
     === Gradient Norms ===
       ContrastiveLoss              0.149052
       TripletMarginLoss            0.220947
       NTXentLoss                   1.633766
-      ArcFaceLoss                  52.484394
+      ArcFaceLoss                  52.484413
     === Negative Mining ===
       hard triplets                8
       hard triplets valid          True
@@ -412,4 +417,4 @@ if __name__ == "__main__":
 - [Learning API reference](../../api-reference/metrics/learning.md): every loss and miner's
   signature
 
-<!-- substrax-notebooks: {"page": {"body": "a8ef6807b8ea2b9336449c2c72d15e1e3580c8ab74bfe27efbb865544cd502d5", "figures": {}, "record": "7f3b2d39e91bc4c3529a968514d89cba0934df6ce00ff67912dfad9fcd56f7d0"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], [], ["text"]], "seconds": 5.2, "sha256": "07ef26e3066b41626d54c1ecafaef5fab8875450cd95377a05a239918b3b192d", "source": "examples/metrics/metric_learning.py", "versions": {"calibrax": "0.1.17", "jax": "0.11.1", "python": "3.12.14", "substrax": "0.1.27"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "320188ed613bb588c0c8f42d660e21e8afa6017668829170b18c4683d6ef8146", "figures": {}, "record": "b23f9956c97e3f13dba240b902d270bf1e45d67d011b7f0fec01014745f91f8d"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], [], ["text"]], "seconds": 6.8, "sha256": "0bc8493edce5f3cf9242d0d91233402201d7e8155a70e1a92a9ccc8fde70560f", "source": "examples/metrics/metric_learning.py", "versions": {"calibrax": "0.1.42", "jax": "0.12.1", "python": "3.12.14", "substrax": "0.1.57"}}} -->

@@ -17,7 +17,11 @@ loss = loss_fn(embeddings, labels)  # Returns a differentiable JAX scalar
 ### ContrastiveLoss
 
 Pair-based loss with a margin. Pulls same-class pairs together and pushes
-different-class pairs apart.
+different-class pairs apart. Pairwise Euclidean distances use
+`substrax.math.scaled_norm` (no additive epsilon floor, exact `0.0` distance
+and zero gradient at coincident points) with power-of-two scaling before
+squaring and averaging so extreme embedding scales do not overflow or
+underflow.
 
 $$
 L = y \cdot d^2 + (1-y) \cdot \max(0,\, m - d)^2
@@ -32,7 +36,8 @@ loss = loss_fn(embeddings, labels)
 
 ### TripletMarginLoss
 
-Mines all valid (anchor, positive, negative) triplets from the batch.
+Mines all valid (anchor, positive, negative) triplets from the batch using
+scale-invariant Euclidean distances (`substrax.math.scaled_norm`).
 
 $$
 L = \max(0,\, d(a, p) - d(a, n) + m)
@@ -49,6 +54,14 @@ loss = loss_fn(embeddings, labels)
 
 Temperature-scaled softmax cross-entropy on cosine similarities.
 The standard loss for self-supervised contrastive learning (SimCLR, MoCo).
+
+The log-denominator is computed directly over off-diagonal entries with
+`jax.nn.logsumexp` (no self term in the row maximum and no additive epsilon
+floor), keeping values and gradients accurate down to low temperatures such
+as `0.01`. Anchors that have no same-class positive pair in the batch are
+excluded from the reduction: `reduction="mean"` averages over anchors with at
+least one positive pair, `reduction="sum"` sums over those anchors, and a
+batch with no positive pairs returns `0.0` with zero gradient.
 
 ```python
 from calibrax.metrics.learning import NTXentLoss
@@ -110,7 +123,9 @@ practical for large class counts.
 
 ### ProxyNCALoss
 
-Pushes each sample toward its class proxy and away from other proxies:
+Pushes each sample toward its class proxy and away from other proxies using
+exact unit-normalized Euclidean distances (`substrax.math.scaled_norm`, with
+no additive epsilon floor):
 
 ```python
 from calibrax.metrics.learning import ProxyNCALoss
@@ -125,7 +140,10 @@ loss = loss_fn(embeddings, labels)
 
 ### ProxyAnchorLoss
 
-Uses LogSumExp for smooth hard mining with stable gradients:
+Aggregates positive and negative similarity terms with
+`softplus(logsumexp(...))` for smooth hard mining without exponential overflow
+at large `scale` values, returning `0.0` for empty class rows and averaging
+over classes present in the batch:
 
 ```python
 from calibrax.metrics.learning import ProxyAnchorLoss
@@ -213,11 +231,14 @@ def train_step(encoder, arcface, optimizer, batch_x, batch_labels):
 
 Where $N$ = batch size, $C$ = number of classes, $M$ = number of proxies.
 
-!!! tip "Reduction"
+!!! tip "Reduction and Precision"
 
     All `MetricLearningLoss` subclasses accept a `reduction` parameter
-    (`"mean"` or `"sum"`). Default is `"mean"`. Angular margin and proxy
-    losses handle reduction internally.
+    (`"mean"` or `"sum"`). Default is `"mean"` (for `NTXentLoss`, averaged
+    only over anchors that have at least one positive pair). Angular margin
+    and proxy losses handle reduction internally. Every matrix product across
+    the learning losses states `jax.lax.Precision.HIGHEST` so float32
+    gradients preserve full precision on GPU and TPU backends.
 
 ## Next Steps
 

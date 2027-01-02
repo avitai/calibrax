@@ -60,8 +60,9 @@ from calibrax.metrics.learning import (
   `L = max(0, d(a, p) - d(a, n) + margin)`.
 - NTXent treats each sample as an anchor and its same-class counterpart as the positive, every
   other sample as a negative, on cosine similarity scaled by a temperature:
-  `L = -log(exp(sim(a, p) / t) / sum_k exp(sim(a, k) / t))`. A lower temperature sharpens the
-  softmax, so hard negatives weigh more.
+  `L = -log(exp(sim(a, p) / t) / sum_{k != a} exp(sim(a, k) / t))`. A lower temperature sharpens
+  the softmax, so hard negatives weigh more. Anchors without a positive pair in the batch are
+  excluded from the mean (a batch with no positive pairs returns `0`).
 - ArcFace adds an angular margin to the target class's logit in cosine space against a learnable
   matrix of class proxies. As an `nnx.Module` it is trained jointly with the embedding network.
 - A hard-negative miner picks each anchor's closest sample of another class; a semi-hard miner
@@ -149,7 +150,7 @@ def triplet_sweep(embeddings: jax.Array) -> dict[float, float]:
 """
 
 # %%
-TEMPERATURES = (0.1, 0.5, 1.0, 2.0)
+TEMPERATURES = (0.05, 0.1, 0.5, 1.0, 2.0)
 
 
 def ntxent_sweep(embeddings: jax.Array) -> dict[float, float]:
@@ -344,7 +345,7 @@ def print_sweep(title: str, parameter: str, values: dict[float, float]) -> None:
     """
     print(f"=== {title} ===")
     for value, loss in values.items():
-        print(f"  {parameter}={value:.1f}  loss={loss:.6f}")
+        print(f"  {parameter}={value:.2f}  loss={loss:.6f}")
 
 
 def main() -> dict[str, float | int | bool | list[int] | list[list[int]]]:
