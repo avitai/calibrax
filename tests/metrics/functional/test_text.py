@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Hashable, Sequence
 from fractions import Fraction
+from typing import cast
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from calibrax.core.models import MetricDirection
@@ -69,6 +72,22 @@ class TestBLEU:
         assert bleu(tuple(cand_list), [tuple(ref_list)]) == pytest.approx(
             str_score, rel=1e-15, abs=0.0
         )
+
+    @pytest.mark.parametrize(
+        ("tokens", "max_n"),
+        [
+            (np.array([0]), 1),
+            (np.array([1, 2, 3]), 1),
+            (np.array([1, 2, 3]), 3),
+        ],
+    )
+    def test_numpy_token_array_identical_is_one(
+        self,
+        tokens: np.ndarray,
+        max_n: int,
+    ) -> None:
+        token_seq = cast(Sequence[Hashable], tokens)
+        assert bleu(token_seq, [token_seq], max_n=max_n) == 1.0
 
 
 class TestRougeN:
@@ -166,6 +185,17 @@ class TestRougeL:
             [str(token) for token in cand_list],
             [str(token) for token in ref_list],
         )
+
+    @pytest.mark.parametrize(
+        "tokens",
+        [
+            np.array([0]),
+            np.array([1, 2, 3]),
+        ],
+    )
+    def test_numpy_token_array_identical_is_one(self, tokens: np.ndarray) -> None:
+        token_seq = cast(Sequence[Hashable], tokens)
+        assert rouge_l(token_seq, token_seq) == 1.0
 
 
 class TestPerplexity:

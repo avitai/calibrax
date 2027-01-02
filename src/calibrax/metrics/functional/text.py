@@ -23,18 +23,18 @@ from jax.typing import ArrayLike
 from calibrax.metrics._utils import substitute_excluded
 
 
-def _tokenize(text: str | Sequence[Hashable]) -> Sequence[Hashable]:
-    """Tokenize input by whitespace if string, or return as-is if already tokenized.
+def _tokenize(text: str | Sequence[Hashable]) -> list[Hashable]:
+    """Tokenize input by whitespace if string, or return as a list if already tokenized.
 
     Args:
         text: String to tokenize or pre-tokenized sequence.
 
     Returns:
-        Sequence of tokens.
+        List of tokens.
     """
     if isinstance(text, str):
-        return text.split()
-    return text
+        return list[Hashable](text.split())
+    return list(text)
 
 
 def _get_ngrams(tokens: Sequence[Hashable], n: int) -> Counter[tuple[Hashable, ...]]:
