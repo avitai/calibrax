@@ -1,6 +1,6 @@
 # Metric Learning Losses
 
-> Ran in 11.1 s on 1 cpu (python 3.12.14, jax 0.12.1, substrax 0.1.57, calibrax 0.1.42), from [`examples/metrics/metric_learning.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.ipynb)). Run it from the repository root:
+> Ran in 11.2 s on 1 cpu (python 3.12.14, jax 0.12.1, substrax 0.1.57, calibrax 0.1.42), from [`examples/metrics/metric_learning.py`](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.py) ([notebook](https://github.com/avitai/calibrax/blob/main/examples/metrics/metric_learning.ipynb)). Run it from the repository root:
 
 ```bash
 source ./activate.sh
@@ -67,6 +67,8 @@ from calibrax.metrics.learning import (
   matrix of class proxies. As an `nnx.Module` it is trained jointly with the embedding network.
 - A hard-negative miner picks each anchor's closest sample of another class; a semi-hard miner
   picks negatives farther than the positive but within a margin of it, which trains more stably.
+  Both return a fixed-shape `MinedIndices` pytree with a boolean `valid` mask so mining compiles
+  under `jax.jit` and feeds directly into `TripletMarginLoss(..., mined=...)`.
 - Losses sit on different scales: compare within a family, not across families.
 
 ## Implementation
@@ -236,28 +238,36 @@ def gradient_norms(embeddings: jax.Array) -> dict[str, float]:
 SEMI_HARD_MARGIN = 0.2
 
 
-def mined_triplets(embeddings: jax.Array) -> dict[str, int | bool | list[list[int]]]:
-    """Mine hard and semi-hard triplets and check the hard ones.
+def mined_triplets(embeddings: jax.Array) -> dict[str, int | bool | float | list[list[int]]]:
+    """Mine hard and semi-hard triplets under jit and check the hard ones.
 
     Args:
         embeddings: The batch's embeddings.
 
     Returns:
-        The number of triplets each miner finds, whether every hard triplet pairs a same-class
-        positive with an other-class negative, and the first five hard triplets.
+        The number of valid triplets each miner finds, whether every valid hard triplet pairs a
+        same-class positive with an other-class negative, the first five valid hard triplets,
+        and the triplet loss evaluated on the mined hard triplets.
     """
-    hard = HardNegativeMiner().mine(embeddings, LABELS)
-    semi_hard = SemiHardMiner(margin=SEMI_HARD_MARGIN).mine(embeddings, LABELS)
+    hard = jax.jit(HardNegativeMiner().mine)(embeddings, LABELS)
+    semi_hard = jax.jit(SemiHardMiner(margin=SEMI_HARD_MARGIN).mine)(embeddings, LABELS)
     triplets = [
         [int(a), int(p), int(n)]
-        for a, p, n in zip(hard.anchors, hard.positives, hard.negatives, strict=True)
+        for a, p, n in zip(
+            hard.anchors[hard.valid],
+            hard.positives[hard.valid],
+            hard.negatives[hard.valid],
+            strict=True,
+        )
     ]
     valid = all(LABELS[a] == LABELS[p] and LABELS[a] != LABELS[n] for a, p, n in triplets)
+    hard_loss = float(TripletMarginLoss(margin=SEMI_HARD_MARGIN)(embeddings, mined=hard))
     return {
         "hard triplets": len(triplets),
         "hard triplets valid": bool(valid),
         "first hard triplets": triplets[:5],
-        "semi-hard triplets": len(semi_hard.anchors),
+        "semi-hard triplets": int(jnp.sum(semi_hard.valid)),
+        "hard-mined triplet loss": hard_loss,
     }
 ```
 
@@ -398,6 +408,7 @@ if __name__ == "__main__":
       hard triplets valid          True
       first hard triplets          [[0, 1, 3], [1, 0, 7], [2, 3, 7], [3, 2, 7], [4, 5, 0]]
       semi-hard triplets           7
+      hard-mined triplet loss      0.031042
     === Triplet Loss by Embedding Quality ===
       Random embeddings            0.203612
       Loosely clustered            0.063251
@@ -414,4 +425,4 @@ if __name__ == "__main__":
 - [Learning API reference](../../api-reference/metrics/learning.md): every loss and miner's
   signature
 
-<!-- substrax-notebooks: {"page": {"body": "1aae8ee579109be4027d1659c4cc15d91c3f3283dede5cdfcff51a06bdb80854", "figures": {}, "record": "94fe6965b4e5441dc48a3f46dd5b93fcba818923acb970825c5492e388ed4c89"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], [], ["text"]], "seconds": 11.1, "sha256": "0bc8493edce5f3cf9242d0d91233402201d7e8155a70e1a92a9ccc8fde70560f", "source": "examples/metrics/metric_learning.py", "versions": {"calibrax": "0.1.42", "jax": "0.12.1", "python": "3.12.14", "substrax": "0.1.57"}}} -->
+<!-- substrax-notebooks: {"page": {"body": "68795369e29e6565ca7aa2e1d83c7348178e3001c6ff1cc4797d1d58d39dd098", "figures": {}, "record": "6b704157c6969dcc99d535531377ecaa4fc4d36045fd444332063ec80bec26e4"}, "provenance": {"device": "1 cpu", "outputs": [[], [], [], [], [], [], [], [], [], ["text"]], "seconds": 11.2, "sha256": "bfa90a73af6fb3e63a695da5ac260e1e546c75670bf1af0e707e30ceca29f7df", "source": "examples/metrics/metric_learning.py", "versions": {"calibrax": "0.1.42", "jax": "0.12.1", "python": "3.12.14", "substrax": "0.1.57"}}} -->

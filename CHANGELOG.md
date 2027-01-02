@@ -113,6 +113,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `calibrax.metrics.learning`: made `HardNegativeMiner.mine` and `SemiHardMiner.mine`
+  JIT-, `vmap`-, `scan`-, and `nnx.jit`-compatible with fixed-shape `(n * n,)` outputs
+  (one slot per `(anchor, positive)` pair in row-major order), registered `MinedIndices`
+  as a JAX pytree and Flax NNX data type with an added boolean `valid` mask, shared the
+  chunked `_pairwise_distances` helper (`substrax.math.pow2_divisor` with
+  `substrax.math.safe_norm` over 64-row chunks via `substrax.control_flow.map_in_chunks`)
+  across both miners (with stopped gradients and `working_float_dtype` promotion) and mined `TripletMarginLoss`, selected semi-hard
+  negatives in `O(n^2 log n)` time and `O(n^2)` memory via stable per-anchor sort and
+  `searchsorted(..., side="right")` while keeping non-finite pairs valid so corrupt
+  embeddings surface as `NaN`, extended `TripletMarginLoss.__call__` to accept
+  `mined=MinedIndices` via `working_float_dtype` promotion, index-gathered pairwise
+  distances, and `self._reducer(..., mask=mined.valid)` (avoiding `O(n^2 * dim)` copies
+  and narrow-dtype count overflow), and updated the metric learning guide and example (#181).
 - `calibrax.metrics.functional.graph.resistance_distance`: replaced the Laplacian
   `jnp.linalg.pinv` implementation with star-mesh (Schur complement) elimination on
   pre-scaled non-negative edge conductances (Alfa, Xue & Ye 2002) followed by anchored

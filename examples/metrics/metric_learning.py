@@ -67,6 +67,8 @@ from calibrax.metrics.learning import (
   matrix of class proxies. As an `nnx.Module` it is trained jointly with the embedding network.
 - A hard-negative miner picks each anchor's closest sample of another class; a semi-hard miner
   picks negatives farther than the positive but within a margin of it, which trains more stably.
+  Both return a fixed-shape `MinedIndices` pytree with a boolean `valid` mask so mining compiles
+  under `jax.jit` and feeds directly into `TripletMarginLoss(..., mined=...)`.
 - Losses sit on different scales: compare within a family, not across families.
 
 ## Implementation
@@ -250,28 +252,36 @@ def gradient_norms(embeddings: jax.Array) -> dict[str, float]:
 SEMI_HARD_MARGIN = 0.2
 
 
-def mined_triplets(embeddings: jax.Array) -> dict[str, int | bool | list[list[int]]]:
-    """Mine hard and semi-hard triplets and check the hard ones.
+def mined_triplets(embeddings: jax.Array) -> dict[str, int | bool | float | list[list[int]]]:
+    """Mine hard and semi-hard triplets under jit and check the hard ones.
 
     Args:
         embeddings: The batch's embeddings.
 
     Returns:
-        The number of triplets each miner finds, whether every hard triplet pairs a same-class
-        positive with an other-class negative, and the first five hard triplets.
+        The number of valid triplets each miner finds, whether every valid hard triplet pairs a
+        same-class positive with an other-class negative, the first five valid hard triplets,
+        and the triplet loss evaluated on the mined hard triplets.
     """
-    hard = HardNegativeMiner().mine(embeddings, LABELS)
-    semi_hard = SemiHardMiner(margin=SEMI_HARD_MARGIN).mine(embeddings, LABELS)
+    hard = jax.jit(HardNegativeMiner().mine)(embeddings, LABELS)
+    semi_hard = jax.jit(SemiHardMiner(margin=SEMI_HARD_MARGIN).mine)(embeddings, LABELS)
     triplets = [
         [int(a), int(p), int(n)]
-        for a, p, n in zip(hard.anchors, hard.positives, hard.negatives, strict=True)
+        for a, p, n in zip(
+            hard.anchors[hard.valid],
+            hard.positives[hard.valid],
+            hard.negatives[hard.valid],
+            strict=True,
+        )
     ]
     valid = all(LABELS[a] == LABELS[p] and LABELS[a] != LABELS[n] for a, p, n in triplets)
+    hard_loss = float(TripletMarginLoss(margin=SEMI_HARD_MARGIN)(embeddings, mined=hard))
     return {
         "hard triplets": len(triplets),
         "hard triplets valid": bool(valid),
         "first hard triplets": triplets[:5],
-        "semi-hard triplets": len(semi_hard.anchors),
+        "semi-hard triplets": int(jnp.sum(semi_hard.valid)),
+        "hard-mined triplet loss": hard_loss,
     }
 
 
