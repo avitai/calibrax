@@ -12,10 +12,10 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from substrax.control_flow import map_in_chunks
-from substrax.math import masked_mean, scaled_norm, working_float_dtype
+from substrax.math import masked_mean, pow2_divisor, safe_norm, working_float_dtype
 
 
-_DISTANCE_CHUNK_SIZE = 16
+_DISTANCE_CHUNK_SIZE = 64
 
 
 def _pairwise_distances(
@@ -24,18 +24,24 @@ def _pairwise_distances(
     *,
     chunk_size: int = _DISTANCE_CHUNK_SIZE,
 ) -> jax.Array:
-    """Compute pairwise Euclidean distances over row chunks via :func:`substrax.math.scaled_norm`.
+    """Compute pairwise Euclidean distances over row chunks with whole-batch scaling.
 
-    Chunks along the leading axis of ``x`` with :func:`substrax.control_flow.map_in_chunks`
-    so temporary memory scales with ``chunk_size * y.shape[0] * dim`` rather than
-    materializing the full ``(x.shape[0], y.shape[0], dim)`` difference tensor. Extreme
-    embedding scales avoid squaring overflow or underflow and coincident points have
-    distance zero with zero gradient.
+    Scales ``x`` and ``y`` once by a shared power of two (:func:`substrax.math.pow2_divisor`)
+    before evaluating :func:`substrax.math.safe_norm` over row chunks with
+    :func:`substrax.control_flow.map_in_chunks`. Temporary memory scales with
+    ``chunk_size * y.shape[0] * dim`` rather than materializing the full
+    ``(x.shape[0], y.shape[0], dim)`` difference tensor, extreme batch scales avoid
+    squaring overflow or underflow, coincident points have distance zero with zero
+    gradient, and a single non-finite row leaves distances between finite rows unchanged.
+
+    Two points roughly ``1e-22`` times closer together than the largest entry in the batch
+    flush to distance ``0`` on CPU because the scaled squared difference underflows; that
+    is negligible for metric learning losses and avoids per-pair max-reduction overhead.
 
     Args:
         x: (n, dim) embedding matrix.
         y: Optional (m, dim) target embedding matrix. Defaults to ``x``.
-        chunk_size: Number of rows of ``x`` processed per chunk.
+        chunk_size: Number of rows of ``x`` processed per chunk (default ``64``).
 
     Returns:
         (n, m) matrix of Euclidean distances.
@@ -44,11 +50,12 @@ def _pairwise_distances(
     out_dtype = working_float_dtype(x.dtype, other.dtype)
     if x.shape[0] == 0 or other.shape[0] == 0:
         return jnp.empty((x.shape[0], other.shape[0]), dtype=out_dtype)
-    return map_in_chunks(
-        lambda row, others: scaled_norm(row - others, axis=-1),
-        x,
+    scale = pow2_divisor(jnp.maximum(jnp.max(jnp.abs(x)), jnp.max(jnp.abs(other))))
+    return scale * map_in_chunks(
+        lambda row, others: safe_norm(row - others, axis=-1),
+        x / scale,
         min(chunk_size, x.shape[0]),
-        shared=other,
+        shared=other / scale,
     )
 
 

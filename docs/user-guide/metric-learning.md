@@ -17,11 +17,14 @@ loss = loss_fn(embeddings, labels)  # Returns a differentiable JAX scalar
 ### ContrastiveLoss
 
 Pair-based loss with a margin. Pulls same-class pairs together and pushes
-different-class pairs apart. Pairwise Euclidean distances use
-`substrax.math.scaled_norm` (no additive epsilon floor, exact `0.0` distance
-and zero gradient at coincident points) with power-of-two scaling before
-squaring and averaging so extreme embedding scales do not overflow or
-underflow.
+different-class pairs apart. Pairwise Euclidean distances scale the batch once
+by a shared power of two (`substrax.math.pow2_divisor`) and evaluate
+`substrax.math.safe_norm` over 64-row chunks (no additive epsilon floor, exact
+`0.0` distance and zero gradient at coincident points; two points about `1e-22`
+times closer together than the largest entry in the batch flush to `0` on CPU
+because the scaled squared difference underflows). Distances are scaled by a
+power of two before squaring and reducing so extreme embedding scales do not
+overflow or underflow.
 
 $$
 L = y \cdot d^2 + (1-y) \cdot \max(0,\, m - d)^2
@@ -37,7 +40,8 @@ loss = loss_fn(embeddings, labels)
 ### TripletMarginLoss
 
 Mines all valid (anchor, positive, negative) triplets from the batch using
-scale-invariant Euclidean distances (`substrax.math.scaled_norm`).
+chunked whole-batch power-of-two scaled Euclidean distances
+(`substrax.math.pow2_divisor` with `substrax.math.safe_norm`).
 
 $$
 L = \max(0,\, d(a, p) - d(a, n) + m)
@@ -129,9 +133,9 @@ practical for large class counts.
 ### ProxyNCALoss
 
 Pushes each sample toward its class proxy and away from other proxies using
-chunked scale-invariant Euclidean distances (`substrax.math.scaled_norm` over
-row chunks via `substrax.control_flow.map_in_chunks`, with no additive epsilon
-floor):
+chunked whole-batch power-of-two scaled Euclidean distances
+(`substrax.math.pow2_divisor` with `substrax.math.safe_norm` over 64-row chunks
+via `substrax.control_flow.map_in_chunks`, with no additive epsilon floor):
 
 ```python
 from calibrax.metrics.learning import ProxyNCALoss
