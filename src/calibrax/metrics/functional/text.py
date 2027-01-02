@@ -6,7 +6,7 @@ No pretrained models, no transformers, no neural networks.
 Includes: BLEU, ROUGE-N, ROUGE-L, perplexity, and distinct-n.
 Registered with ``domain="text"``.
 
-Note: BLEU/ROUGE/distinct_n operate on Python strings or token lists
+Note: BLEU/ROUGE/distinct_n operate on Python strings or token sequences
 and are NOT JAX-traceable. Perplexity operates on JAX arrays.
 """
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Hashable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -22,25 +23,25 @@ from jax.typing import ArrayLike
 from calibrax.metrics._utils import substitute_excluded
 
 
-def _tokenize(text: str | list[str]) -> list[str]:
+def _tokenize(text: str | Sequence[Hashable]) -> Sequence[Hashable]:
     """Tokenize input by whitespace if string, or return as-is if already tokenized.
 
     Args:
-        text: String to tokenize or pre-tokenized list.
+        text: String to tokenize or pre-tokenized sequence.
 
     Returns:
-        List of tokens.
+        Sequence of tokens.
     """
     if isinstance(text, str):
         return text.split()
-    return list(text)
+    return text
 
 
-def _get_ngrams(tokens: list[str], n: int) -> Counter[tuple[str, ...]]:
-    """Extract n-gram counts from a token list.
+def _get_ngrams(tokens: Sequence[Hashable], n: int) -> Counter[tuple[Hashable, ...]]:
+    """Extract n-gram counts from a token sequence.
 
     Args:
-        tokens: List of tokens.
+        tokens: Sequence of tokens.
         n: N-gram order.
 
     Returns:
@@ -50,8 +51,8 @@ def _get_ngrams(tokens: list[str], n: int) -> Counter[tuple[str, ...]]:
 
 
 def _modified_precision(
-    cand_tokens: list[str],
-    ref_token_lists: list[list[str]],
+    cand_tokens: Sequence[Hashable],
+    ref_token_lists: Sequence[Sequence[Hashable]],
     n: int,
 ) -> float | None:
     """Compute modified n-gram precision for a single n-gram order.
@@ -60,7 +61,7 @@ def _modified_precision(
 
     Args:
         cand_tokens: Tokenized candidate translation.
-        ref_token_lists: List of tokenized reference translations.
+        ref_token_lists: Sequence of tokenized reference translations.
         n: N-gram order.
 
     Returns:
@@ -88,9 +89,9 @@ def _modified_precision(
     return precision
 
 
-def bleu(
-    candidate: str | list[str],
-    references: list[str] | list[list[str]] | list[str | list[str]],
+def bleu[RefT: str | Sequence[Hashable]](
+    candidate: str | Sequence[Hashable],
+    references: list[RefT],
     *,
     max_n: int = 4,
     weights: tuple[float, ...] | None = None,
@@ -100,8 +101,8 @@ def bleu(
     Computes modified n-gram precision for n=1..max_n with brevity penalty.
 
     Args:
-        candidate: Candidate translation (string or token list).
-        references: The reference translations, each a string or a token list. A list, not
+        candidate: Candidate translation (string or token sequence).
+        references: The reference translations, each a string or a token sequence. A list, not
             any sequence: a bare string would otherwise read as one reference per character.
         max_n: Maximum n-gram order (default 4 for BLEU-4).
         weights: Weights for each n-gram order. Default: uniform (1/max_n each).
@@ -140,16 +141,16 @@ def bleu(
 
 
 def rouge_n(
-    candidate: str | list[str],
-    reference: str | list[str],
+    candidate: str | Sequence[Hashable],
+    reference: str | Sequence[Hashable],
     *,
     n: int = 1,
 ) -> float:
     """ROUGE-N recall: fraction of reference n-grams found in candidate.
 
     Args:
-        candidate: Candidate text (string or token list).
-        reference: Reference text (string or token list).
+        candidate: Candidate text (string or token sequence).
+        reference: Reference text (string or token sequence).
         n: N-gram order (default 1 for ROUGE-1).
 
     Returns:
@@ -176,17 +177,27 @@ def rouge_n(
 
 
 def rouge_l(
-    candidate: str | list[str],
-    reference: str | list[str],
+    candidate: str | Sequence[Hashable],
+    reference: str | Sequence[Hashable],
 ) -> float:
-    """ROUGE-L: longest common subsequence based F-measure.
+    """ROUGE-L: longest common subsequence F1 score.
+
+    Computes the harmonic mean ``2 * P * R / (P + R)`` (equivalently
+    ``2 * lcs / (len(candidate) + len(reference))``) of LCS precision
+    ``P = lcs / len(candidate)`` and recall ``R = lcs / len(reference)``
+    (Lin 2004, *ROUGE: A Package for Automatic Evaluation of Summaries*).
+
+    Lin (2004) leaves ``beta`` as a parameter in the general F-measure; this
+    implementation fixes ``beta = 1`` (F1), matching the standard ROUGE-L F1
+    definition used by Google Research ``rouge_score`` and ``torchmetrics``.
+    Returns ``0.0`` when either input is empty or shares no common subsequence.
 
     Args:
-        candidate: Candidate text (string or token list).
-        reference: Reference text (string or token list).
+        candidate: Candidate text (string or token sequence).
+        reference: Reference text (string or token sequence).
 
     Returns:
-        ROUGE-L F-measure in [0, 1]. 1.0 = identical sequences.
+        ROUGE-L F1 score in [0, 1]. 1.0 = identical sequences.
 
     Examples:
         >>> rouge_l("the cat sat on the mat", "the cat is on the mat")
@@ -209,15 +220,11 @@ def rouge_l(
                 dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
     lcs_len = dp[m][n]
 
-    precision = lcs_len / m
-    recall = lcs_len / n
-
-    if precision + recall == 0:
+    if lcs_len == 0:
         return 0.0
 
-    # F-measure with beta = recall/precision (balanced)
-    beta_sq = (recall / (precision + 1e-12)) ** 2
-    return (1 + beta_sq) * precision * recall / (beta_sq * precision + recall + 1e-12)
+    # F1 = 2 * precision * recall / (precision + recall) = 2 * lcs_len / (m + n).
+    return (2 * lcs_len) / (m + n)
 
 
 def perplexity(log_probabilities: ArrayLike, *, mask: ArrayLike | None = None) -> jax.Array:
@@ -262,13 +269,13 @@ def perplexity(log_probabilities: ArrayLike, *, mask: ArrayLike | None = None) -
     return jnp.where(count > 0, jnp.exp(-scored / jnp.maximum(count, 1.0)), jnp.inf)
 
 
-def distinct_n(tokens: list[str], *, n: int = 1) -> float:
+def distinct_n(tokens: Sequence[Hashable], *, n: int = 1) -> float:
     """Distinct-N: ratio of unique n-grams to total n-grams.
 
     Measures lexical diversity. Higher = more diverse vocabulary usage.
 
     Args:
-        tokens: List of tokens.
+        tokens: Sequence of tokens.
         n: N-gram order (default 1 for unigram diversity).
 
     Returns:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import jax
 import jax.numpy as jnp
@@ -57,6 +58,18 @@ class TestBLEU:
         result = bleu("hello", ["hello"])
         assert isinstance(result, float)
 
+    def test_integer_token_sequences(self) -> None:
+        cand_list = [1, 2, 3, 4, 5]
+        ref_list = [1, 2, 3, 4, 5]
+        str_score = bleu(
+            [str(token) for token in cand_list],
+            [[str(token) for token in ref_list]],
+        )
+        assert bleu(cand_list, [ref_list]) == pytest.approx(str_score, rel=1e-15, abs=0.0)
+        assert bleu(tuple(cand_list), [tuple(ref_list)]) == pytest.approx(
+            str_score, rel=1e-15, abs=0.0
+        )
+
 
 class TestRougeN:
     """Tests for rouge_n."""
@@ -78,6 +91,19 @@ class TestRougeN:
         text = "the cat sat on the mat"
         assert rouge_n(text, text, n=2) == pytest.approx(1.0, abs=1e-5)
 
+    def test_integer_token_sequences(self) -> None:
+        cand_list = [1, 2, 9]
+        ref_list = [1, 2, 3]
+        str_score = rouge_n(
+            [str(token) for token in cand_list],
+            [str(token) for token in ref_list],
+            n=1,
+        )
+        assert rouge_n(cand_list, ref_list, n=1) == pytest.approx(str_score, rel=1e-15, abs=0.0)
+        assert rouge_n(tuple(cand_list), tuple(ref_list), n=1) == pytest.approx(
+            float(Fraction(2, 3)), rel=1e-15, abs=0.0
+        )
+
 
 class TestRougeL:
     """Tests for rouge_l."""
@@ -93,6 +119,53 @@ class TestRougeL:
         # LCS of "a b c d" and "a c d e" is "a c d" (length 3)
         result = rouge_l("a b c d", "a c d e")
         assert result > 0.0
+
+    @pytest.mark.parametrize(
+        ("candidate", "reference", "lcs_len"),
+        [
+            # precision = 1/1 = 1.00, recall = 1/10 = 0.10 -> F1 = 2/11
+            (["a"], ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"], 1),
+            # precision = 1/2 = 0.50, recall = 1/4 = 0.25 -> F1 = 1/3
+            (["a", "x"], ["a", "b", "c", "d"], 1),
+        ],
+    )
+    def test_f1_asymmetric_precision_and_recall(
+        self,
+        candidate: list[str],
+        reference: list[str],
+        lcs_len: int,
+    ) -> None:
+        precision = Fraction(lcs_len, len(candidate))
+        recall = Fraction(lcs_len, len(reference))
+        expected = float(2 * precision * recall / (precision + recall))
+        assert rouge_l(candidate, reference) == pytest.approx(expected, rel=1e-15, abs=0.0)
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            (["a"], ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]),
+            (["a", "x"], ["a", "b", "c", "d"]),
+            ("the quick fox", "the quick brown fox jumps over a lazy dog"),
+        ],
+    )
+    def test_symmetry(self, first: str | list[str], second: str | list[str]) -> None:
+        assert rouge_l(first, second) == rouge_l(second, first)
+
+    def test_no_common_subsequence_is_exact_zero(self) -> None:
+        assert rouge_l("hello world", "foo bar baz") == 0.0
+        assert rouge_l(["a", "b"], ["c", "d", "e"]) == 0.0
+        assert rouge_l([], ["a"]) == 0.0
+        assert rouge_l(["a"], []) == 0.0
+
+    def test_integer_token_sequences(self) -> None:
+        cand_list = [1, 2, 3, 4]
+        ref_list = [1, 3, 4, 5, 6]
+        expected = float(Fraction(2 * 3, len(cand_list) + len(ref_list)))
+        assert rouge_l(cand_list, ref_list) == pytest.approx(expected, rel=1e-15, abs=0.0)
+        assert rouge_l(tuple(cand_list), tuple(ref_list)) == rouge_l(
+            [str(token) for token in cand_list],
+            [str(token) for token in ref_list],
+        )
 
 
 class TestPerplexity:
@@ -169,6 +242,14 @@ class TestDistinctN:
     def test_bigram_diversity(self) -> None:
         tokens = ["a", "b", "a", "b"]  # bigrams: (a,b), (b,a), (a,b) → 2/3 unique
         assert distinct_n(tokens, n=2) == pytest.approx(2.0 / 3.0, abs=1e-5)
+
+    def test_integer_token_sequences(self) -> None:
+        tokens_list = [1, 2, 1, 2]
+        str_score = distinct_n([str(token) for token in tokens_list], n=2)
+        assert distinct_n(tokens_list, n=2) == pytest.approx(str_score, rel=1e-15, abs=0.0)
+        assert distinct_n(tuple(tokens_list), n=2) == pytest.approx(
+            float(Fraction(2, 3)), rel=1e-15, abs=0.0
+        )
 
 
 class TestTextMetricRegistration:
